@@ -187,6 +187,9 @@ class Chain:
         if rec_first:
             canon = min(rec_first, key=lambda t: rec_first[t])
             st = copy.deepcopy(branches[canon])
+            if self.rules.trusted_revocation:
+                # Do not reapply revocations from branches discarded by recovery.
+                revoked = dict(st.revoked)
             if len(rec_first) > 1:
                 st.warnings.append("recovery key used twice")
             st.lost.extend(h for t in tips if t != canon for h in sorted(after[t]))
