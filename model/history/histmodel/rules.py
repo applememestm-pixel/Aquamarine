@@ -29,11 +29,13 @@ class Rules:
     # (dropped). But the transition is undoable while DeleteConv is not compacted (§5.4); a dropped
     # event is then missing. fixed — kept inert until the DeleteConv is compacted.
     keep_old_epoch: bool = False
+    trusted_revocation: bool = False
 
 
 REV6 = Rules()
 FIXED = replace(REV6, confirm_evidence="fixed", mid_binding=True, read_clip_at_view=True,
                 full_at_rule="fixed", keep_old_epoch=True)
+REV7 = replace(FIXED, trusted_revocation=True)
 
 HOUR = 3600 * 1000
 DAY = 24 * HOUR

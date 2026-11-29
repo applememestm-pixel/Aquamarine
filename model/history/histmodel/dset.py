@@ -66,6 +66,7 @@ class DState:
     genesis: bool = False
     recovery: bytes | None = None
     active: set = field(default_factory=set)
+    trusted: set = field(default_factory=set)
     revoked: dict = field(default_factory=dict)       # pk → (dseq, ehash)
     suspended: set = field(default_factory=set)
     pending: dict = field(default_factory=dict)       # op head → {"by", "X", "cutoff", "hlc"}
@@ -176,6 +177,7 @@ class Chain:
             base = copy.deepcopy(self.fold(common))
             st = copy.deepcopy(branches[tips[0]])
             st.active = set.intersection(*(b.active for b in branches.values()))
+            st.trusted = set.intersection(*(b.trusted for b in branches.values()))
             st.pending = {}
             for b in branches.values():
                 st.pending.update(b.pending)
@@ -201,6 +203,7 @@ class Chain:
             st.warnings.append("device set fork")
         st.revoked = revoked
         st.active -= set(revoked)
+        st.trusted -= set(revoked)
         st.suspended -= set(revoked)
         return st
 
@@ -215,6 +218,7 @@ class Chain:
             if st.genesis or o.prev or by_kind != "dev" or by_pk not in op["devices"]:
                 return
             st.genesis, st.recovery, st.active = True, op["recovery"], set(op["devices"])
+            st.trusted = set(st.active)
             return
         if not st.genesis:
             return
@@ -230,6 +234,8 @@ class Chain:
             if dev in st.revoked or dev in st.active:
                 return
             st.active.add(dev)
+            if is_rec:
+                st.trusted.add(dev)
         elif k == "revoke":
             X, cut = op["dev"], tuple(op["cutoff"])
             if X not in st.active:
@@ -237,6 +243,8 @@ class Chain:
             if is_rec:
                 self._close_dispute_for(st, X)
                 self._effective(st, X, cut)
+                return
+            if self.rules.trusted_revocation and by_pk not in st.trusted:
                 return
             if X == by_pk:
                 return
@@ -252,6 +260,8 @@ class Chain:
         elif k == "cosign":
             p = st.pending.get(op["op"])
             if not p or not is_dev or by_pk in (p["by"], p["X"]) or p["by"] in st.suspended:
+                return
+            if self.rules.trusted_revocation and (by_pk not in st.trusted or p["by"] not in st.trusted):
                 return
             self._effective(st, p["X"], p["cutoff"])
         elif k == "cancel":
@@ -271,6 +281,9 @@ class Chain:
                 return
             third = is_dev and by_pk not in (p["by"], p["X"])
             own = is_dev and by_pk == p["by"] and self._evidence_ok(op, p, before)
+            if self.rules.trusted_revocation:
+                third = third and by_pk in st.trusted and p["by"] in st.trusted
+                own = False
             if not (third or is_rec or own):
                 return
             st.confirmed[op["op"]] = p["X"]
@@ -293,6 +306,8 @@ class Chain:
                 if pk not in op["devices"]:
                     self._effective(st, pk, cuts.get(pk, (0, bytes(32))))
             st.active |= {pk for pk in op["devices"] if pk not in st.revoked}
+            if self.rules.trusted_revocation:
+                st.trusted = set(st.active)
             st.pending.clear()
             st.disputes.clear()
             st.suspended.clear()
@@ -309,6 +324,7 @@ class Chain:
     def _effective(st, X, cut):
         st.revoked[X] = tuple(cut)
         st.active.discard(X)
+        st.trusted.discard(X)
         st.suspended.discard(X)
         for h in [h for h, p in st.pending.items() if p["X"] == X or p["by"] == X]:
             del st.pending[h]
