@@ -6,8 +6,16 @@ device revocations. Ordinary added devices may use the model but cannot request,
 cosign, or confirm a revocation. Self-confirmation is disabled. `reset` authorized
 by recovery establishes its resulting active devices as trusted.
 
-Unresolved: two-trusted-device approval for promoting an ordinary device; safe
-concurrent additions; causal authorization of operations by revoked devices;
-bounded trash and snapshot handling; all other revision 7 findings. In particular,
+Concurrent independent Add operations by distinct currently authorized devices
+retain the previous device set and put the additions in pending_adds. Approval
+and release of pending additions are not yet implemented.
+
+New snapshots omit the contents of deleted remote messages. Access to an older
+snapshot remains possible (the strict expected-failure test records this), and
+recovery of omitted text after a revocation is not implemented.
+
+Unresolved: two-trusted-device approval for promoting an ordinary device;
+causal authorization of operations by revoked devices; bounded trash and
+snapshot handling; all other revision 7 findings. In particular,
 passing the existing REV6/FIXED suite does not validate these guarantees. This is
 not a complete design and must not be used as a production security mechanism.

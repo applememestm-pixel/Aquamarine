@@ -1024,8 +1024,25 @@ class Device:
     def snapshot_blob(self):
         convs = []
         for c in self.convs.values():
+            # REV7: snapshots for another device omit the body of messages
+            # validly deleted by a remote participant. Keep the signed deletion
+            # itself so a later restoration can still be authenticated.
+            # This does not implement bounded trash or post-revocation recovery.
+            excluded = set()
+            if getattr(self.rules, "trusted_revocation", False):
+                cur = self._epoch(c)
+                for d in c.events.values():
+                    if d.body["epoch"] != cur or d.op["k"] != "delete" or d.op["scope"] != "E":
+                        continue
+                    cr, _ = self._versions(c, d.op["mid"])
+                    if cr is not None and cr.op["author"] != self.account and (
+                        d.ev["actor"] == cr.op["author"] or self._role(c, d, {"owner", "admin"})
+                    ):
+                        excluded.add(d.op["mid"])
             convs.append({"id": c.id, "members": sorted(c.members), "group": c.group, "owner": c.owner,
-                          "events": [[e.raw, e.sig] for e in c.events.values()],
+                          "events": [[e.raw, e.sig] for e in c.events.values()
+                                     if not (e.op["k"] in ("create", "edit", "legacy")
+                                             and e.op.get("mid") in excluded)],
                           "c_epoch": c.c_epoch, "c_deleted": sorted(c.c_deleted),
                           "c_hidden": sorted(c.c_hidden), "c_R": sorted(c.c_R),
                           "c_covered": sorted(c.c_covered)})

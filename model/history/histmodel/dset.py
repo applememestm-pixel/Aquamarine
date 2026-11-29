@@ -67,6 +67,7 @@ class DState:
     recovery: bytes | None = None
     active: set = field(default_factory=set)
     trusted: set = field(default_factory=set)
+    pending_adds: dict = field(default_factory=dict)
     revoked: dict = field(default_factory=dict)       # pk → (dseq, ehash)
     suspended: set = field(default_factory=set)
     pending: dict = field(default_factory=dict)       # op head → {"by", "X", "cutoff", "hlc"}
@@ -157,6 +158,22 @@ class Chain:
         common = frozenset.intersection(*(self.ancestors(t) for t in tips))
         branches = {t: self.fold(self.ancestors(t)) for t in tips}
         after = {t: self.ancestors(t) - common for t in tips}
+        if self.rules.trusted_revocation:
+            base = self.fold(common)
+            ops = [self.ops[t] for t in tips]
+            authors = [o.by[1] for o in ops]
+            if (all(after[t] == {t} for t in tips)
+                    and all(o.d['op']['k'] == 'add' and o.by[0] == 'dev'
+                            and base.authorized(o.by[1])
+                            and o.d['seq'] == max((self.ops[p].d['seq'] for p in o.prev), default=0) + 1
+                            for o in ops)
+                    and len(set(authors)) == len(authors)):
+                st = copy.deepcopy(base)
+                for o in ops:
+                    dev = o.d['op']['dev']
+                    if dev not in st.active and dev not in st.revoked:
+                        st.pending_adds[o.head] = dev
+                return st
         rec_first = {}
         for t in tips:
             recs = [h for h in after[t] if self.ops[h].by[0] == "rec"]
