@@ -82,8 +82,8 @@ pub async fn pass_create(state: State<'_, StdMutex<AppState>>) -> Result<serde_j
 
 /// Link the Telegram account a confirmed sign-in ticket names.
 #[tauri::command]
-pub async fn tg_link(state: State<'_, StdMutex<AppState>>, ticket: String) -> Result<serde_json::Value, String> {
-    call(&state, None, "POST", "tg", Some(serde_json::json!({ "ticket": ticket }))).await
+pub async fn tg_link(state: State<'_, StdMutex<AppState>>, ticket: String, telegram_login: Option<bool>) -> Result<serde_json::Value, String> {
+    call(&state, None, "POST", "tg", Some(serde_json::json!({ "ticket": ticket, "telegram_login": telegram_login }))).await
 }
 
 /// Unlink Telegram.

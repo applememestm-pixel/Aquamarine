@@ -39,14 +39,18 @@
   /** Which way the pages slide (1 forward, -1 back). */
   let dir = $state(1);
   const PAGES = 4;
-  function go(n: number) { dir = n >= page ? 1 : -1; error = null; existsHint = false; boundHint = false; page = Math.max(0, Math.min(PAGES, n)); }
-  $effect(() => { if ($wizardOpen) { page = 0; dir = 1; } });
+  function go(n: number) { cancelTelegram(); dir = n >= page ? 1 : -1; error = null; existsHint = false; boundHint = false; page = Math.max(0, Math.min(PAGES, n)); }
+  $effect(() => {
+    if ($wizardOpen) { page = 0; dir = 1; }
+    else { restorePassword = ""; cancelTelegram(); tg = null; tgOnlyRestore = false; telegramCode = ""; telegramCodeNeeded = false; }
+  });
   /** "Next": check this page, then the next one (the last creates the account). */
   function next() {
+    if (busy || tgWaiting) return;
     error = null;
     if (page === 1 && !/^[a-z0-9_.]{3,32}$/.test(login)) { error = tr("@username: 3–32 characters, a-z 0-9 _ . only"); return; }
     if (page === 3) {
-      if (!(passUser && !password) && password.length < 8) { error = tr("Password must be at least 8 characters"); return; }
+      if (!(passUser && !password) && [...password].length < 8) { error = tr("Password must be at least 8 characters"); return; }
       if (password !== password2) { error = tr("Passwords don't match"); return; }
     }
     if (page < PAGES) { go(page + 1); return; }
@@ -169,29 +173,87 @@
   // to get past "no new devices" / a lost code phone.
   // 9 = confirm the sign-in in Telegram.
   let step = $state<1 | 4 | 7 | 8 | 9>(1);
-  /** A confirmed Telegram sign-in (sign-up links it; sign-in uses it). */
-  let tg = $state<{ ticket: string; name: string } | null>(null);
+  let tg = $state<{ ticket: string; name: string; server: string; purpose: "signup" | "signin" } | null>(null);
   let tgWaiting = $state(false);
-  let tgStop = { aborted: false };
-  /** The bot link of the sign-in in progress (to open it again). */
+  let tgRequest: { aborted: boolean; server: string } | null = null;
   let tgLink = $state("");
-  async function telegram(then: "signup" | "signin") {
+
+  function cancelTelegram() {
+    if (tgRequest) tgRequest.aborted = true;
+    tgRequest = null;
+    tgWaiting = false;
+    tgLink = "";
+  }
+
+  $effect(() => {
+    const relay = normalizeServer(serverUrl);
+    if (tg && tg.server !== relay) tg = null;
+    if (tgWaiting && tgRequest?.server !== relay) cancelTelegram();
+  });
+
+  async function telegram(purpose: "signup" | "signin" | "passwordless") {
+    if (busy || tgWaiting) return;
     error = null;
-    serverUrl = normalizeServer(serverUrl);
+    const relay = normalizeServer(serverUrl);
+    const name = username.trim();
+    if (purpose === "passwordless" && !name) { error = tr("Enter your @username"); return; }
+    if (!relay) { error = tr("Choose a server"); return; }
+    serverUrl = relay;
+    const request = { aborted: false, server: relay };
+    tgRequest = request;
     tgWaiting = true;
-    tgStop = { aborted: false };
     try {
-      tg = await confirmWithTelegram(serverUrl.trim(), tgStop, (l) => (tgLink = l));
-      if (then === "signup" && !username.trim() && /^@[a-z0-9_]{3,32}$/i.test(tg.name)) username = tg.name.slice(1).toLowerCase();
-      if (then === "signin") { await signIn(); }
+      const result = await confirmWithTelegram(relay, request, (link) => {
+        if (tgRequest === request) tgLink = link;
+      });
+      if (request.aborted || normalizeServer(serverUrl) !== relay) return;
+      if (purpose === "passwordless") {
+        if (username.trim() === name) await signInTelegram(relay, name, result.ticket);
+        return;
+      }
+      tg = { ...result, server: relay, purpose };
+      if (purpose === "signin") await signIn();
     } catch (e) {
+      if (request.aborted) return;
       const m = String(e);
-      if (!/cancelled/.test(m)) error = /no Telegram bot/i.test(m) ? tr("This server has no Telegram bot — sign in with the password and an authenticator app, or ask the server's admin to add a bot.") : m;
+      error = /no Telegram bot/i.test(m) && purpose === "signup"
+        ? tr("This server does not have a Telegram bot. You can still create an account with your password.")
+        : plainError(m);
     } finally {
-      tgWaiting = false;
-      tgLink = "";
+      if (tgRequest === request) cancelTelegram();
     }
   }
+  let tgOnlyRestore = $state(false);
+  let telegramCodeNeeded = $state(false);
+  let telegramCode = $state("");
+  async function signInTelegram(relay: string, name: string, ticket: string) {
+    busy = true;
+    try {
+      const u = await api.signinTelegramOnly(relay, name, ticket, telegramCode.trim());
+      tgOnlyRestore = true;
+      password = "";
+      phrase = "";
+      telegramCode = "";
+      telegramCodeNeeded = false;
+      await afterSignIn(u, false, false, relay);
+    } catch (e) {
+      const message = String(e);
+      if (/two-step verification code required|wrong two-step/i.test(message)) {
+        telegramCodeNeeded = true;
+        telegramCode = "";
+        error = tr("Enter your authenticator or backup code, then confirm in Telegram again.");
+      } else if (/not the Telegram account linked/i.test(message)) {
+        error = tr("Enable passwordless sign-in on a signed-in device and confirm in the linked Telegram account.");
+      } else if (/wrong @username or password/i.test(message)) {
+        error = tr("This server needs an update for passwordless Telegram sign-in.");
+      } else {
+        error = plainError(message);
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
   /** Step 7: the code from the authenticator app (or a backup code). */
   let totp = $state("");
   /** Step 8: sign in with the recovery key instead of the code. */
@@ -200,13 +262,16 @@
   let locked = $state(false);
   /** Step 4: the backup didn't open with the password — recovery key. */
   let phrase = $state("");
+  let restorePassword = $state("");
   let serverUrl = $state(DEFAULT_SERVER);
+  const signupTelegram = $derived(tg?.purpose === "signup" && tg.server === normalizeServer(serverUrl) ? tg : null);
   /** @username (or, for an account from before 1.2.0-1, its e-mail). */
   let username = $state("");
   let displayName = $state("");
   /** An invitation code or a pass from another server (private servers). */
   let inviteText = $state("");
   let busy = $state(false);
+  let createdAccount = $state<{ username: string; server: string; displayName: string } | null>(null);
   let error = $state<string | null>(null);
   let mode = $state<"signup" | "signin">("signup");
   /** The advantage beside this page (sign-in: "your keys stay with you"). */
@@ -258,6 +323,7 @@
     if (own) { keyAccount = own[1].toLowerCase(); return tr("This device already has an account on this server: @{u}. One account per device — sign in to it.", { u: keyAccount }); }
     if (/already taken/i.test(m)) { existsHint = true; return tr("@{u} is already taken.", { u: login }); }
     if (/lives on one device/i.test(m)) { boundHint = true; return tr("@{u} lives on another device: it has no two-step verification, so it can't be moved. Turn it on there (Settings → Privacy & Security), then sign in here.", { u: login }); }
+    if (/Telegram confirmation has expired/i.test(m)) return tr("The Telegram confirmation has expired — confirm again");
     if (/wrong @username or password/i.test(m)) return tr("Wrong @username or password");
     if (/too many wrong/i.test(m)) return tr("Too many wrong attempts — try again in 15 minutes");
     if (/already registered from this network/i.test(m)) { existsHint = true; return tr("An account was already registered from this network. One per network — sign in to it instead."); }
@@ -269,36 +335,60 @@
   }
 
   async function submit() {
+    if (busy || tgWaiting) return;
     error = null; existsHint = false; boundHint = false; keyAccount = "";
     if (mode === "signup" && !/^[a-z0-9_.]{3,32}$/.test(login)) { error = tr("@username: 3–32 characters, a-z 0-9 _ . only"); return; }
     if (mode === "signin" && !login) { error = tr("Enter your @username"); return; }
-    if (!(passUser && !password) && password.length < 8) { error = tr("Password must be at least 8 characters"); return; }
+    if (mode === "signin" && !password) { error = tr("Enter your password"); return; }
+    if (mode === "signup" && !(passUser && !password) && [...password].length < 8) { error = tr("Password must be at least 8 characters"); return; }
     if (mode === "signup" && password !== password2) { error = tr("Passwords don't match"); return; }
     serverUrl = normalizeServer(serverUrl);
     if (mode === "signup") await signUp(); else await signIn();
   }
 
   async function signUp() {
+    if (busy || tgWaiting) return;
     busy = true;
     wizardHold.set(true);
-    let u = login;
     try {
-      u = await withServer((url) => api.signupPlain(url, u, password, displayName.trim() || undefined, inviteText.trim() || inviteFor(url) || undefined, tg?.ticket)) || u;
-      tg = null;
-      const err = await connect(serverUrl.trim(), u);
-      if (err) { error = plainError(err); wizardHold.set(false); return; }
-      updateProfile({ display_name: displayName.trim() || u, about: "An Aquamarine user.", phone: "" });
-      try { await api.publishProfile(displayName.trim() || u, "", ""); } catch { /* non-fatal */ }
-      try { info.set(await api.completeRegistration(u, null)); } catch { /* non-fatal */ }
-      try { chats.set(await api.listChats()); } catch { /* non-fatal */ }
+      if (!createdAccount) {
+        const relay = serverUrl.trim();
+        const name = login;
+        const display = displayName.trim();
+        const confirmation = signupTelegram;
+        const invite = inviteText.trim();
+        let registeredRelay = relay;
+        const register = (url: string) => {
+          registeredRelay = url;
+          return api.signupPlain(url, name, password, display || undefined, invite || inviteFor(url) || undefined, confirmation?.ticket);
+        };
+        const u = (confirmation ? await register(relay) : await withServer(register)) || name;
+        createdAccount = { username: u, server: registeredRelay, displayName: display || u };
+        tg = null;
+      }
+      const { username: u, server, displayName: display } = createdAccount;
+      const err = await connect(server, u);
+      if (err) { error = plainError(err); return; }
+      info.set(await api.completeRegistration(u, null));
+      updateProfile({ display_name: display, about: "An Aquamarine user.", phone: "" });
+      try { await api.publishProfile(display, "", ""); } catch { /* non-fatal */ }
+      createdAccount = null;
       showToast(tr("Registered as @{u}", { u }));
       closeRegistration();
     } catch (e) {
-      error = plainError(String(e));
-      // Back to the page the problem is on (the server page shows the rest).
-      if (/already taken|username must be|registered from this network/i.test(String(e))) { const m = error; go(1); error = m; existsHint = /already/.test(String(e)); }
-      wizardHold.set(false);
+      const message = String(e);
+      error = plainError(message);
+      if (!createdAccount) {
+        tg = null;
+        if (/already taken|username must be|registered from this network/i.test(message)) {
+          const hint = error;
+          go(1);
+          error = hint;
+          existsHint = /already/.test(message);
+        }
+      }
     } finally {
+      wizardHold.set(false);
       busy = false;
     }
   }
@@ -324,7 +414,9 @@
     try {
       const code = step === 7 ? totp.trim() : undefined;
       const rec = useRecovery ? phrase.trim() : undefined;
-      u = await withServer((url) => api.signinPlain(url, username.trim(), password, code, rec, step === 9 ? tg?.ticket : undefined));
+      const confirmation = step === 9 && tg?.purpose === "signin" && tg.server === serverUrl.trim() ? tg : null;
+      const signin = (url: string) => api.signinPlain(url, username.trim(), password, code, rec, confirmation?.ticket);
+      u = confirmation ? await signin(confirmation.server) : await withServer(signin);
       tg = null;
     } catch (e) {
       busy = false;
@@ -337,7 +429,7 @@
     busy = false;
   }
 
-  async function afterSignIn(u: string, withPhrase: boolean, skipBackup = false) {
+  async function afterSignIn(u: string, withPhrase: boolean, skipBackup = false, relay = serverUrl.trim(), backupPasswordOverride?: string) {
     let restored = false;
     // The restore failed (network, server): there may be a copy on the
     // server that this device couldn't read. Then backups stay off here —
@@ -346,18 +438,25 @@
     let restoreError = "";
     if (!skipBackup) {
       try {
-        const r = await api.backupRestore(serverUrl.trim(), "", password, "", withPhrase ? phrase.trim() : undefined);
-        if (r.found && r.need_phrase) { step = 4; error = withPhrase ? tr("That recovery key doesn't open the backup") : null; signedAs = u; return; }
+        const backupPassword = backupPasswordOverride ?? (tgOnlyRestore && withPhrase ? "" : password);
+        const r = await api.backupRestore(relay, "", backupPassword, "", withPhrase ? phrase.trim() : undefined);
+        if (r.found && r.need_phrase) {
+          signedAs = u;
+          signedServer = relay;
+          step = 4;
+          error = withPhrase ? tr("That recovery key doesn't open the backup") : backupPasswordOverride !== undefined ? tr("That password does not open the backup") : null;
+          return;
+        }
         if (r.found) { applyUiState(r.ui); restored = true; }
       } catch (e) { console.warn("backup restore", e); restoreError = String(e); }
     }
     try {
-      const err = await connect(serverUrl.trim(), u);
+      const err = await connect(relay, u);
       if (err) { error = err; return; }
       try { info.set(await api.completeRegistration(u, null)); } catch { /* non-fatal */ }
       await adoptMyCard(u);
       try { chats.set(await api.listChats()); } catch { /* non-fatal */ }
-      if (!restored && !restoreError) { try { await api.backupEnable(password); } catch { /* non-fatal */ } }
+      if (!tgOnlyRestore && !skipBackup && !restored && !restoreError) { try { await api.backupEnable(password); } catch { /* non-fatal */ } }
       void refreshBackup();
       showToast(restored ? tr("Signed in as @{u} — chats restored from your backup", { u })
         : restoreError ? tr("Signed in as @{u}, but the chats backup couldn't be read: {e}. Sign out and sign in again to retry — until then this device doesn't touch the backup.", { u, e: restoreError })
@@ -371,6 +470,7 @@
   }
   /** Step 4 keeps the username the relay gave back. */
   let signedAs = "";
+  let signedServer = "";
 
   /** Step 7 / 8: try again with the code or the recovery key. */
   async function retrySignIn(withRecovery: boolean) {
@@ -461,12 +561,12 @@
         </div>
       {:else if step === 1 && mode === "signup"}
         <div class="pager">
-          <button class="pg-back" type="button" onclick={() => go(page - 1)} aria-label={$t("Back")}>
+          <button class="pg-back" type="button" disabled={busy || !!createdAccount} onclick={() => go(page - 1)} aria-label={$t("Back")}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
           <div class="pg-bar"><i style:width="{(page / PAGES) * 100}%"></i></div>
           <span class="pg-n">{page} / {PAGES}</span>
         </div>
-        <form class="form" onsubmit={(e) => { e.preventDefault(); next(); }}>
+        <form class="form" onsubmit={(e) => { e.preventDefault(); if (createdAccount) void signUp(); else next(); }}>
           {#key page}
           <div class="pg" in:fly={{ x: 46 * dir, duration: 260 }}>
           {#if page === 1}
@@ -504,15 +604,9 @@
               <input bind:value={password2} type={showPw ? "text" : "password"} autocomplete="new-password" />
             </label>
             <p class="note">{$t("No e-mail or phone needed. The account lives on this device; to use it on others and keep your chats on the server, turn on two-step verification later in Settings → Privacy & Security.")}</p>
-            {#if tg}
-              <p class="note tg-ok">✓ {$t("Telegram {name} will be linked: it confirms sign-ins on new devices, and the account isn't tied to this device.", { name: tg.name })}</p>
-            {:else}
-              <button class="tg-btn" type="button" disabled={tgWaiting} onclick={() => telegram("signup")}>
-                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M21.9 4.6 18.7 19.7c-.2 1-.9 1.3-1.8.8l-4.9-3.6-2.4 2.3c-.3.3-.5.5-1 .5l.3-5 9.1-8.2c.4-.4-.1-.6-.6-.2L6.2 13.4l-4.8-1.5c-1-.3-1-1 .2-1.5L20.6 3.3c.9-.3 1.6.2 1.3 1.3z"/></svg>
-                {tgWaiting ? $t("Waiting for Telegram… tap Start in the bot") : $t("Link Telegram — it lets you sign in on other devices")}
-              </button>
-              {#if tgWaiting && tgLink}<button class="link" type="button" onclick={() => api.openExternal(tgLink).catch(() => {})}>{$t("Open the bot again")} →</button>{/if}
-            {/if}
+          {:else if createdAccount}
+            <h2 class="pg-title">{$t("Registered as @{u}", { u: createdAccount.username })}</h2>
+            <p class="note">{$t("Your account was created. Connect to finish signing in.")}</p>
           {:else}
             <h2 class="pg-title">{$t("Choose a server")}</h2>
             <!-- What a server is and how it's chosen — the question everyone has. -->
@@ -532,18 +626,28 @@
                 {$t("Scan a server or invitation QR")}
               </button>
             </div>
+            {#if signupTelegram}
+              <p class="note tg-ok">✓ {$t("Telegram {name} will be linked: it confirms sign-ins on new devices, and the account isn't tied to this device.", { name: signupTelegram.name })}</p>
+            {:else}
+              <button class="tg-btn" type="button" disabled={tgWaiting || busy} onclick={() => telegram("signup")}>
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M21.9 4.6 18.7 19.7c-.2 1-.9 1.3-1.8.8l-4.9-3.6-2.4 2.3c-.3.3-.5.5-1 .5l.3-5 9.1-8.2c.4-.4-.1-.6-.6-.2L6.2 13.4l-4.8-1.5c-1-.3-1-1 .2-1.5L20.6 3.3c.9-.3 1.6.2 1.3 1.3z"/></svg>
+                {tgWaiting ? $t("Waiting for Telegram… tap Start in the bot") : $t("Link Telegram — it lets you sign in on other devices")}
+              </button>
+              {#if tgWaiting && tgLink}<button class="link" type="button" onclick={() => api.openExternal(tgLink).catch(() => {})}>{$t("Open the bot again")} →</button>{/if}
+              {#if tgWaiting}<button class="link" type="button" onclick={cancelTelegram}>{$t("Cancel")}</button>{/if}
+            {/if}
           {/if}
           </div>
           {/key}
           <div class="actions">
-            <button class="primary big" type="submit" disabled={busy}>
-              {busy ? $t("Registering…") : page < PAGES ? $t("Next") : $t("Create account")}
+            <button class="primary big" type="submit" disabled={busy || tgWaiting}>
+              {createdAccount ? $t(busy ? "Connecting…" : "Try again") : busy ? $t("Registering…") : page < PAGES ? $t("Next") : $t("Create account")}
             </button>
           </div>
         </form>
       {:else if step === 1}
         <div class="pager">
-          <button class="pg-back" type="button" onclick={() => { mode = "signup"; go(0); }} aria-label={$t("Back")}>
+          <button class="pg-back" type="button" disabled={busy} onclick={() => { mode = "signup"; go(0); }} aria-label={$t("Back")}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
           <h2 class="pg-title inline">{$t("Sign in")}</h2>
         </div>
@@ -562,6 +666,19 @@
             </div>
           </label>
           <p class="note">{$t("A new device can be added only to an account with two-step verification: you'll be asked for a code from your authenticator app.")}</p>
+          {#if telegramCodeNeeded}
+            <label class="field">
+              <span>{$t("Authenticator or backup code")}</span>
+              <input bind:value={telegramCode} autocomplete="one-time-code" />
+            </label>
+          {/if}
+          <button class="tg-btn" type="button" disabled={tgWaiting || busy || (telegramCodeNeeded && !telegramCode.trim())} onclick={() => telegram("passwordless")}>
+            {tgWaiting ? $t("Waiting for Telegram… tap Start in the bot") : $t("Sign in with linked Telegram")}
+          </button>
+          {#if tgWaiting && tgLink}
+            <button class="link" type="button" onclick={() => api.openExternal(tgLink).catch(() => {})}>{$t("Open the bot again")} →</button>
+          {/if}
+          {#if tgWaiting && !busy}<button class="link" type="button" onclick={cancelTelegram}>{$t("Cancel")}</button>{/if}
           <details class="srv">
             <summary><span class="srv-k">{$t("Server")}</span> <b>{serverUrl.replace(/^https?:\/\//, "")}</b><span class="srv-ch">{$t("Change")}</span></summary>
             <div class="field">
@@ -575,7 +692,7 @@
           </details>
           <div class="actions">
             <button class="ghost" type="button" onclick={() => { mode = "signup"; go(1); }}>{$t("Create account")}</button>
-            <button class="primary" type="submit" disabled={busy}>{busy ? $t("Signing in…") : $t("Sign in")}</button>
+            <button class="primary" type="submit" disabled={busy || tgWaiting}>{busy ? $t("Signing in…") : $t("Sign in")}</button>
           </div>
         </form>
       {:else if step === 7}
@@ -604,9 +721,9 @@
             {tgWaiting ? $t("Waiting for Telegram… tap Start in the bot") : $t("Open Telegram")}
           </button>
           {#if tgWaiting && tgLink}<button class="link" type="button" onclick={() => api.openExternal(tgLink).catch(() => {})}>{$t("Open the bot again")} →</button>{/if}
-          <button class="link" onclick={() => { tgStop.aborted = true; phrase = ""; error = null; locked = false; step = 8; }}>{$t("Use the recovery key")}</button>
+          <button class="link" disabled={busy} onclick={() => { cancelTelegram(); phrase = ""; error = null; locked = false; step = 8; }}>{$t("Use the recovery key")}</button>
           <div class="actions">
-            <button class="ghost" onclick={() => { tgStop.aborted = true; step = 1; }}>{$t("Back")}</button>
+            <button class="ghost" disabled={busy} onclick={() => { cancelTelegram(); step = 1; }}>{$t("Back")}</button>
           </div>
         </div>
       {:else if step === 8}
@@ -630,14 +747,18 @@
         </div>
       {:else if step === 4}
         <div class="form">
-          <p class="note">{$t("This account has an encrypted backup, but your current password doesn't open it (the password was changed after it was made). Enter the 24-word recovery key to restore your chats.")}</p>
+          <p class="note">{$t("Enter your backup password or recovery key to restore your chats.")}</p>
+          <label class="field">
+            <span>{$t("Backup password")}</span>
+            <input type="password" bind:value={restorePassword} autocomplete="current-password" />
+          </label>
           <label class="field">
             <span>{$t("Recovery key")}</span>
             <textarea bind:value={phrase} rows="4" spellcheck="false" placeholder="word word word …"></textarea>
           </label>
           <div class="actions">
-            <button class="ghost" onclick={() => { busy = true; void afterSignIn(signedAs, false, true).finally(() => (busy = false)); }} disabled={busy}>{$t("Start without the backup")}</button>
-            <button class="primary" onclick={() => { busy = true; void afterSignIn(signedAs, true).finally(() => (busy = false)); }} disabled={busy || phrase.trim().split(/\s+/).length !== 24}>{$t("Restore")}</button>
+            <button class="ghost" onclick={() => { busy = true; void afterSignIn(signedAs, false, true, signedServer).finally(() => (busy = false)); }} disabled={busy}>{$t("Start without the backup")}</button>
+            <button class="primary" onclick={() => { busy = true; void afterSignIn(signedAs, !!phrase.trim(), false, signedServer, phrase.trim() ? undefined : restorePassword).finally(() => (busy = false)); }} disabled={busy || (phrase.trim() ? phrase.trim().split(/\s+/).length !== 24 : !restorePassword)}>{$t("Restore")}</button>
           </div>
         </div>
       {/if}

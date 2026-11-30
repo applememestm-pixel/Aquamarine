@@ -250,6 +250,9 @@ pub struct Security {
     /// Its @username or name, to show in the settings.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tg_name: String,
+    /// The linked Telegram account can authenticate without a password only after opt-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub telegram_login: bool,
 }
 
 impl Security {
@@ -279,6 +282,7 @@ pub struct SecurityState {
     /// Linked Telegram (@username or name), if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tg: Option<String>,
+    pub telegram_login: bool,
 }
 
 /// An account's ID, like Telegram's: a 10-digit number that never changes,
@@ -517,9 +521,7 @@ fn profile_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
     })
 }
 
-// ---- passwords: PBKDF2-HMAC-SHA256, 120k rounds, random 16-byte salt ----
-
-const PBKDF2_ROUNDS: u32 = 120_000;
+pub use aqua_core::crypto::{hash_password, verify_password};
 
 /// Bots one identity may own.
 pub const MAX_BOTS_PER_OWNER: i64 = 20;
@@ -534,23 +536,6 @@ fn token_hint(token: &str) -> String {
     token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
-fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
-    type H = Hmac<sha2::Sha256>;
-    let mut mac = <H as Mac>::new_from_slice(password).expect("hmac key");
-    mac.update(salt);
-    mac.update(&1u32.to_be_bytes());
-    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
-    let mut out = u;
-    for _ in 1..rounds {
-        let mut mac = <H as Mac>::new_from_slice(password).expect("hmac key");
-        mac.update(&u);
-        u = mac.finalize().into_bytes().into();
-        for (o, x) in out.iter_mut().zip(u.iter()) { *o ^= x; }
-    }
-    out
-}
-
 /// What the relay stores of a recovery check.
 fn recovery_hash(check: &str) -> String {
     use sha2::Digest;
@@ -560,22 +545,6 @@ fn recovery_hash(check: &str) -> String {
 /// Constant-time byte comparison.
 fn subtle_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
-pub fn hash_password(password: &str) -> String {
-    let mut salt = [0u8; 16];
-    OsRng.fill_bytes(&mut salt);
-    let h = pbkdf2_sha256(password.as_bytes(), &salt, PBKDF2_ROUNDS);
-    format!("pbkdf2${PBKDF2_ROUNDS}${}${}", hex::encode(salt), hex::encode(h))
-}
-
-pub fn verify_password(password: &str, stored: &str) -> bool {
-    let parts: Vec<&str> = stored.split('$').collect();
-    if parts.len() != 4 || parts[0] != "pbkdf2" { return false; }
-    let (Ok(rounds), Ok(salt), Ok(want)) = (parts[1].parse::<u32>(), hex::decode(parts[2]), hex::decode(parts[3])) else { return false };
-    let got = pbkdf2_sha256(password.as_bytes(), &salt, rounds);
-    // constant-time compare
-    want.len() == got.len() && want.iter().zip(got.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
 }
 
 /// Profile-photo privacy: `everybody` minus `deny`, or only `allow`.
@@ -1600,6 +1569,12 @@ impl Directory {
     /// bound to this device's identity key; it can be moved to other
     /// devices only after two-step verification is on ([`Self::sign_in_plain`]).
     pub fn register_plain(&self, username: &str, identity_dh: &[u8; 32], password: &str, display_name: &str) -> Result<(), DirError> {
+        self.register_plain_tg(username, identity_dh, password, display_name, None)
+    }
+
+    pub(crate) fn register_plain_tg(
+        &self, username: &str, identity_dh: &[u8; 32], password: &str, display_name: &str, telegram: Option<(&str, &str)>,
+    ) -> Result<(), DirError> {
         let username = username.trim().to_lowercase();
         if !Self::valid_username(&username) {
             return Err(DirError::BadUsername);
@@ -1607,7 +1582,8 @@ impl Directory {
         if password.chars().count() < 8 {
             return Err(DirError::WeakPassword);
         }
-        let db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        let db = db.transaction()?;
         let reserved = db
             .query_row(
                 "SELECT 1 FROM renames WHERE old_name=?1 AND at > ?2",
@@ -1640,6 +1616,10 @@ impl Directory {
             rusqlite::params![username, identity_dh.as_slice(), display_name.trim(), now_secs() as i64, hash_password(password)],
         )?;
         Self::fill_uids(&db);
+        if let Some((id, name)) = telegram {
+            Self::set_telegram(&db, &username, id, name)?;
+        }
+        db.commit()?;
         tracing::info!(%username, "user registered (no e-mail)");
         Ok(())
     }
@@ -1648,6 +1628,12 @@ impl Directory {
     /// same @name and ID as there, this device's key. The password is
     /// optional (the account lives on this device until 2FA is on here).
     pub fn register_joined(&self, username: &str, uid: &str, identity_dh: &[u8; 32], password: &str, display_name: &str) -> Result<(), DirError> {
+        self.register_joined_tg(username, uid, identity_dh, password, display_name, None)
+    }
+
+    pub(crate) fn register_joined_tg(
+        &self, username: &str, uid: &str, identity_dh: &[u8; 32], password: &str, display_name: &str, telegram: Option<(&str, &str)>,
+    ) -> Result<(), DirError> {
         let username = username.trim().to_lowercase();
         if !Self::valid_username(&username) {
             return Err(DirError::BadUsername);
@@ -1656,7 +1642,8 @@ impl Directory {
             return Err(DirError::WeakPassword);
         }
         let uid = if uid.len() == 10 && uid.bytes().all(|b| b.is_ascii_digit()) { uid.to_string() } else { uid_for(identity_dh) };
-        let db = self.db.lock().unwrap();
+        let mut db = self.db.lock().unwrap();
+        let db = db.transaction()?;
         if let Ok(owner) = db.query_row("SELECT identity_dh FROM users WHERE username=?1", rusqlite::params![username], |r| r.get::<_, Vec<u8>>(0)) {
             // AQUA-SEC-002: joining never replaces the key an account already
             // has here (before 1.21.0-21 a matching ID was enough, so anyone
@@ -1681,6 +1668,10 @@ impl Directory {
              ON CONFLICT(username) DO UPDATE SET display_name=?3, password=CASE WHEN ?5 = '' THEN password ELSE ?5 END, uid=?6",
             rusqlite::params![username, identity_dh.as_slice(), display_name.trim(), now_secs() as i64, pw, uid],
         )?;
+        if let Some((id, name)) = telegram {
+            Self::set_telegram(&db, &username, id, name)?;
+        }
+        db.commit()?;
         tracing::info!(%username, %uid, "joined with an account of the network");
         Ok(())
     }
@@ -1780,6 +1771,62 @@ impl Directory {
         self.add_device(&username, identity_dh, name)?;
         name_fails().lock().unwrap().remove(&username);
         tracing::info!(%username, "signed in on another device (no e-mail)");
+        Ok(username)
+    }
+
+    /// Authenticate an opted-in Telegram account and add the device atomically.
+    pub fn sign_in_telegram(
+        &self, username: &str, tg_id: &str, identity_dh: &[u8; 32], name: &str, code: &str,
+    ) -> Result<String, DirError> {
+        let username = username.trim().trim_start_matches('@').to_lowercase();
+        let now = now_secs();
+        {
+            let mut fails = name_fails().lock().unwrap();
+            fails.retain(|_, (_, at)| now.saturating_sub(*at) < NAME_FAIL_WINDOW);
+            if fails.get(&username).is_some_and(|(n, _)| *n >= MAX_NAME_FAILS) {
+                return Err(DirError::TooManyTries);
+            }
+        }
+        let mut conn = self.db.lock().unwrap();
+        let db = conn.transaction()?;
+        let (json, primary, devices): (String, Vec<u8>, String) = db.query_row(
+            "SELECT security, identity_dh, devices FROM users WHERE username=?1 AND is_bot=0",
+            rusqlite::params![username],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ).map_err(|_| DirError::WrongTelegram)?;
+        let mut sec: Security = serde_json::from_str(&json).map_err(|_| DirError::WrongTelegram)?;
+        if !sec.telegram_login || sec.tg.is_empty() || sec.tg != tg_id {
+            return Err(DirError::WrongTelegram);
+        }
+        let mut devices: Vec<Device> = serde_json::from_str(&devices).map_err(|_| DirError::BadUsername)?;
+        let dh = hex::encode(identity_dh);
+        if primary.as_slice() == identity_dh.as_slice() || devices.iter().any(|d| d.dh == dh) {
+            return Ok(username);
+        }
+        if sec.lock {
+            return Err(DirError::DevicesLocked);
+        }
+        if !sec.totp.is_empty() {
+            if code.trim().is_empty() {
+                return Err(DirError::NeedTotp);
+            }
+            if !Self::check_code(&mut sec, code) {
+                let mut fails = name_fails().lock().unwrap();
+                let entry = fails.entry(username).or_insert((0, now));
+                entry.0 += 1;
+                entry.1 = now;
+                return Err(DirError::BadTotp);
+            }
+            Self::put_security(&db, &username, &sec)?;
+        }
+        while devices.len() >= MAX_DEVICES {
+            devices.remove(0);
+        }
+        devices.push(Device { dh, name: name.trim().chars().take(48).collect(), added: now as i64 });
+        let json = serde_json::to_string(&devices).map_err(|_| DirError::BadUsername)?;
+        db.execute("UPDATE users SET devices=?2 WHERE username=?1", rusqlite::params![username, json])?;
+        db.commit()?;
+        name_fails().lock().unwrap().remove(&username);
         Ok(username)
     }
 
@@ -2011,9 +2058,25 @@ impl Directory {
     /// Link a Telegram account (from a confirmed `tglogin` ticket).
     pub fn tg_link(&self, username: &str, tg_id: &str, tg_name: &str) -> Result<(), DirError> {
         let db = self.db.lock().unwrap();
-        let mut sec = Self::security_of(&db, username)?;
+        Self::set_telegram(&db, username, tg_id, tg_name)
+    }
+
+    fn set_telegram(db: &Connection, username: &str, tg_id: &str, tg_name: &str) -> Result<(), DirError> {
+        let mut sec = Self::security_of(db, username)?;
+        if sec.tg != tg_id { sec.telegram_login = false; }
         sec.tg = tg_id.to_string();
         sec.tg_name = tg_name.chars().take(64).collect();
+        Self::put_security(db, username, &sec)
+    }
+
+    /// Change the sign-in method after confirming the linked Telegram identity.
+    pub fn set_telegram_login(&self, username: &str, tg_id: &str, enabled: bool) -> Result<(), DirError> {
+        let db = self.db.lock().unwrap();
+        let mut sec = Self::security_of(&db, username)?;
+        if sec.tg.is_empty() || sec.tg != tg_id {
+            return Err(DirError::WrongTelegram);
+        }
+        sec.telegram_login = enabled;
         Self::put_security(&db, username, &sec)
     }
 
@@ -2022,6 +2085,7 @@ impl Directory {
     pub fn tg_unlink(&self, username: &str) -> Result<(), DirError> {
         let db = self.db.lock().unwrap();
         let mut sec = Self::security_of(&db, username)?;
+        sec.telegram_login = false;
         sec.tg.clear();
         sec.tg_name.clear();
         Self::put_security(&db, username, &sec)
@@ -2134,6 +2198,7 @@ impl Directory {
         let db = self.db.lock().unwrap();
         let sec = Self::security_of(&db, username).unwrap_or_default();
         SecurityState { lock: sec.lock, totp: !sec.totp.is_empty(), backup_left: sec.backup.len(), required: false,
+            telegram_login: sec.telegram_login && !sec.tg.is_empty(),
             tg: (!sec.tg.is_empty()).then(|| if sec.tg_name.is_empty() { "Telegram".to_string() } else { sec.tg_name.clone() }) }
     }
 
@@ -2562,12 +2627,81 @@ impl Directory {
     /// The seal message of `username` as it is stored here.
     pub fn seal_message_of(&self, username: &str) -> Option<String> {
         let db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        db.query_row(
+        Self::password_seal_message(&db, username, None).ok()
+    }
+
+    fn password_seal_message(db: &Connection, username: &str, replacement: Option<&str>) -> Result<String, DirError> {
+        Ok(db.query_row(
             "SELECT uid, identity_dh, password, security, devices, recovery, devlist FROM users WHERE username=?1 AND is_bot=0",
             rusqlite::params![username],
-            |r| Ok(seal_message(&r.get::<_, String>(0)?, &hex::encode(r.get::<_, Vec<u8>>(1)?), &r.get::<_, String>(2)?, &r.get::<_, String>(3)?, &r.get::<_, String>(4)?, &r.get::<_, String>(5)?, &r.get::<_, String>(6)?)),
-        )
-        .ok()
+            |r| {
+                let stored: String = r.get(2)?;
+                Ok(seal_message(
+                    &r.get::<_, String>(0)?, &hex::encode(r.get::<_, Vec<u8>>(1)?),
+                    replacement.unwrap_or(&stored), &r.get::<_, String>(3)?, &r.get::<_, String>(4)?,
+                    &r.get::<_, String>(5)?, &r.get::<_, String>(6)?,
+                ))
+            },
+        )?)
+    }
+
+    /// Authorize with the current password and store the replacement together
+    /// with its device seal. Concurrent rotations and stale seals fail.
+    pub fn change_password(
+        &self, username: &str, dh: &[u8; 32], sign: &[u8; 32],
+        current: &str, verifier: &str, signature: &str,
+    ) -> Result<(), DirError> {
+        if !aqua_core::crypto::valid_new_password_verifier(verifier) {
+            return Err(DirError::WeakPassword);
+        }
+        if current.len() > 128 {
+            return Err(DirError::BadNameLogin);
+        }
+        if signature.len() != 128 {
+            return Err(DirError::BadProfile("bad signature".into()));
+        }
+        let sig: [u8; 64] = hex::decode(signature).ok().and_then(|s| s.try_into().ok())
+            .ok_or(DirError::BadProfile("bad signature".into()))?;
+        let stored: String = {
+            let db = self.db.lock().unwrap();
+            Self::check_owner(&db, username, dh)?;
+            db.query_row("SELECT password FROM users WHERE username=?1 AND is_bot=0",
+                rusqlite::params![username], |r| r.get(0))?
+        };
+        if stored.is_empty() {
+            return Err(DirError::BadNameLogin);
+        }
+        let now = now_secs();
+        {
+            let mut fails = name_fails().lock().unwrap();
+            fails.retain(|_, (_, at)| now.saturating_sub(*at) < NAME_FAIL_WINDOW);
+            let entry = fails.entry(username.to_string()).or_insert((0, now));
+            if entry.0 >= MAX_NAME_FAILS {
+                return Err(DirError::TooManyTries);
+            }
+            entry.0 += 1;
+            entry.1 = now;
+        }
+        if !verify_password(current, &stored) {
+            return Err(DirError::BadNameLogin);
+        }
+        name_fails().lock().unwrap().remove(username);
+
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_owner(&tx, username, dh)?;
+        let msg = Self::password_seal_message(&tx, username, Some(verifier))?;
+        aqua_core::crypto::SignPublic::from_bytes(*sign).verify(msg.as_bytes(), &sig)
+            .map_err(|_| DirError::Conflict)?;
+        let seal = Seal { signer: hex::encode(dh), sign: hex::encode(sign), sig: signature.to_ascii_lowercase() };
+        let seal = serde_json::to_string(&seal).expect("serializable device seal");
+        let count = tx.execute("UPDATE users SET password=?2, seal=?3 WHERE username=?1 AND password=?4",
+            rusqlite::params![username, verifier, seal, stored])?;
+        if count != 1 {
+            return Err(DirError::Conflict);
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Store a seal a device of `username` made (`signer_dh` signed in with
@@ -4151,6 +4285,69 @@ mod tests {
     use super::*;
 
     fn dir() -> Directory { Directory::open_memory() }
+
+    #[test]
+    fn password_change_updates_only_the_verifier_and_seal() {
+        let d = dir();
+        let owner = aqua_core::keys::IdentityKeyPair::generate();
+        let public = owner.public();
+        let dh = public.dh_pub.as_bytes();
+        let sign = public.sign_pub.as_bytes();
+        let user = "rotatepwtest";
+        d.register_plain(user, dh, "old-password", "").unwrap();
+        let verifier = hash_password("new-password");
+        let message = {
+            let db = d.db.lock().unwrap();
+            Directory::password_seal_message(&db, user, Some(&verifier)).unwrap()
+        };
+        let signature = hex::encode(owner.sign.sign(message.as_bytes()));
+        assert!(matches!(d.change_password(user, dh, sign, "wrong-password", &verifier, &signature), Err(DirError::BadNameLogin)));
+        assert!(matches!(d.change_password(user, &[98; 32], sign, "old-password", &verifier, &signature), Err(DirError::NotOwner)));
+        d.set_device_lock(user, true, "").unwrap();
+        assert!(matches!(d.change_password(user, dh, sign, "old-password", &verifier, &signature), Err(DirError::Conflict)));
+        d.set_device_lock(user, false, "").unwrap();
+        d.change_password(user, dh, sign, "old-password", &verifier, &signature).unwrap();
+        assert_eq!(d.seal_message_of(user).as_deref(), Some(message.as_str()));
+        assert!(matches!(d.sign_in_plain(user, "old-password", dh, "", "", ""), Err(DirError::BadNameLogin)));
+        assert_eq!(d.sign_in_plain(user, "new-password", dh, "", "", "").unwrap(), user);
+    }
+
+    #[test]
+    fn telegram_signup_rolls_back_if_linking_fails() {
+        let d = dir();
+        d.db.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_telegram BEFORE UPDATE OF security ON users
+             BEGIN SELECT RAISE(ABORT, 'security write failed'); END;"
+        ).unwrap();
+        let dh = [10; 32];
+        assert!(d.register_plain_tg("linkfailure", &dh, "test-password", "", Some(("42", "@tg"))).is_err());
+        assert!(d.identity_for("linkfailure").is_none());
+    }
+
+    #[test]
+    fn passwordless_telegram_keeps_device_lock_and_totp() {
+        use crate::totp;
+
+        let d = dir();
+        let user = "tgpasswordless";
+        let owner = [11; 32];
+        let other = [12; 32];
+        d.register_plain_tg(user, &owner, "test-password", "", Some(("42", "@tg"))).unwrap();
+        assert!(matches!(d.sign_in_telegram(user, "42", &other, "", ""), Err(DirError::WrongTelegram)));
+        d.set_telegram_login(user, "42", true).unwrap();
+        d.set_device_lock(user, true, "").unwrap();
+        assert!(matches!(d.sign_in_telegram(user, "42", &other, "", ""), Err(DirError::DevicesLocked)));
+        d.set_device_lock(user, false, "").unwrap();
+        let secret = d.totp_setup(user).unwrap();
+        let code = format!("{:06}", totp::code_at(&totp::unbase32(&secret).unwrap(), totp::now_step()));
+        let codes = d.totp_enable(user, &code).unwrap();
+        assert!(matches!(d.sign_in_telegram(user, "42", &other, "", ""), Err(DirError::NeedTotp)));
+        assert!(d.device_role(user, &other).is_none());
+        assert_eq!(d.sign_in_telegram(user, "42", &other, "", &codes[0]).unwrap(), user);
+        assert!(d.device_role(user, &other).is_some());
+        d.tg_unlink(user).unwrap();
+        assert!(!d.security_state(user).telegram_login);
+    }
 
     fn peer_user(name: &str, uid: &str, created_at: i64, updated_at: i64) -> FedUser {
         let dh = aqua_core::keys::IdentityKeyPair::generate();

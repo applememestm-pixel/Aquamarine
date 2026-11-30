@@ -103,7 +103,7 @@ export interface GpuStatus { mode: "auto" | "on" | "off"; software: boolean; rea
 /** One device of my account (Settings → Devices). */
 export interface PendingDevice { id: string; name: string; addr: string; at: number; added: number }
 export interface DeviceTrust { pending: PendingDevice[]; trusted: string[]; this: string }
-export interface SecurityState { lock: boolean; totp: boolean; backup_left: number; /** The server requires two-step codes (1.2.0). */ required?: boolean; /** Linked Telegram (@name), 1.2.0-4. */ tg?: string | null }
+export interface SecurityState { lock: boolean; totp: boolean; backup_left: number; /** The server requires two-step codes (1.2.0). */ required?: boolean; /** Linked Telegram (@name), 1.2.0-4. */ tg?: string | null; telegram_login?: boolean }
 
 export interface DeviceInfo {
   addr: string; id: string; primary: boolean; name: string; added: number; online: boolean; current: boolean;
@@ -149,16 +149,18 @@ export const api = {
   verifyEmailCode:    (server_url: string, email: string, code: string): Promise<string> => invoke("verify_email_code", { serverUrl: server_url, email, code }),
   /** A pass for a private server of my network (10 minutes, once). */
   passCreate:         (): Promise<{ pass: string; expires: number; home: string }> => invoke("pass_create"),
+  changeLoginPassword: (login: string, current: string, next: string): Promise<void> => invoke("change_login_password", { login, current, next }),
   /** Sign-up without e-mail (relays 1.2.0-1+): @username + password. */
   signupPlain:        (server_url: string, username: string, password: string, display_name?: string, invite?: string, tg_ticket?: string): Promise<string> => invoke("signup_plain", { serverUrl: server_url, username, password, displayName: display_name ?? null, invite: invite ?? null, tgTicket: tg_ticket ?? null }),
   /** Add this device to an account with two-step verification. */
   signinPlain:        (server_url: string, login: string, password: string, totp?: string, recovery?: string, tg_ticket?: string): Promise<string> => invoke("signin_plain", { serverUrl: server_url, login, password, totp: totp ?? null, recovery: recovery ?? null, tgTicket: tg_ticket ?? null }),
   /** An Android Motion Photo (JPEG with a clip inside) — can go as a live photo. */
   hasMotionClip:      (path: string): Promise<boolean> => invoke("has_motion_clip", { path }),
+  signinTelegramOnly: (server_url: string, login: string, tg_ticket: string, totp?: string): Promise<string> => invoke("signin_telegram_only", { serverUrl: server_url, login, tgTicket: tg_ticket, totp: totp ?? null }),
   /** Telegram sign-in (the relay's bot): start → open `link` → poll. */
   tgLoginStart:       (server_url: string): Promise<{ code: string; link: string; bot: string }> => invoke("tg_login_start", { serverUrl: server_url }),
   tgLoginPoll:        (server_url: string, code: string): Promise<{ done: boolean; ticket?: string; name?: string; error?: string | null }> => invoke("tg_login_poll", { serverUrl: server_url, code }),
-  tgLink:             (ticket: string): Promise<SecurityState> => invoke("tg_link", { ticket }),
+  tgLink:             (ticket: string, telegramLogin?: boolean): Promise<SecurityState> => invoke("tg_link", { ticket, telegramLogin: telegramLogin ?? null }),
   tgUnlink:           (): Promise<SecurityState> => invoke("tg_unlink"),
   registerAccount:    (server_url: string, username: string, ticket: string, display_name: string, about: string, phone: string, password?: string, email?: string): Promise<void> => invoke("register_account", { serverUrl: server_url, username, ticket, displayName: display_name, about, phone, password: password || null, email: email || null }),
   listDevices:        (): Promise<DeviceInfo[]> => invoke("list_devices"),

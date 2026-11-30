@@ -102,12 +102,13 @@
   }
   // ---- Telegram as the second factor (1.2.0-4) ----
   let tgWaiting = $state(false);
-  async function linkTelegram() {
+  async function linkTelegram(telegramLogin?: boolean) {
     tgWaiting = true;
     try {
       const c = await confirmWithTelegram($info?.server_url ?? "");
-      sec = await api.tgLink(c.ticket);
-      showToast(tr("Telegram {name} linked", { name: c.name }));
+      sec = await api.tgLink(c.ticket, telegramLogin);
+      showToast(telegramLogin === undefined ? tr("Telegram {name} linked", { name: c.name })
+        : tr(telegramLogin ? "Passwordless Telegram sign-in enabled" : "Passwordless Telegram sign-in disabled"));
     } catch (e) {
       const m = String(e);
       showToast(/no Telegram bot/i.test(m) ? tr("This server has no Telegram bot — its admin can add one in the panel.") : msg(e), 5000);
@@ -187,11 +188,21 @@
           : $t("Instead of (or besides) the authenticator app: confirm sign-ins on new devices in Telegram, through this server's bot.")}</div>
       </div>
       {#if sec.tg}
-        <button class="mini-btn" disabled={busy} onclick={unlinkTelegram}>{$t("Unlink")}</button>
+        <button class="mini-btn" disabled={busy || tgWaiting} onclick={unlinkTelegram}>{$t("Unlink")}</button>
       {:else}
-        <button class="mini-btn primary" disabled={tgWaiting} onclick={linkTelegram}>{tgWaiting ? $t("Tap Start in the bot…") : $t("Link")}</button>
+        <button class="mini-btn primary" disabled={tgWaiting} onclick={() => linkTelegram()}>{tgWaiting ? $t("Tap Start in the bot…") : $t("Link")}</button>
       {/if}
     </div>
+
+    {#if sec.tg && typeof sec.telegram_login === "boolean"}
+      <button class="toggle-row" disabled={busy || tgWaiting} onclick={() => linkTelegram(!sec?.telegram_login)}>
+        <div class="tr-text">
+          <div class="tr-title">{$t("Sign in with Telegram without a password")}</div>
+          <div class="tr-sub">{tgWaiting ? $t("Tap Start in the bot…") : $t("Confirm this change in your linked Telegram account.")}</div>
+        </div>
+        <span>{sec.telegram_login ? $t("On") : $t("Off")}</span>
+      </button>
+    {/if}
 
     {#if sec.totp || sec.tg}
     <button class="toggle-row" disabled={busy} onclick={() => setLock(!sec?.lock)}>

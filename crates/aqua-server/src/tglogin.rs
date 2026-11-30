@@ -5,9 +5,9 @@
 //! person owns a Telegram account:
 //!
 //! 1. the app asks `POST /v1/auth/tg/start` → `{code, link, bot}`;
-//! 2. the person opens `https://t.me/<bot>?start=aq<code>` and taps Start;
+//! 2. the person opens the bot link and taps Start;
 //! 3. this module reads the bot's messages (`getUpdates`, only while
-//!    someone is waiting), finds `/start aq<code>`, answers in the chat;
+//!    someone is waiting) and checks the separate code carried by the link;
 //! 4. the app asks `POST /v1/auth/tg/poll {code}` → `{done: true, ticket}`.
 //!
 //! The ticket (10 minutes, once) is what sign-up, sign-in and linking take:
@@ -29,6 +29,7 @@ const CODE_TTL: Duration = Duration::from_secs(10 * 60);
 #[derive(Clone)]
 struct Pending {
     at: Instant,
+    poll_secret: String,
     /// Set when the person tapped Start: (Telegram user id, @username or name).
     who: Option<(String, String)>,
     ticket: Option<String>,
@@ -114,10 +115,13 @@ fn ensure_polling(token: String) {
                 let mut b = state();
                 b.codes.retain(|_, p| p.at.elapsed() < CODE_TTL);
                 b.tickets.retain(|_, t| t.at.elapsed() < CODE_TTL);
-                b.codes.values().any(|p| p.who.is_none())
+                let waiting = b.codes.values().any(|p| p.who.is_none());
+                if !waiting {
+                    b.polling = false;
+                }
+                waiting
             };
             if !waiting {
-                state().polling = false;
                 return;
             }
             let body = serde_json::json!({ "offset": offset, "timeout": 25, "allowed_updates": ["message"] });
@@ -136,6 +140,9 @@ fn ensure_polling(token: String) {
             for u in updates.as_array().into_iter().flatten() {
                 offset = offset.max(u["update_id"].as_i64().unwrap_or(0) + 1);
                 let m = &u["message"];
+                if m["chat"]["type"].as_str() != Some("private") {
+                    continue;
+                }
                 let Some(text) = m["text"].as_str() else { continue };
                 let Some(code) = text.trim().strip_prefix("/start").map(str::trim).and_then(|c| c.strip_prefix("aq")) else { continue };
                 let Some(tg_id) = m["from"]["id"].as_i64().map(|i| i.to_string()) else { continue };
@@ -165,7 +172,7 @@ fn ensure_polling(token: String) {
                 let chat = m["chat"]["id"].clone();
                 let _ = call(&token, "sendMessage", serde_json::json!({ "chat_id": chat, "text": reply })).await;
                 if ok {
-                    tracing::info!(tg = %tg_id, "telegram sign-in confirmed");
+                    tracing::info!("telegram sign-in confirmed");
                 }
             }
         }
@@ -186,19 +193,24 @@ pub async fn start() -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let token = crate::packs::bot_token().ok_or_else(no_bot)?;
     let bot = bot_name(&token).await.map_err(|e| (StatusCode::BAD_GATEWAY, format!("Telegram: {e}")))?;
     let code = rand_hex(10);
+    let poll_secret = rand_hex(16);
     {
         let mut b = state();
         b.codes.retain(|_, p| p.at.elapsed() < CODE_TTL);
         if b.codes.len() > 2000 {
             return Err((StatusCode::TOO_MANY_REQUESTS, "too many sign-ins waiting — try again in a minute".into()));
         }
-        b.codes.insert(code.clone(), Pending { at: Instant::now(), who: None, ticket: None });
+        b.codes.insert(code.clone(), Pending { at: Instant::now(), poll_secret: poll_secret.clone(), who: None, ticket: None });
         if !b.polling {
             b.error = None;
         }
     }
     ensure_polling(token);
-    Ok(Json(serde_json::json!({ "code": code, "bot": bot, "link": format!("https://t.me/{bot}?start=aq{code}") })))
+    Ok(Json(serde_json::json!({
+        "code": format!("{code}.{poll_secret}"),
+        "bot": bot,
+        "link": format!("https://t.me/{bot}?start=aq{code}"),
+    })))
 }
 
 #[derive(Deserialize)]
@@ -209,16 +221,19 @@ pub struct PollBody {
 /// `POST /v1/auth/tg/poll {code}` → `{done: false}` or `{done: true, ticket, name}`.
 pub async fn poll(Json(b): Json<PollBody>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let mut book = state();
-    let Some(p) = book.codes.get(&b.code).cloned() else {
-        return Err((StatusCode::NOT_FOUND, "this Telegram sign-in has expired — start again".into()));
-    };
+    let expired = || (StatusCode::NOT_FOUND, "this Telegram sign-in has expired — start again".into());
+    let (code, secret) = b.code.split_once('.').ok_or_else(expired)?;
+    let p = book.codes.get(code).filter(|p| {
+        p.at.elapsed() < CODE_TTL
+            && bool::from(subtle::ConstantTimeEq::ct_eq(p.poll_secret.as_bytes(), secret.as_bytes()))
+    }).cloned().ok_or_else(expired)?;
     let Some((tg_id, tg_name)) = p.who else { return Ok(Json(serde_json::json!({ "done": false, "error": book.error }))) };
     let ticket = match p.ticket {
         Some(t) => t,
         None => {
             let t = rand_hex(16);
             book.tickets.insert(t.clone(), Ticket { at: Instant::now(), tg_id, tg_name: tg_name.clone() });
-            if let Some(p) = book.codes.get_mut(&b.code) { p.ticket = Some(t.clone()); }
+            if let Some(p) = book.codes.get_mut(code) { p.ticket = Some(t.clone()); }
             t
         }
     };

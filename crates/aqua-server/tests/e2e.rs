@@ -1457,6 +1457,12 @@ async fn telegram_is_a_second_factor() {
     let http = test_http();
     let mut a = Client::new("tgone");
     a.login(&http, &base).await;
+    // An expired proof leaves the name free for a fresh confirmation.
+    let r = http.post(format!("{base}/v1/users/signup")).bearer_auth(&a.token)
+        .json(&serde_json::json!({ "username": "tgone", "password": "tg-secret-1", "tg_ticket": "expired" }))
+        .send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 400);
+    assert!(r.text().await.unwrap().contains("Telegram confirmation has expired"));
     let t = aqua_server::tglogin::test_ticket("424242", "@tgperson");
     let r = http.post(format!("{base}/v1/users/signup")).bearer_auth(&a.token)
         .json(&serde_json::json!({ "username": "tgone", "password": "tg-secret-1", "tg_ticket": t })).send().await.unwrap();
@@ -1484,6 +1490,20 @@ async fn telegram_is_a_second_factor() {
     assert_eq!(r.status().as_u16(), 400);
     let got = http.get(format!("{base}/v1/me/backup")).bearer_auth(&b.token).send().await.unwrap().bytes().await.unwrap();
     assert_eq!(&got[..], b"AQBK1-tg");
+
+    let mut passwordless = Client::new("tgone-no-password");
+    passwordless.login(&http, &base).await;
+    let t = aqua_server::tglogin::test_ticket("424242", "@tgperson");
+    let r = http.post(format!("{base}/v1/me/tg")).bearer_auth(&a.token)
+        .json(&serde_json::json!({ "ticket": t, "telegram_login": true }))
+        .send().await.unwrap();
+    assert!(r.status().is_success());
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["telegram_login"].as_bool(), Some(true));
+    let t = aqua_server::tglogin::test_ticket("424242", "@tgperson");
+    let r = http.post(format!("{base}/v1/users/signin")).bearer_auth(&passwordless.token)
+        .json(&serde_json::json!({ "username": "tgone", "password": "", "tg_ticket": t, "telegram_only": true }))
+        .send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
 
     // Unlinked: bound to its devices again.
     let r = http.delete(format!("{base}/v1/me/tg")).bearer_auth(&a.token).send().await.unwrap();
