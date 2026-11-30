@@ -1582,8 +1582,11 @@ impl Directory {
         if password.chars().count() < 8 {
             return Err(DirError::WeakPassword);
         }
+        // Hash before taking the write lock. BEGIN IMMEDIATE avoids having
+        // to upgrade a read snapshot if other relay connections are writing.
+        let verifier = hash_password(password);
         let mut db = self.db.lock().unwrap();
-        let db = db.transaction()?;
+        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let reserved = db
             .query_row(
                 "SELECT 1 FROM renames WHERE old_name=?1 AND at > ?2",
@@ -1613,7 +1616,7 @@ impl Directory {
             "INSERT INTO users (username, identity_dh, email, display_name, about, phone, is_bot, created_at, password)
              VALUES (?1, ?2, NULL, ?3, '', '', 0, ?4, ?5)
              ON CONFLICT(username) DO UPDATE SET display_name=?3, password=?5",
-            rusqlite::params![username, identity_dh.as_slice(), display_name.trim(), now_secs() as i64, hash_password(password)],
+            rusqlite::params![username, identity_dh.as_slice(), display_name.trim(), now_secs() as i64, verifier],
         )?;
         Self::fill_uids(&db);
         if let Some((id, name)) = telegram {
@@ -1642,8 +1645,9 @@ impl Directory {
             return Err(DirError::WeakPassword);
         }
         let uid = if uid.len() == 10 && uid.bytes().all(|b| b.is_ascii_digit()) { uid.to_string() } else { uid_for(identity_dh) };
+        let pw = if password.is_empty() { String::new() } else { hash_password(password) };
         let mut db = self.db.lock().unwrap();
-        let db = db.transaction()?;
+        let db = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if let Ok(owner) = db.query_row("SELECT identity_dh FROM users WHERE username=?1", rusqlite::params![username], |r| r.get::<_, Vec<u8>>(0)) {
             // AQUA-SEC-002: joining never replaces the key an account already
             // has here (before 1.21.0-21 a matching ID was enough, so anyone
@@ -1661,7 +1665,6 @@ impl Directory {
         if Self::reserved_elsewhere(&db, &username, &uid) {
             return Err(DirError::UsernameTaken);
         }
-        let pw = if password.is_empty() { String::new() } else { hash_password(password) };
         db.execute(
             "INSERT INTO users (username, identity_dh, email, display_name, about, phone, is_bot, created_at, password, uid)
              VALUES (?1, ?2, NULL, ?3, '', '', 0, ?4, ?5, ?6)
@@ -1788,7 +1791,7 @@ impl Directory {
             }
         }
         let mut conn = self.db.lock().unwrap();
-        let db = conn.transaction()?;
+        let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let (json, primary, devices): (String, Vec<u8>, String) = db.query_row(
             "SELECT security, identity_dh, devices FROM users WHERE username=?1 AND is_bot=0",
             rusqlite::params![username],
