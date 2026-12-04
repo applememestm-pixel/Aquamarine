@@ -567,6 +567,21 @@ async fn secret_for(password: &str, login: &str) -> Result<String, String> {
     tokio::task::spawn_blocking(move || aqua_client_core::backup::auth_secret(&p, &salt)).await.map_err(|e| e.to_string())
 }
 
+/// Rotate the account password, keeping the separately encrypted backup intact.
+#[tauri::command]
+pub async fn change_login_password(
+    state: State<'_, StdMutex<AppState>>, login: String, current: String, next: String,
+) -> Result<(), String> {
+    if login.trim().is_empty() || current.is_empty() || next.chars().count() < 8 || current == next {
+        return Err("enter a different password of at least 8 characters".into());
+    }
+    let transport = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        .transport.clone().ok_or("not connected")?;
+    let current = secret_for(&current, &login).await?;
+    let next = secret_for(&next, transport.username()).await?;
+    transport.change_password(&current, next).await.map_err(|e| e.to_string())
+}
+
 /// Sign-up without e-mail: @username + password (1.2.0-1). The account
 /// lives on this device until two-step verification is turned on.
 #[tauri::command]
@@ -608,6 +623,22 @@ pub async fn signin_plain(
     let secret = secret_for(&password, &login).await?;
     let name = crate::multidev::this_device_name();
     Transport::signin_account_tg(&server_url, &identity, login.trim(), &secret, &name, &totp.unwrap_or_default(), &check, tg_ticket.as_deref().unwrap_or(""))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Authenticate through a linked Telegram account. Backup decryption is separate.
+#[tauri::command]
+pub async fn signin_telegram_only(
+    state: State<'_, StdMutex<AppState>>,
+    server_url: String,
+    login: String,
+    tg_ticket: String,
+    totp: Option<String>,
+) -> Result<String, String> {
+    let identity = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).identity.clone();
+    let name = crate::multidev::this_device_name();
+    Transport::signin_telegram_only(&server_url, &identity, login.trim(), &name, &totp.unwrap_or_default(), &tg_ticket)
         .await
         .map_err(|e| e.to_string())
 }

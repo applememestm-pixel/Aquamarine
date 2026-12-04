@@ -349,7 +349,7 @@ pub async fn backup_restore(
     };
     // Opened with the recovery key (password forgotten or changed): wrap the
     // data key under the current password too, so it opens the next backups.
-    if phrase.is_some() {
+    if phrase.is_some() && !password.is_empty() {
         let pw = password.clone();
         keys = tokio::task::spawn_blocking(move || { backup::rewrap_password(&mut keys, &pw); keys }).await.map_err(|e| e.to_string())?;
     }

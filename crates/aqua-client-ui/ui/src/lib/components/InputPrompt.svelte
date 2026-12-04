@@ -8,6 +8,7 @@
     monospace?: boolean;
     /** Hidden input (passwords). */
     secret?: boolean;
+    autocomplete?: "username" | "current-password";
   }
 
   export interface PromptSpec {
@@ -41,12 +42,12 @@
 
   $effect(() => {
     const s = $promptSpec;
-    if (s) values = s.fields.map((f) => f.value ?? "");
+    values = s ? s.fields.map((f) => f.value ?? "") : [];
   });
 
   async function submit() {
     const s = $promptSpec;
-    if (!s) return;
+    if (!s || $promptBusy) return;
     promptBusy.set(true);
     promptError.set(null);
     const err = await s.onSubmit(values);
@@ -78,7 +79,7 @@
           <span class="label">{f.label}</span>
           <input
             type={f.secret ? "password" : "text"}
-            autocomplete={f.secret ? "new-password" : "off"}
+            autocomplete={f.autocomplete ?? (f.secret ? "new-password" : "off")}
             placeholder={f.placeholder ?? ""}
             bind:value={values[i]}
             onkeydown={onKey}

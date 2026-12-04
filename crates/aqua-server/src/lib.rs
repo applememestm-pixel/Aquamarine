@@ -1409,6 +1409,11 @@ async fn signup_user(
     Json(body): Json<SignupBody>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
+    let tg = if body.tg_ticket.trim().is_empty() {
+        None
+    } else {
+        Some(tglogin::take(&body.tg_ticket).ok_or((StatusCode::BAD_REQUEST, "the Telegram confirmation has expired — confirm again".to_string()))?)
+    };
     // A pass from a relay of our network: the person already has an account
     // there, so they join with it — same @name and ID, nothing to choose
     // (1.2.0-5: "register once").
@@ -1429,19 +1434,12 @@ async fn signup_user(
     }
     // A new account (not one joining from another relay): one per address.
     let ip = if joined.is_some() { None } else { signup_ip_check(&state, conn.as_ref(), &headers)? };
-    let tg = if body.tg_ticket.trim().is_empty() {
-        None
-    } else {
-        Some(tglogin::take(&body.tg_ticket).ok_or((StatusCode::BAD_REQUEST, "the Telegram confirmation has expired — confirm again".to_string()))?)
-    };
+    let telegram = tg.as_ref().map(|(id, name)| (id.as_str(), name.as_str()));
     let res = match joined {
-        Some(p) => state.directory.register_joined(&name, &p.uid, &dh_pub, &body.password, &body.display_name),
-        None => state.directory.register_plain(&name, &dh_pub, &body.password, &body.display_name),
+        Some(p) => state.directory.register_joined_tg(&name, &p.uid, &dh_pub, &body.password, &body.display_name, telegram),
+        None => state.directory.register_plain_tg(&name, &dh_pub, &body.password, &body.display_name, telegram),
     };
     res.map_err(|e| (match e { directory::DirError::UsernameTaken => StatusCode::CONFLICT, _ => dir_err_status(&e) }, e.to_string()))?;
-    if let Some((id, tg_name)) = tg {
-        state.directory.tg_link(&name, &id, &tg_name).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    }
     if let Some(ip) = ip { state.directory.note_signup(&ip); }
     journal::log(&name, if joined.is_some() { "join" } else { "register" }, "");
     state.fed_kick.notify_waiters();
@@ -1540,13 +1538,20 @@ fn check_pass(state: &AppState, pass: &str) -> Option<PassInfo> {
 }
 
 #[derive(Deserialize)]
-struct TgLinkBody { ticket: String }
+struct TgLinkBody {
+    ticket: String,
+    #[serde(default)]
+    telegram_login: Option<bool>,
+}
 
 /// `POST /v1/me/tg {ticket}` — link the Telegram account a `tglogin` ticket confirmed.
 async fn tg_link(State(state): State<AppState>, Caller(dh): Caller, Json(b): Json<TgLinkBody>) -> Result<Json<directory::SecurityState>, (StatusCode, String)> {
     let me = caller_username(&state, &dh)?;
     let (id, name) = tglogin::take(&b.ticket).ok_or((StatusCode::BAD_REQUEST, "the Telegram confirmation has expired — confirm again".into()))?;
-    state.directory.tg_link(&me, &id, &name).map_err(|e| (dir_err_status(&e), e.to_string()))?;
+    match b.telegram_login {
+        Some(enabled) => state.directory.set_telegram_login(&me, &id, enabled),
+        None => state.directory.tg_link(&me, &id, &name),
+    }.map_err(|e| (dir_err_status(&e), e.to_string()))?;
     journal::log(&me, "tg-link", name);
     state.fed_kick.notify_waiters();
     Ok(Json(security_view(&state, &me)))
@@ -1574,6 +1579,8 @@ struct SigninBody {
     /// A confirmed Telegram sign-in: a second factor for an account linked to it.
     #[serde(default)]
     tg_ticket: String,
+    #[serde(default)]
+    telegram_only: bool,
 }
 
 /// `POST /v1/users/signin` `{username, password, device_name?, totp?, recovery?}`
@@ -1588,10 +1595,13 @@ async fn signin_user(
     } else {
         Some(tglogin::take(&body.tg_ticket).ok_or((StatusCode::BAD_REQUEST, "the Telegram confirmation has expired — confirm again".to_string()))?)
     };
-    let username = state
-        .directory
-        .sign_in_plain_tg(&body.username, &body.password, &dh_pub, &body.device_name, &body.totp, &body.recovery, tg.as_ref().map(|(id, _)| id.as_str()))
-        .map_err(|e| (dir_err_status(&e), e.to_string()))?;
+    let id = tg.as_ref().map(|(id, _)| id.as_str());
+    let username = if body.telegram_only {
+        let id = id.ok_or((StatusCode::BAD_REQUEST, "Telegram confirmation is required".into()))?;
+        state.directory.sign_in_telegram(&body.username, id, &dh_pub, &body.device_name, &body.totp)
+    } else {
+        state.directory.sign_in_plain_tg(&body.username, &body.password, &dh_pub, &body.device_name, &body.totp, &body.recovery, id)
+    }.map_err(|e| (dir_err_status(&e), e.to_string()))?;
     journal::log(&username, "login", body.device_name.clone());
     state.fed_kick.notify_waiters();
     Ok(Json(LoginResp { username }))
@@ -2050,6 +2060,31 @@ async fn seal_put(State(state): State<AppState>, Caller(dh): Caller, Json(b): Js
     let me = caller_username(&state, &dh)?;
     let sign = state.directory.identity_sign(&dh).ok_or((StatusCode::FORBIDDEN, "sign in again".into()))?;
     state.directory.set_seal(&me, &dh, &sign, &b.sig).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct ChangePassword { current: String, verifier: String, signature: String }
+
+/// POST /v1/me/password changes the login verifier on a registered device.
+async fn password_change(State(state): State<AppState>, Caller(dh): Caller, Json(body): Json<ChangePassword>)
+    -> Result<StatusCode, (StatusCode, String)> {
+    let user = caller_username(&state, &dh)?;
+    let sign = state.directory.identity_sign(&dh).ok_or((StatusCode::FORBIDDEN, "sign in again".into()))?;
+    let dir = state.directory.clone();
+    let user_for_change = user.clone();
+    tokio::task::spawn_blocking(move || dir.change_password(&user_for_change, &dh, &sign, &body.current, &body.verifier, &body.signature))
+        .await.map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "password change failed".into()))?
+        .map_err(|e| {
+            let status = match e {
+                directory::DirError::BadNameLogin => StatusCode::FORBIDDEN,
+                directory::DirError::Conflict => StatusCode::CONFLICT,
+                _ => dir_err_status(&e),
+            };
+            (status, e.to_string())
+        })?;
+    state.fed_kick.notify_waiters();
+    journal::log(&user, "password-changed", "");
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3893,6 +3928,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/admin/fed/auth", post(admin_fed_auth))
         .route("/v1/admin/fed/resync", post(admin_fed_resync))
         .route("/v1/me/seal", get(seal_get).put(seal_put))
+        .route("/v1/me/password",      post(password_change))
         .route("/v1/bundle/:user",   post(upload_bundle).get(fetch_bundle))
         .route("/v1/ws",             get(ws_upgrade))
         // Telegram Bot API: /bot<token>/<method> (see tgapi.rs).

@@ -33,6 +33,7 @@
   import { icons } from "../icons";
   import { openFileDialog } from "../dialog";
   import { showToast } from "./Toast.svelte";
+  import { askInput } from "./InputPrompt.svelte";
   import { broadcastPresence, peerPresence, myActivity, shareActivity, myOnline, activityVerb, activityLine, peerStatus, presenceNow } from "../presence";
   import Select from "./Select.svelte";
   import { groupMap, requestJoinGroup } from "../groups";
@@ -639,6 +640,39 @@
     draft = { ...$profile };
     editing = true;
   }
+  function changePassword() {
+    const account = $info;
+    if (!account?.registered || !account.username) return;
+    askInput({
+      title: tr("Change sign-in password"),
+      description: tr("Enter the username or email that was used to set your current password. After the change, use your current @username to sign in. Your encrypted backup still uses its own password or recovery key."),
+      fields: [
+        { label: tr("Original @username or email"), value: account.username, autocomplete: "username" },
+        { label: tr("Current password"), secret: true, autocomplete: "current-password" },
+        { label: tr("New password"), secret: true },
+        { label: tr("Repeat new password"), secret: true },
+      ],
+      submitLabel: tr("Change sign-in password"),
+      onSubmit: async ([login, current, next, repeat]) => {
+        if ($info?.username !== account.username || $info?.server_url !== account.server_url) return tr("Account or server changed. Open the form again.");
+        if (!login.trim() || !current) return tr("Enter your login and current password");
+        if (Array.from(next).length < 8 || next === current) return tr("Enter a different password of at least 8 characters");
+        if (next !== repeat) return tr("The new passwords do not match");
+        try {
+          await api.changeLoginPassword(login.trim(), current, next);
+        } catch (e) {
+          const message = String(e);
+          if (/404|not found/i.test(message)) return tr("This server doesn't support it yet - it needs updating");
+          if (/wrong @username or password/i.test(message)) return tr("Check the original login and current password");
+          if (/too many wrong/i.test(message)) return tr("Too many wrong attempts — try again in 15 minutes");
+          if (/409|conflict/i.test(message)) return tr("The account changed. Try again.");
+          return message;
+        }
+        showToast(tr("Sign-in password changed"));
+        return null;
+      },
+    });
+  }
   function cancelEdit() { editing = false; draft = null; }
   /** What I can put on my profile: any channel, group or server I'm an admin
    *  of — private or public. */
@@ -1008,6 +1042,9 @@
               {#if $profile.music_ver}<button class="btn-ghost small" onclick={removeMusic} disabled={!!uploading}>{$t("Remove")}</button>{/if}
             </div>
           </div>
+          {#if $info?.registered}
+            <button class="btn-ghost" onclick={changePassword}>{$t("Change sign-in password")}</button>
+          {/if}
           <div class="buttons">
             <button class="btn-ghost" onclick={cancelEdit}>{$t("Cancel")}</button>
             <button class="btn-primary" onclick={saveEdit}>{$t("Save")}</button>

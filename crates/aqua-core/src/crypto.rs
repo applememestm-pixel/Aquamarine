@@ -20,6 +20,50 @@ use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Password-verifier format shared by the relay and its clients.
+const PBKDF2_ROUNDS: u32 = 120_000;
+
+fn pbkdf2_sha256(password: &[u8], salt: &[u8], rounds: u32) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    type H = Hmac<sha2::Sha256>;
+    let mut mac = <H as Mac>::new_from_slice(password).expect("hmac key");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut out = u;
+    for _ in 1..rounds {
+        let mut mac = <H as Mac>::new_from_slice(password).expect("hmac key");
+        mac.update(&u);
+        u = mac.finalize().into_bytes().into();
+        for (o, x) in out.iter_mut().zip(u.iter()) { *o ^= x; }
+    }
+    out
+}
+
+pub fn hash_password(password: &str) -> String {
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let h = pbkdf2_sha256(password.as_bytes(), &salt, PBKDF2_ROUNDS);
+    format!("pbkdf2${PBKDF2_ROUNDS}${}${}", hex::encode(salt), hex::encode(h))
+}
+
+pub fn verify_password(password: &str, stored: &str) -> bool {
+    let parts: Vec<&str> = stored.split('$').collect();
+    if parts.len() != 4 || parts[0] != "pbkdf2" { return false; }
+    let (Ok(rounds), Ok(salt), Ok(want)) = (parts[1].parse::<u32>(), hex::decode(parts[2]), hex::decode(parts[3])) else { return false };
+    let got = pbkdf2_sha256(password.as_bytes(), &salt, rounds);
+    // constant-time compare
+    want.len() == got.len() && want.iter().zip(got.iter()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+/// A newly generated password verifier uses the current format and work factor.
+pub fn valid_new_password_verifier(verifier: &str) -> bool {
+    let prefix = format!("pbkdf2${PBKDF2_ROUNDS}$");
+    verifier.strip_prefix(&prefix).and_then(|body| body.split_once('$'))
+        .is_some_and(|(salt, hash)| salt.len() == 32 && hash.len() == 64
+            && salt.bytes().chain(hash.bytes()).all(|byte| byte.is_ascii_hexdigit()))
+}
+
 // ---------- Errors -----------------------------------------------------------
 
 #[derive(Debug, Error)]

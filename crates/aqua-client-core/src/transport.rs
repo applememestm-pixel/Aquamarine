@@ -1000,6 +1000,27 @@ impl Transport {
         Ok(r.json::<Resp>().await?.username)
     }
 
+    /// Sign in to an account opted in to passwordless Telegram authentication.
+    pub async fn signin_telegram_only(
+        server_url: &str, identity: &IdentityKeyPair, login: &str, device_name: &str, totp: &str, tg_ticket: &str,
+    ) -> Result<String, TransportError> {
+        #[derive(serde::Deserialize)]
+        struct Response { username: String }
+
+        let http = http_client()?;
+        check_server(&http, server_url).await?;
+        let token = sign_in(&http, server_url, identity).await?;
+        let url = format!("{}/v1/users/signin", server_url.trim_end_matches('/'));
+        let response = http.post(url).bearer_auth(token).json(&serde_json::json!({
+            "username": login, "password": "", "device_name": device_name,
+            "totp": totp, "tg_ticket": tg_ticket, "telegram_only": true,
+        })).send().await?;
+        if !response.status().is_success() {
+            return Err(TransportError::Server { status: response.status().as_u16(), body: response.text().await.unwrap_or_default() });
+        }
+        Ok(response.json::<Response>().await?.username)
+    }
+
     /// Start a sign-in with Telegram: `{code, link, bot}` (`link` opens the relay's bot).
     pub async fn tg_start(server_url: &str) -> Result<serde_json::Value, TransportError> {
         let http = http_client()?;
@@ -1610,6 +1631,27 @@ impl Transport {
         let sig = hex::encode(self.identity.sign.sign(msg.as_bytes()));
         self.me_call("PUT", "seal", Some(serde_json::json!({ "sig": sig }))).await?;
         Ok(true)
+    }
+
+    /// Sign the new verifier with this account's current security fields.
+    pub async fn change_password(&self, current: &str, next: String) -> Result<(), TransportError> {
+        let seal = self.me_call("GET", "seal", None).await?;
+        let msg = seal["msg"].as_str().unwrap_or_default();
+        let mut fields: Vec<_> = msg.split('\n').collect();
+        let mine = hex::encode(self.identity.public().dh_pub.as_bytes());
+        if fields.len() != 8 || fields[0] != "aqua-account-seal-v1" || fields[1] != self.uid
+            || !(fields[2] == mine || serde_json::from_str::<Vec<serde_json::Value>>(fields[5])
+                .is_ok_and(|devices| devices.iter().any(|device| device["dh"].as_str() == Some(mine.as_str())))) {
+            return Err(TransportError::Server { status: 409, body: "invalid account seal".into() });
+        }
+        let verifier = tokio::task::spawn_blocking(move || aqua_core::crypto::hash_password(&next)).await
+            .map_err(|_| TransportError::Server { status: 500, body: "password change failed".into() })?;
+        fields[3] = &verifier;
+        let signature = hex::encode(self.identity.sign.sign(fields.join("\n").as_bytes()));
+        self.me_call("POST", "password", Some(serde_json::json!({
+            "current": current, "verifier": verifier, "signature": signature,
+        }))).await?;
+        Ok(())
     }
 
     pub async fn me_call(&self, method: &str, path: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, TransportError> {
