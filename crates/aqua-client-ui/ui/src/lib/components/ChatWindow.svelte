@@ -3721,7 +3721,7 @@
   let quickTarget = $state<{ row: Row; left: number; top: number; below: boolean } | null>(null);
   let quickExpanded = $state(false);
   let quickHideTimer: ReturnType<typeof setTimeout> | undefined;
-  const nearReactions = $derived(filterReactions(quickReactions($reactionPack.items)).filter((emoji) => emoji !== favEmoji).slice(0, 5));
+  const nearReactions = $derived(filterReactions(quickReactions($reactionPack.items)).filter((emoji) => emoji !== favEmoji));
 
   function clearQuick() {
     clearTimeout(quickHideTimer);
@@ -3763,13 +3763,53 @@
 
   /** Context menu: show the whole reaction pack instead of the quick 8. */
   let reactAll = $state(false);
+  let reactionPreview = $state<{ token: string; x: number; y: number } | null>(null);
+  let reactionHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  let reactionHeld = false;
+  let reactionStart: { x: number; y: number } | null = null;
+  function startReactionPreview(e: PointerEvent, token: string) {
+    if (e.button !== 0) return;
+    clearTimeout(reactionHoldTimer);
+    reactionHeld = false;
+    reactionStart = { x: e.clientX, y: e.clientY };
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    reactionHoldTimer = setTimeout(() => {
+      reactionHeld = true;
+      reactionPreview = {
+        token,
+        x: Math.max(8, Math.min(window.innerWidth - 112, rect.left + rect.width / 2 - 48)),
+        y: Math.max(8, rect.top - 108),
+      };
+    }, 450);
+  }
+  function moveReactionPreview(e: PointerEvent) {
+    if (reactionStart && Math.hypot(e.clientX - reactionStart.x, e.clientY - reactionStart.y) > 10)
+      stopReactionPreview();
+  }
+  function stopReactionPreview() {
+    clearTimeout(reactionHoldTimer);
+    reactionStart = null;
+    reactionPreview = null;
+  }
+  function chooseReaction(row: Row, token: string) {
+    if (reactionHeld) { reactionHeld = false; return; }
+    reactTo(row, token);
+  }
   /** Which pack the full reaction picker shows ("" = El Taller). */
   let reactTab = $state("");
-  $effect(() => { if (!menu.open) { reactAll = false; reactTab = ""; } });
+  let reactionUnicode = $state<string[]>([]);
+  let reactionPage = $state(100);
+  $effect(() => {
+    if (reactAll && !reactionUnicode.length)
+      void import("../emojiData").then((m) => { reactionUnicode = m.EMOJI_CATS.flatMap((cat) => cat[2].map((item) => item[0])); });
+  });
+  $effect(() => { void reactTab; reactionPage = 100; });
+  $effect(() => { if (!menu.open) { reactAll = false; reactTab = ""; stopReactionPreview(); reactionHeld = false; } });
   let reactTokens = $derived(
     !reactAll ? quickReactions($reactionPack.items)
+      : reactTab === "__unicode__" ? reactionUnicode.slice(0, reactionPage)
       : reactTab ? ($emojiPacks.find((p) => p.name === reactTab)?.items.map((i) => i.token) ?? [])
-      : $reactionPack.items.map((i) => i.token),
+      : allowedReactions ?? ($reactionPack.items.length ? $reactionPack.items.map((i) => i.token) : quickReactions()),
   );
 
   /** Right-click a reaction: which pack it's from, and add that pack. */
@@ -5190,6 +5230,14 @@
                 {#if art}<AnimatedMedia src={art.url} mime={art.mime} alt="" play="hover" />{:else}{emoji}{/if}
               </button>
             {/each}
+            {#if allowedReactions === null || (allowedReactions?.length ?? 0) > nearReactions.length}
+              <button aria-label={$t("All reactions")} title={$t("All reactions")} onclick={() => {
+                const row = target.row, x = target.left, y = target.top;
+                clearQuick();
+                menu = { open: true, row, x, y };
+                reactAll = true;
+              }}>+</button>
+            {/if}
           </div>
         {/if}
       </div>
@@ -5218,27 +5266,43 @@
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="ctx-menu" bind:this={menuEl} class:touch={menu.touch} class:compact use:keepOnScreen style={`left:${menu.x}px; top:${menu.y}px`} role="menu" tabindex="-1" onmousedown={(e) => e.stopPropagation()}>
         <!-- The mouse wheel scrolls the reaction strip sideways (PC had no way to). -->
-        <div class="ctx-reactions" class:expanded={reactAll}
-          use:wheelSideways>
-          {#if reactAll && $emojiPacks.length}
+        <div class="ctx-reactions" class:expanded={reactAll}>
+          {#if reactAll}
             <div class="react-tabs">
               <button class:on={!reactTab} onclick={() => (reactTab = "")}>El Taller</button>
+              {#if allowedReactions === null}<button class:on={reactTab === "__unicode__"} onclick={() => (reactTab = "__unicode__")}>{$t("Emoji")}</button>{/if}
               {#each $emojiPacks.filter((p, i, all) => all.findIndex((q) => q.name === p.name) === i) as p (p.name)}<button class:on={reactTab === p.name} onclick={() => (reactTab = p.name)} title={p.title}>{p.title}</button>{/each}
             </div>
           {/if}
+          <div class="ctx-reaction-scroll" class:expanded={reactAll} use:wheelSideways
+            onscroll={(e) => {
+              const el = e.currentTarget;
+              if (reactTab === "__unicode__" && el.scrollTop + el.clientHeight >= el.scrollHeight - 100)
+                reactionPage = Math.min(reactionPage + 100, reactionUnicode.length);
+            }}>
           {#if favEmoji && !reactAll && $activeChat?.id !== "__saved__"}
             <button class="ctx-emoji fav" onclick={() => reactTo(row, favEmoji)} title={$t("Save to Saved Messages (only you see this mark)")}>{favEmoji}</button>
           {/if}
           {#each [...new Set(filterReactions(reactTokens))].filter((r) => r !== favEmoji) as r (r)}
             {@const ru = reactionUrl(r, $reactionPack.items)}
-            <button class="ctx-emoji" class:pack={!!ru} onclick={() => reactTo(row, r)} title={`React ${parseReaction(r).emoji}`}>
+            <button class="ctx-emoji" class:pack={!!ru} onclick={() => chooseReaction(row, r)}
+              onpointerdown={(e) => startReactionPreview(e, r)} onpointermove={moveReactionPreview}
+              onpointerup={stopReactionPreview} onpointercancel={stopReactionPreview} onpointerleave={stopReactionPreview}
+              title={`React ${parseReaction(r).emoji}`}>
               {#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play={reactAll ? "hover" : "auto"} />{:else}{r}{/if}
             </button>
           {/each}
-          {#if ($reactionPack.items.length > 8 || $emojiPacks.length) && allowedReactions === null}
-            <button class="ctx-emoji more" onclick={() => (reactAll = !reactAll)} title={$t(reactAll ? "Fewer" : "All reactions")}>{$t(reactAll ? "−" : "+")}</button>
+          </div>
+          {#if allowedReactions === null || (allowedReactions?.length ?? 0) > 8}
+            <button class="ctx-emoji more" onclick={() => (reactAll = !reactAll)} aria-label={$t(reactAll ? "Fewer" : "All reactions")} title={$t(reactAll ? "Fewer" : "All reactions")}>{reactAll ? "−" : "+"}</button>
           {/if}
         </div>
+        {#if reactionPreview}
+          {@const media = reactionUrl(reactionPreview.token, $reactionPack.items)}
+          <div class="reaction-preview" style:left={`${reactionPreview.x}px`} style:top={`${reactionPreview.y}px`} aria-hidden="true">
+            {#if media}<AnimatedMedia src={media.url} mime={media.mime} alt="" play="auto" />{:else}{parseReaction(reactionPreview.token).emoji}{/if}
+          </div>
+        {/if}
         {#snippet item(ic: string, label: string, fn: () => void, danger = false)}
           <button class={["ctx-item", danger && "danger"]} role="menuitem" onclick={fn}><span class="ci-ic">{@html ic}</span><span class="ci-tx">{label}</span></button>
         {/snippet}
@@ -7201,13 +7265,13 @@
     display: flex; flex-direction: column; gap: 8px;
     animation: ctx-in 0.1s ease-out;
   }
-  .ctx-menu.touch { width: 262px; }
+  .ctx-menu.touch { width: min(320px, calc(100vw - 24px)); }
   .quick-react { position: fixed; z-index: 25; width: 34px; height: 34px; }
   .quick-react button { display: grid; place-items: center; width: 30px; height: 30px; padding: 5px; border: 0; background: transparent; color: var(--fg); border-radius: 50%; cursor: pointer; font-size: 16px; }
   .quick-react button:hover, .quick-react button:focus-visible { background: var(--bg-hover); }
   .quick-react .quick-react-trigger { width: 34px; height: 34px; padding: 7px; background: var(--bg-surface-2); border: 1px solid var(--border-strong); box-shadow: 0 3px 9px #0003; }
   .quick-react-panel {
-    display: grid; gap: 1px; position: absolute; bottom: calc(100% - 3px); left: 0; padding: 5px 2px;
+    display: grid; gap: 1px; position: absolute; bottom: calc(100% - 3px); left: 0; padding: 5px 2px; max-height: min(45vh, 280px); overflow-y: auto; overscroll-behavior: contain;
     background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 999px;
     box-shadow: 0 4px 14px #0004;
   }
@@ -7239,11 +7303,11 @@
   /* Compact: one small plate — the reaction strip on top as wide as it, a
      hairline, then short text lines (no icons). */
   .ctx-menu.compact { width: 212px; gap: 0; }
-  .ctx-menu.compact.touch { width: 236px; }
+  .ctx-menu.compact.touch { width: min(320px, calc(100vw - 24px)); }
   .ctx-menu.compact .ctx-reactions { border-radius: calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)) 0 0; border-bottom: none; box-shadow: none; padding: 4px 6px; }
   .ctx-menu.compact .ctx-reactions.expanded { border-radius: calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)) 0 0; }
   .ctx-menu.compact .ctx-card { border-radius: 0 0 calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)); padding: 3px 0 5px; }
-  .ctx-menu.compact .ctx-emoji { width: 28px; height: 28px; font-size: 19px; }
+  .ctx-menu.compact .ctx-emoji { width: 38px; height: 38px; font-size: 26px; }
   .ctx-menu.compact :global(.ci-ic) { display: none; }
   .ctx-menu.compact :global(.ctx-item) { min-height: 31px; padding: 0 14px; gap: 0; font-size: 13.5px; font-weight: 600; }
   .ctx-menu.compact.touch :global(.ctx-item) { min-height: 40px; font-size: 15px; }
@@ -7292,17 +7356,21 @@
   /* One line as wide as the menu; the rest scrolls sideways. */
   .ctx-reactions {
     display: flex; gap: 2px; padding: 6px 8px; align-items: center;
-    overflow-x: auto; scrollbar-width: none; border-radius: calc(26px * var(--rk, 1));
+    min-width: 0; border-radius: calc(26px * var(--rk, 1));
   }
-  .ctx-reactions::-webkit-scrollbar { display: none; }
+  .ctx-reaction-scroll { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; }
+  .ctx-reaction-scroll::-webkit-scrollbar { display: none; }
   .ctx-emoji {
-    flex-shrink: 0; width: 34px; height: 34px; border: none; background: transparent;
-    border-radius: 50%; font-size: 24px; cursor: pointer; line-height: 1;
+    flex-shrink: 0; width: 42px; height: 42px; border: none; background: transparent;
+    border-radius: 50%; font-size: 30px; cursor: pointer; line-height: 1;
   }
   .ctx-emoji:hover { background: var(--bg-hover); transform: scale(1.15); }
   .ctx-emoji.pack { padding: 2px; }
   .ctx-emoji.more { font-size: 18px; color: var(--fg-muted); font-weight: 700; }
-  .ctx-reactions.expanded { max-height: 220px; overflow-y: auto; overflow-x: hidden; flex-wrap: wrap; border-radius: calc(16px * var(--rk, 1)); }
+  .ctx-reactions.expanded { flex-wrap: wrap; border-radius: calc(16px * var(--rk, 1)); }
+  .ctx-reaction-scroll.expanded { flex-wrap: wrap; max-height: min(32vh, 260px); overflow-y: auto; overflow-x: hidden; align-content: flex-start; }
+  .reaction-preview { position: fixed; z-index: 150; width: 96px; height: 96px; display: grid; place-items: center; pointer-events: none; background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: calc(20px * var(--rk, 1)); box-shadow: 0 8px 24px #0006; font-size: 68px; }
+  .reaction-preview :global(.am) { width: 80px; height: 80px; }
   .rc-media { width: 18px; height: 18px; display: inline-block; vertical-align: middle; }
 
   /* Reaction chips under a bubble */
@@ -7935,3 +8003,4 @@
   .vd-acts { display: flex; flex-direction: column; gap: 6px; align-items: center; }
   .vd-back { height: 28px; padding: 0 10px; border: none; border-radius: calc(14px * var(--rk, 1)); background: var(--bg-hover); color: var(--fg); cursor: pointer; font-size: 12px; }
 </style>
+

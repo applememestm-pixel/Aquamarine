@@ -442,17 +442,19 @@
   // ---- actions ----
   // ---- Telegram-style preview: press and hold a sticker / custom emoji,
   // slide over others to switch, release to close (nothing is sent).
-  let preview = $state<CItem | SItem | null>(null);
+  let preview = $state<EItem | SItem | null>(null);
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let holdOrigin: { x: number; y: number } | null = null;
   let suppressClick = false;
   const byKey = $derived.by(() => {
-    const m = new Map<string, CItem | SItem>();
-    for (const sec of sections) for (const it of sec.items) if (it.kind !== "unicode") m.set(it.key, it);
+    const m = new Map<string, EItem | SItem>();
+    for (const sec of sections) for (const it of sec.items) m.set(it.key, it);
     return m;
   });
   function holdStart(e: PointerEvent, it: EItem | SItem) {
-    if (it.kind === "unicode" || e.button !== 0) return;
+    if (e.button !== 0) return;
     if (holdTimer) clearTimeout(holdTimer);
+    holdOrigin = { x: e.clientX, y: e.clientY };
     holdTimer = setTimeout(() => {
       holdTimer = null;
       if (document.documentElement.classList.contains("pinching")) return; // two fingers: a pinch
@@ -460,6 +462,9 @@
     }, 320);
   }
   function holdMove(e: PointerEvent) {
+    if (holdTimer && holdOrigin && Math.hypot(e.clientX - holdOrigin.x, e.clientY - holdOrigin.y) > 10) {
+      clearTimeout(holdTimer); holdTimer = null; holdOrigin = null;
+    }
     if (!preview) return;
     const cell = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-pk]");
     const it = cell ? byKey.get(cell.dataset.pk ?? "") : null;
@@ -467,13 +472,26 @@
   }
   function holdEnd() {
     if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+    holdOrigin = null;
     if (preview) {
       // Telegram: let go — the sticker stays big with its menu.
-      held = preview as CItem | SItem;
+      if (preview.kind !== "unicode") held = preview;
       preview = null;
       // Released over another sticker: no click comes to clear this.
       setTimeout(() => (suppressClick = false), 350);
     }
+  }
+  // Space activates a focused button on release; holding it gives keyboard
+  // users the same preview without inserting the emoji accidentally.
+  function keyHoldStart(e: KeyboardEvent, it: UItem) {
+    if (e.key !== " " || e.repeat || holdTimer) return;
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      preview = it; suppressClick = true;
+    }, 320);
+  }
+  function keyHoldEnd(e: KeyboardEvent) {
+    if (e.key === " ") holdEnd();
   }
   /** A held sticker / emoji: its menu (Send, Set as status, Copy, View pack, Remove from recent). */
   let held = $state<CItem | SItem | null>(null);
@@ -800,7 +818,7 @@
 
 {#snippet emojiCell(it: EItem | SItem)}
   {#if it.kind === "unicode"}
-    <button class="cell e" title={it.words.split(" ").slice(0, 4).join(" ")} onclick={() => pick(it)}>{it.u}</button>
+    <button class="cell e" title={it.words.split(" ").slice(0, 4).join(" ")} data-pk={it.key} onpointerdown={(e) => holdStart(e, it)} onkeydown={(e) => keyHoldStart(e, it)} onkeyup={keyHoldEnd} onblur={holdEnd} onclick={() => pickGuarded(it)}>{it.u}</button>
   {:else if it.kind === "custom"}
     <button class="cell e" title={it.emoji} data-pk={it.key} onpointerdown={(e) => holdStart(e, it)} onclick={() => pickGuarded(it)}><AnimatedMedia lazy src={it.url} mime={it.mime} alt={it.emoji} play="hover" /></button>
   {:else}
@@ -819,6 +837,7 @@
     style:left="{pos.left}px"
     style:bottom="{pos.bottom}px"
     role="dialog"
+    tabindex="-1"
     aria-label={$t("Emoji, stickers and GIFs")}
     onpointermove={holdMove}
   >
@@ -1015,9 +1034,13 @@
     {/if}
 
     {#if preview}
-      <div class="pv" class:emoji={preview.kind === "custom"} aria-hidden="true">
-        <div class="pv-media"><AnimatedMedia src={preview.url} mime={preview.mime} alt={preview.emoji} play="auto" /></div>
-        <div class="pv-emoji">{preview.emoji}</div>
+      <div class="pv" class:emoji={preview.kind !== "sticker"} aria-hidden="true">
+        {#if preview.kind === "unicode"}
+          <div class="pv-unicode">{preview.u}</div>
+        {:else}
+          <div class="pv-media"><AnimatedMedia src={preview.url} mime={preview.mime} alt={preview.emoji} play="auto" /></div>
+          <div class="pv-emoji">{preview.emoji}</div>
+        {/if}
       </div>
     {/if}
 
@@ -1057,6 +1080,7 @@
     animation: pv-in 0.14s ease-out;
   }
   .pv-media { width: 220px; height: 220px; }
+  .pv-unicode { font-size: 112px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
   .pv.emoji .pv-media { width: 128px; height: 128px; }
   .pv-emoji { font-size: 28px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
   .held { position: absolute; inset: 0; z-index: 6; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
@@ -1270,7 +1294,7 @@
     .panel.docked .tabs { justify-content: space-around; }
     .panel.docked .tab { padding: 8px 10px 9px; font-size: 13.5px; }
     .panel.docked .grid { grid-template-columns: repeat(8, 1fr); }
-    .panel.docked .grid.stickers { grid-template-columns: repeat(4, 1fr); }
+    .panel.docked .grid.stickers { grid-template-columns: repeat(5, 1fr); }
     .panel.docked .more-wrap { position: absolute; right: 10px; }
     .panel.docked .menu { top: auto; bottom: calc(100% + 6px); }
   }
