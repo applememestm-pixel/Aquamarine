@@ -155,7 +155,7 @@ jobs:
         run: |
           sudo bash tools/apt-update.sh
           sudo timeout 600 apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-            librsvg2-dev patchelf libgtk-3-dev build-essential curl wget file
+            librsvg2-dev patchelf libgtk-3-dev build-essential curl wget file gstreamer1.0-plugins-base gstreamer1.0-plugins-good
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -190,6 +190,13 @@ jobs:
           # RPM refuses "-" in a version, and pre-releases are 1.1.0-N (CLAUDE.md):
           # AppImage + deb get the version as it is, the .rpm gets 1.1.0+N —
           # valid for RPM and newer than 1.1.0, older than 1.1.1, as it should be.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            scanner=$(find /usr/lib -type f -name gst-plugin-scanner -print -quit)
+            test -n "$scanner"
+            export GSTREAMER_HELPERS_DIR
+            GSTREAMER_HELPERS_DIR=$(mktemp -d)
+            install -m 755 "$scanner" "$GSTREAMER_HELPERS_DIR/"
+          fi
           v=$(node -p "require('./tauri.conf.json').version")
           if [ "$RUNNER_OS" = "Linux" ] && [[ "$v" == *-* ]]; then
             cargo tauri build --target ${{ matrix.rust-target }} --bundles appimage,deb || exit 1
@@ -215,12 +222,18 @@ jobs:
           # macOS: DMG (+ zipped .app)
           # (not bundle_dmg.sh's leftover read-write image "rw.<pid>.<name>.dmg")
           find "$base/bundle" -type f -name '*.dmg' ! -name 'rw.*' -exec cp {} dist/ \; 2>/dev/null || true
-          # Linux: AppImage + deb + rpm
-          find "$base/bundle" -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' \) -exec cp {} dist/ \; 2>/dev/null || true
+          # Tauri may download packaging tools into bundle/appimage.
+          # Publish only the client bundle named in the Tauri configuration.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            version=$(node -p "require('./crates/aqua-client-ui/tauri.conf.json').version")
+            appimage="Aquamarine_${version}_amd64.AppImage"
+            cp "$base/bundle/appimage/$appimage" "dist/$appimage"
+            cp "dist/$appimage" dist/Aquamarine.AppImage
+            find "$base/bundle" -type f \( -name '*.deb' -o -name '*.rpm' \) -exec cp {} dist/ \;
+          fi
           # Stable copies so the website can link releases/latest/download/<name>
           shopt -s nullglob
           for f in dist/*-setup.exe; do cp "$f" dist/Aquamarine-Setup.exe; done
-          for f in dist/*.AppImage; do [ "$f" != dist/Aquamarine.AppImage ] && cp "$f" dist/Aquamarine.AppImage; done
           for f in dist/*.dmg; do
             if [ "${{ matrix.name }}" = macos-arm64 ]; then cp "$f" dist/Aquamarine.dmg
             else cp "$f" dist/Aquamarine-Intel.dmg; fi
