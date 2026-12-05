@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@applememestm-pixel/ace": "https://codeload.github.com/applememestm-pixel/ACE/tar.gz/a9559749ce44e3aaa0a60bbe77f776323a597e8c",
-    "@tauri-apps/api": "^2.0.0",
+    "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-autostart": "^2.7.0",
     "@tauri-apps/plugin-biometric": "^2.5.0",
     "@tauri-apps/plugin-dialog": "^2.0.0",
