@@ -98,7 +98,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 name = "aqua-core"
 version = "1.21.0-30"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "chacha20poly1305",
  "ed25519-dalek",
@@ -131,7 +131,7 @@ dependencies = [
  "aqua-core",
  "aqua-nsfw",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "dashmap",
  "form_urlencoded",
