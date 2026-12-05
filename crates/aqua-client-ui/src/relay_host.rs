@@ -137,6 +137,30 @@ pub mod android {
         h.run_mobile_plugin::<serde_json::Value>("pushState", serde_json::json!({ "instance": instance })).map_err(|e| e.to_string())
     }
 
+    pub fn fcm_clear() {
+        if let Some(h) = HANDLE.get() {
+            let _ = h.run_mobile_plugin::<serde_json::Value>("fcmClear", serde_json::json!({}));
+        }
+    }
+
+    pub fn fcm_ready(ready: bool) {
+        if let Some(h) = HANDLE.get() {
+            let _ = h.run_mobile_plugin::<serde_json::Value>(
+                "fcmReady", serde_json::json!({ "ready": ready }),
+            );
+        }
+    }
+
+    pub fn fcm_state(instance: &str, path: Option<&std::path::Path>) -> Result<String, String> {
+        let h = HANDLE.get().ok_or("push is not available")?;
+        h.run_mobile_plugin::<serde_json::Value>(
+            "fcmState",
+            serde_json::json!({ "instance": instance, "path": path }),
+        )
+        .map(|state| state["token"].as_str().unwrap_or_default().to_owned())
+        .map_err(|error| error.to_string())
+    }
+
     /// Start the app over in a fresh process (another account was picked).
     pub fn relaunch() {
         let Some(h) = HANDLE.get() else { return };

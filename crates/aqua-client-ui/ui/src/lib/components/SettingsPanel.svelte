@@ -44,7 +44,7 @@
     await osNotify("Aquamarine", tr("Notifications work 🎉"));
   }
   /** UnifiedPush (push.rs): {on, endpoint, distributor, distributors}. */
-  type PushState = { on?: boolean; endpoint?: string; distributor?: string; distributors?: string[] };
+  type PushState = { fcm_ready?: boolean; on?: boolean; endpoint?: string; distributor?: string; distributors?: string[] };
   let push = $state<PushState>({});
   async function togglePush() {
     try {
@@ -75,7 +75,7 @@
   import { askInput, closeInput } from "./InputPrompt.svelte";
   import AnimatedMedia from "./AnimatedMedia.svelte";
   import type { StickerPack } from "../types";
-  import { ensureNotifyPermission } from "../notify";
+  import { ensureNotifyPermission, notificationPreview } from "../notify";
   import { accounts, loadAccounts, switchAccount, accountsFull } from "../accounts";
   import { api, bytesToDataUrl, assetUrl, type DeviceInfo, type GpuStatus } from "../tauri";
   import { showToast } from "./Toast.svelte";
@@ -497,7 +497,11 @@
   $effect(() => { if ($settingsOpen && section === "devices") void loadDevices(); });
   const invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => (await import("@tauri-apps/api/core")).invoke<T>(cmd, args);
   // After `invoke` exists (it is a const: earlier, opening Settings threw).
-  if (IS_ANDROID) void invoke<PushState>("push_unifiedpush_state").then((v) => (push = v)).catch(() => {});
+  $effect(() => {
+    if (IS_ANDROID && $settingsOpen && section === "notifications") {
+      void invoke<PushState>("push_unifiedpush_state").then((v) => (push = v)).catch(() => {});
+    }
+  });
   // ---- Data and storage (Telegram's "Download path" + "Local storage") ----
   type StConf = { mode: "default" | "temp" | "custom"; custom: string; total_mb: number; cache_mb: number; max_days: number };
   type StInfo = { conf: StConf; downloads: string; default_dir: string; temp_dir: string };
@@ -2083,6 +2087,9 @@
       {#if IS_MOBILE}
       <section class="group">
         <div class="label">{$t("In the background")}</div>
+        {#if push.fcm_ready}
+          <div class="foot-note">{$t("Push notifications are active. Aquamarine wakes when messages arrive.")}</div>
+        {:else}
         <button class="toggle-row" onclick={() => settings.update((x) => ({ ...x, bgConnection: x.bgConnection === false }))}>
           <div class="tr-text"><div class="tr-title">{$t("Stay connected")}</div><div class="tr-sub">{$t("New messages and their notifications arrive while the app is closed. Android shows a quiet notification “Connected” for it.")}</div></div>
           <span class="switch" class:on={$settings.bgConnection !== false}></span>
@@ -2096,6 +2103,7 @@
         </button>
         {#if push.on}
         <div class="foot-note">{push.endpoint ? $t("Through {d}", { d: push.distributor || "" }) : $t("Waiting for the UnifiedPush app…")}</div>
+        {/if}
         {/if}
         {/if}
       </section>
@@ -2119,7 +2127,7 @@
         {#if $settings.notifyDesktop}
           <div class="row">
             <span class="row-label">{$t("Notification shows")}</span>
-            <Select class="sel" value={$settings.notifyPreview ?? "none"} options={[{ value: "full", label: $t("Sender and text") }, { value: "sender", label: $t("Only the sender") }, { value: "none", label: $t("Only \"New message\"") }]}
+            <Select class="sel" value={notificationPreview($settings)} options={[{ value: "full", label: $t("Sender and text") }, { value: "sender", label: $t("Only the sender") }, { value: "none", label: $t("Only \"New message\"") }]}
               onchange={(v) => settings.update((s) => ({ ...s, notifyPreview: v as "full" | "sender" | "none" }))} />
           </div>
           <button class="mini-btn" onclick={testNotification}>{$t("Send a test notification")}</button>

@@ -119,6 +119,7 @@ dependencies = [
  "futures-util",
  "hex",
  "infer",
+ "jni",
  "keyring",
  "libc",
  "log",

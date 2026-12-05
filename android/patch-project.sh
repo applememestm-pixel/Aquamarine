@@ -179,6 +179,7 @@ if ! grep -q '^abiList=' "$GP"; then
   printf '\n# Aquamarine: ABIs built when running from Android Studio\nabiList=arm64-v8a,x86_64\narchList=arm64,x86_64\ntargetList=aarch64,x86_64\n' >> "$GP"
   echo '[patch] Studio builds arm64 + x86_64'
 fi
+python3 "$HERE/configure-fcm.py" "$APP"
 BG="$APP/build.gradle.kts"
 if ! grep -q aquamarine-default-variant "$BG"; then
   printf '\n// aquamarine-default-variant\nandroid {\n    productFlavors {\n        getByName("universal") { isDefault = true }\n    }\n}\n' >> "$BG"

@@ -501,6 +501,8 @@ jobs:
 
       - name: Generate Android project
         working-directory: crates/aqua-client-ui
+        env:
+          AQUA_FIREBASE_ANDROID_JSON: ${{ secrets.AQUA_FIREBASE_ANDROID_JSON }}
         run: |
           cargo tauri android init --ci
           # Calls need mic + camera; notifications; legacy Downloads write.
@@ -518,6 +520,7 @@ jobs:
           cp ../../android/AquaMesh.kt "$(dirname "$(find gen/android/app/src/main/java -name MainActivity.kt | head -1)")/AquaMesh.kt"
           # Server on this device: a foreground service keeps the in-app relay alive
           cp ../../android/AquaRelay.kt "$(dirname "$(find gen/android/app/src/main/java -name MainActivity.kt | head -1)")/AquaRelay.kt"
+          python3 ../../android/configure-fcm.py gen/android/app
           mkdir -p gen/android/app/src/main/res/drawable
           cp ../../android/res/drawable/ic_stat_aquamarine.xml gen/android/app/src/main/res/drawable/
           fgs='<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application'

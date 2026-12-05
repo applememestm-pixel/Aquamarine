@@ -70,6 +70,19 @@ pub fn load_all(vault: &Vault) -> Vec<(String, ChatSummary, Vec<ChatMessage>)> {
     out
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn load_summary(vault: &Vault, id: &str) -> Option<ChatSummary> {
+    #[derive(Deserialize)]
+    struct SummaryOnly {
+        summary: ChatSummary,
+    }
+
+    let raw = vault.get_record(&format!("{PREFIX}{id}")).ok()??;
+    let json = decompress(&raw)?;
+    let stored: SummaryOnly = serde_json::from_slice(&json).ok()?;
+    Some(stored.summary)
+}
+
 pub fn load_groups(vault: &Vault) -> Option<HashMap<String, Group>> {
     let raw = vault.get_record(GROUPS_KEY).ok().flatten()?;
     let json = decompress(&raw)?;

@@ -3346,6 +3346,22 @@ impl Directory {
             .unwrap_or_default()
     }
 
+    /// A bounded snapshot of recent envelopes for wake-up previews.
+    /// The WebSocket delivery path still owns acknowledgment and removal.
+    pub(crate) fn inbox_recent(&self, user: &str) -> Result<Vec<Vec<u8>>, DirError> {
+        let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_secs().saturating_sub(Self::INBOX_TTL_SECS) as i64;
+        let mut query = db.prepare(
+            "SELECT msg FROM (
+                SELECT id, msg FROM inbox
+                WHERE user = ?1 AND at >= ?2 AND length(msg) <= 65536
+                ORDER BY id DESC LIMIT 32
+             ) ORDER BY id",
+        )?;
+        let rows = query.query_map(rusqlite::params![user, cutoff], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Write the WAL back into the database file (before copying it).
     pub fn checkpoint(&self) {
         let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5115,6 +5131,8 @@ mod tests {
         d.inbox_push("bkuser", b"one").unwrap();
         d.inbox_push("bkuser", b"two").unwrap();
         d.inbox_push("other", b"x").unwrap();
+        assert_eq!(d.inbox_recent("bkuser").unwrap(), vec![b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(d.inbox_recent("bkuser").unwrap().len(), 2);
         let got = d.inbox_take("bkuser");
         assert_eq!(got.iter().map(|(_, m)| m.as_slice()).collect::<Vec<_>>(), vec![&b"one"[..], &b"two"[..]]);
         d.inbox_ack(got[0].0);

@@ -19,7 +19,7 @@ use tauri::State;
 
 use crate::state::AppState;
 
-const KEY: &str = "lock:conf";
+pub(crate) const KEY: &str = "lock:conf";
 static LOCKED: AtomicBool = AtomicBool::new(false);
 /// Wrong tries in a row, and when the next try is allowed (unix ms).
 static FAILS: StdMutex<(u32, u64)> = StdMutex::new((0, 0));

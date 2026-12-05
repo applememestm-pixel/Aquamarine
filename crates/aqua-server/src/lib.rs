@@ -767,8 +767,22 @@ async fn ws_run(mut socket: WebSocket, state: AppState, me: UserId, acks: bool) 
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await;
     let mut heard = std::time::Instant::now();
+    let wake_delay = std::time::Duration::from_secs(4);
+    let mut wake_at = (!pending.is_empty()).then(|| tokio::time::Instant::now() + wake_delay);
     loop {
+        if pending.is_empty() {
+            wake_at = None;
+        }
         tokio::select! {
+            _ = async {
+                match wake_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                push::wake_unconfirmed(&state, &me);
+                wake_at = None;
+            }
             _ = ping.tick() => {
                 if heard.elapsed() > std::time::Duration::from_secs(80) {
                     tracing::info!(user = %me, "WS: silent for 80 s, dropping");
@@ -783,6 +797,9 @@ async fn ws_run(mut socket: WebSocket, state: AppState, me: UserId, acks: bool) 
                 Some(m) if acks => {
                     if !send_tracked(&mut socket, &state, &me, &mut pending, m, None).await {
                         break;
+                    }
+                    if !pending.is_empty() && wake_at.is_none() {
+                        wake_at = Some(tokio::time::Instant::now() + wake_delay);
                     }
                 }
                 Some(m) => match serde_json::to_vec(&m) {
@@ -827,10 +844,14 @@ async fn ws_run(mut socket: WebSocket, state: AppState, me: UserId, acks: bool) 
     }
     // Handed to this connection but never sent: keep them for the next one.
     rx.close();
+    let mut has_pending = !pending.is_empty();
     while let Ok(m) = rx.try_recv() {
         if let Ok(bytes) = serde_json::to_vec(&m) {
-            let _ = state.directory.inbox_push(&me, &bytes);
+            has_pending |= state.directory.inbox_push(&me, &bytes).is_ok();
         }
+    }
+    if has_pending {
+        push::wake_unconfirmed(&state, &me);
     }
     state.directory.touch_seen(base_user(&me));
 }
@@ -2127,7 +2148,7 @@ struct PushSet { kind: String, endpoint: String }
 /// `POST /v1/me/push {kind: "unifiedpush" | "gateway", endpoint}` — where
 /// this device can be woken while it isn't connected (push.rs). Optional:
 /// without it the device gets its messages when it connects, as always.
-async fn push_set(State(state): State<AppState>, Caller(dh): Caller, Json(b): Json<PushSet>) -> Result<StatusCode, (StatusCode, String)> {
+async fn push_set(State(state): State<AppState>, Caller(dh): Caller, Json(b): Json<PushSet>) -> Result<impl IntoResponse, (StatusCode, String)> {
     let me = caller_username(&state, &dh)?;
     let endpoint = b.endpoint.trim().to_string();
     match b.kind.as_str() {
@@ -2139,7 +2160,30 @@ async fn push_set(State(state): State<AppState>, Caller(dh): Caller, Json(b): Js
         _ => return Err((StatusCode::BAD_REQUEST, "kind: unifiedpush or gateway".into())),
     }
     state.directory.push_register(&me, &hex::encode(dh), &b.kind, &endpoint).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NO_CONTENT, [("x-aqua-push-preview", "1")]))
+}
+
+/// Read pending encrypted messages for this device without acknowledging them.
+async fn push_inbox(
+    State(state): State<AppState>,
+    Caller(dh): Caller,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let user = caller_username(&state, &dh)?;
+    let address = match state.directory.device_role(&user, &dh) {
+        Some(true) => user,
+        Some(false) => format!("{user}~{}", directory::device_id(&dh)),
+        None => return Err((StatusCode::FORBIDDEN, "device is no longer registered".into())),
+    };
+    let queued = tokio::task::spawn_blocking(move || state.directory.inbox_recent(&address))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "could not read inbox".into()))?;
+    let messages: Vec<RelayMessage> = queued.iter()
+        .filter_map(|bytes| serde_json::from_slice(bytes).ok())
+        .filter(|message: &RelayMessage| matches!(message.kind, PayloadKind::Initial | PayloadKind::Envelope))
+        .collect();
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], Json(messages)))
 }
 
 /// `DELETE /v1/me/push` — stop waking this device.
@@ -3875,6 +3919,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/devices/:user",      get(get_devices))
         .route("/v1/me/devices",         get(my_devices))
         .route("/v1/me/push",            post(push_set).delete(push_unset))
+        .route("/v1/me/push/inbox",      get(push_inbox))
         .route("/v1/me/username",        post(change_username))
         .route("/v1/me",                 get(whoami))
         .route("/v1/users/by-id/:uid",   get(user_by_id))

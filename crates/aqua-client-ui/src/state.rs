@@ -1290,7 +1290,7 @@ struct ConnectionHints {
     username: Option<String>,
 }
 
-fn load_connection_hints(dir: &std::path::Path) -> (Option<String>, Option<String>) {
+pub(crate) fn load_connection_hints(dir: &std::path::Path) -> (Option<String>, Option<String>) {
     let path = dir.join(CONNECTION_FILE);
     let Ok(bytes) = std::fs::read(&path) else { return (None, None); };
     match serde_json::from_slice::<ConnectionHints>(&bytes) {

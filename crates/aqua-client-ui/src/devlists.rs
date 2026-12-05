@@ -95,6 +95,15 @@ pub fn allowed(app: &AppHandle, user: &str, dh: &[u8]) -> bool {
     accepted(app, user).is_none_or(|l| l.has_dh(dh))
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn allowed_from_disk(dir: &std::path::Path, user: &str, dh: &[u8]) -> bool {
+    match std::fs::read(dir.join(FILE)) {
+        Ok(bytes) => serde_json::from_slice::<Book>(&bytes)
+            .is_ok_and(|book| book.lists.get(user).is_none_or(|list| list.has_dh(dh))),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// Look at `user`'s list on the relay (at most once a minute unless
 /// `force`) and take it if it chains from the accepted one.
 pub async fn refresh(app: &AppHandle, transport: &Transport, user: &str, force: bool) {
