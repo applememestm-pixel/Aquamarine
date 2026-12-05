@@ -61,6 +61,8 @@
   import { publishMyProfile } from "../people";
   import { loadActiveMessages } from "../stores";
   import { stickerState, stickerKey, noteSticker, clearRecentStickers, notePack } from "../stickerSync";
+  import EmojiArt from "./EmojiArt.svelte";
+  import { IS_MOBILE } from "../platform";
   import AnimatedMedia from "./AnimatedMedia.svelte";
   import { stickerVerdict, refreshPackRules, showAdult, showTeen } from "../packRules";
   import { reactionPack, emojiFromFile, REACTION_PACK, loadReactionPack, loadEmojiPacks } from "../reactionPack";
@@ -818,7 +820,7 @@
 
 {#snippet emojiCell(it: EItem | SItem)}
   {#if it.kind === "unicode"}
-    <button class="cell e" title={it.words.split(" ").slice(0, 4).join(" ")} data-pk={it.key} onpointerdown={(e) => holdStart(e, it)} onkeydown={(e) => keyHoldStart(e, it)} onkeyup={keyHoldEnd} onblur={holdEnd} onclick={() => pickGuarded(it)}>{it.u}</button>
+    <button class="cell e" title={it.words.split(" ").slice(0, 4).join(" ")} data-pk={it.key} onpointerdown={(e) => holdStart(e, it)} onkeydown={(e) => keyHoldStart(e, it)} onkeyup={keyHoldEnd} onblur={holdEnd} onclick={() => pickGuarded(it)}><EmojiArt token={it.u} play="hover" /></button>
   {:else if it.kind === "custom"}
     <button class="cell e" title={it.emoji} data-pk={it.key} onpointerdown={(e) => holdStart(e, it)} onclick={() => pickGuarded(it)}><AnimatedMedia lazy src={it.url} mime={it.mime} alt={it.emoji} play="hover" /></button>
   {:else}
@@ -831,6 +833,7 @@
     bind:this={panel}
     data-media-picker
     class="panel"
+    class:desktop={!IS_MOBILE}
     class:drop={dropHover}
     class:docked={phone()}
     class:from-right={fromRight && !phone()}
@@ -1036,7 +1039,7 @@
     {#if preview}
       <div class="pv" class:emoji={preview.kind !== "sticker"} aria-hidden="true">
         {#if preview.kind === "unicode"}
-          <div class="pv-unicode">{preview.u}</div>
+          <div class="pv-unicode"><EmojiArt token={preview.u} play="auto" /></div>
         {:else}
           <div class="pv-media"><AnimatedMedia src={preview.url} mime={preview.mime} alt={preview.emoji} play="auto" /></div>
           <div class="pv-emoji">{preview.emoji}</div>
@@ -1168,10 +1171,12 @@
     background: linear-gradient(var(--bg-surface) 70%, transparent);
   }
   .grid { display: grid; grid-template-columns: repeat(9, 1fr); gap: 0; }
+  .panel.desktop .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .grid.stickers { grid-template-columns: repeat(5, 1fr); gap: 6px; padding: 0 2px; }
   .cell {
     aspect-ratio: 1; border: none; background: transparent; border-radius: calc(8px * var(--rk, 1)); cursor: pointer;
     display: grid; place-items: center; padding: 3px; min-width: 0;
+    transition: background-color 140ms ease, transform 180ms var(--ease-out);
   }
   .cell.e { font-size: 26px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
   .cell.s { padding: 4px; border-radius: calc(10px * var(--rk, 1)); }
@@ -1293,8 +1298,8 @@
     .panel.docked .top { order: 9; justify-content: center; position: relative; padding: 0 44px 2px; border-bottom: none; border-top: 1px solid var(--border); }
     .panel.docked .tabs { justify-content: space-around; }
     .panel.docked .tab { padding: 8px 10px 9px; font-size: 13.5px; }
-    .panel.docked .grid { grid-template-columns: repeat(8, 1fr); }
-    .panel.docked .grid.stickers { grid-template-columns: repeat(5, 1fr); }
+    .panel.docked:not(.desktop) .grid { grid-template-columns: repeat(8, 1fr); }
+    .panel.docked:not(.desktop) .grid.stickers { grid-template-columns: repeat(5, 1fr); }
     .panel.docked .more-wrap { position: absolute; right: 10px; }
     .panel.docked .menu { top: auto; bottom: calc(100% + 6px); }
   }

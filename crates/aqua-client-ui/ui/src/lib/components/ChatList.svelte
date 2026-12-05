@@ -23,9 +23,8 @@
   import { unsupportedKind } from "../compat";
   import { t, tr, lang } from "../i18n";
   import { scale as scaleIn } from "svelte/transition";
-  import { flip } from "svelte/animate";
   import { calm, motionMs } from "../motion";
-  import { cubicOut, backOut } from "svelte/easing";
+  import { cubicOut } from "svelte/easing";
   import { avatars, peerCards, clans } from "../people";
   import ClanTag from "./ClanTag.svelte";
   import OfficialMark from "./OfficialMark.svelte";
@@ -1051,6 +1050,57 @@
   {/if}
 {/snippet}
 
+{#snippet composeMenu()}
+    <div class="plus-wrap" class:desktop-compose={!IS_MOBILE}>
+      <button
+        class="plus-btn"
+        aria-expanded={plusMenuOpen}
+        onclick={() => (plusMenuOpen = !plusMenuOpen)}
+        title={$t("New chat, group or channel")}
+        aria-label={$t("New")}
+      >
+        <svg class="plus-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      </button>
+      {#if plusMenuOpen}
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="plus-pop" class:drawer={IS_MOBILE} role="menu" tabindex="-1">
+          {#if IS_MOBILE}
+            <div class="drawer-head">
+              <button data-x onclick={() => (plusMenuOpen = false)} aria-label={$t("Close")}>×</button>
+              <button class="drawer-profile" onclick={() => { plusMenuOpen = false; openAccounts(); }}>
+                <span>{$profile.display_name || $info?.username || "Aquamarine"}</span>
+                <small>@{$info?.username ?? ""}</small>
+              </button>
+            </div>
+            <button onclick={() => { plusMenuOpen = false; openNewChatDialog(); }}>{$t("New chat")}</button>
+            <button onclick={() => { plusMenuOpen = false; openNewGroup("group"); }}>{$t("New group")}</button>
+            <button onclick={() => { plusMenuOpen = false; openNewGroup("channel"); }}>{$t("New channel")}</button>
+          {/if}
+          {#if !IS_MOBILE}
+            <button onclick={() => { plusMenuOpen = false; openNewChatDialog(); }}>{$t("New chat")}</button>
+            <button onclick={() => { plusMenuOpen = false; openNewGroup("group"); }}>{$t("New group")}</button>
+            <button onclick={() => { plusMenuOpen = false; openNewGroup("supergroup"); }}>{$t("New server")}</button>
+          {/if}
+          {#if !$storiesOff}<button onclick={() => { plusMenuOpen = false; void addStory(IS_MOBILE ? "camera" : "gallery"); }}>{$t("Add a story")}</button>{/if}
+          {#if IS_MOBILE}
+            <!-- Telegram's ⋮: Saved Messages, day / night, the server. -->
+            {#if storiesHere}<button onclick={() => { plusMenuOpen = false; openStrip(); }}>{$t("Stories")}</button>{/if}
+            <button onclick={() => { plusMenuOpen = false; openAccounts(); }}>{$t("Accounts")}</button>
+            <button onclick={() => { plusMenuOpen = false; void selectChat("__saved__"); }}>{$t("Saved Messages")}</button>
+            <button onclick={() => { plusMenuOpen = false; toggleDayNight(); }}>{$t(shownMode($themeSettings) === "light" ? "Night mode" : "Day mode")}</button>
+            <button onclick={() => { plusMenuOpen = false; openServers(); }}>{$t("Server")}</button>
+          {/if}
+          {#if !IS_MOBILE}
+            <button onclick={() => { plusMenuOpen = false; openNewGroup("channel"); }}>{$t("New channel")}</button>
+            <button onclick={() => { plusMenuOpen = false; openNewGroup("community"); }}>{$t("New community")}</button>
+          {/if}
+          {#if $chats.some((c) => c.unread > 0)}<button onclick={() => { plusMenuOpen = false; markAllRead(); }}>{$t("Mark all as read")}</button>{/if}
+        </div>
+        <button class="plus-scrim" aria-label={$t("Close")} onclick={() => (plusMenuOpen = false)}></button>
+      {/if}
+    </div>
+{/snippet}
+
 <aside class="list" class:resizing class:compact class:lines3={$chatLines === 3} class:has-active={!!$activeId} class:desktop-list={!IS_MOBILE}>
   {#if $themeSettings.snow}
     <!-- exteraGram's snow: a few flakes drifting over the list (sparser now). -->
@@ -1146,6 +1196,7 @@
     </div>
     </div>
   {/if}
+  {#if !IS_MOBILE && compact}<div class="compact-compose">{@render composeMenu()}</div>{/if}
   <div class="list-header">
     {#if !IS_MOBILE}{@render stack()}{@render headExtras()}{/if}
     {#if inServer && !compact}
@@ -1153,6 +1204,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
       </button>
     {/if}
+    {#if !IS_MOBILE && !compact}{@render composeMenu()}{/if}
     <label class="search">
       {@html icons.search}
       <input
@@ -1376,7 +1428,6 @@
         class="chat-item"
         class:grp={!!g}
         class:alt={ci % 2 === 1}
-        animate:flip={{ duration: motionMs(260), easing: cubicOut }}
         title={compact ? (g ? g.name : c.name) : undefined}
         class:active={!g && c.id === $activeId}
         class:kb={ci === kbIndex}
@@ -1411,7 +1462,7 @@
             <div class="chat-row-2">
               <span class="chat-preview"><span class="me-prefix">{memberLabel(g.name, c.name)}:</span> {previewText(c.preview)}</span>
               {#if n > 0}
-                {#key n}<span class="chat-badge" class:muted={groupMuted(en)} in:scaleIn={{ start: 0.4, duration: motionMs(260), easing: backOut }}>{n}</span>{/key}
+                {#key n}<span class="chat-badge" class:muted={groupMuted(en)} in:scaleIn={{ start: 0.82, duration: motionMs(180), easing: cubicOut }}>{n}</span>{/key}
               {/if}
             </div>
           </div>
@@ -1469,7 +1520,7 @@
             {/if}
             {#if c.unread_mentions}<span class="mention-badge" title={$t("Unread mentions")} aria-label={$t("Unread mentions")}>@</span>{/if}
             {#if c.unread > 0 && c.id !== $activeId}
-              {#key c.unread}<span class="chat-badge" class:muted={c.channel || $mutedChats.has(c.id)} in:scaleIn={{ start: 0.4, duration: motionMs(260), easing: backOut }}>{c.unread}</span>{/key}
+              {#key c.unread}<span class="chat-badge" class:muted={c.channel || $mutedChats.has(c.id)} in:scaleIn={{ start: 0.82, duration: motionMs(180), easing: cubicOut }}>{c.unread}</span>{/key}
             {:else if $markedUnread.has(c.id) && c.id !== $activeId}
               <span class="chat-badge mark" title={$t("Marked as unread")}></span>
             {:else if $pinnedChats.includes(c.id)}
@@ -1489,54 +1540,7 @@
     {/each}
   </div>
 
-    <div class="plus-wrap" class:desktop-compose={!IS_MOBILE}>
-      <button
-        class="plus-btn"
-        class:nudge={$visibleChats.every((c) => !c.live)}
-        onclick={() => (plusMenuOpen = !plusMenuOpen)}
-        title={$t("New chat, group or channel")}
-        aria-label={$t("New")}
-      >
-        <svg class="plus-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
-      </button>
-      {#if plusMenuOpen}
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="plus-pop" class:drawer={IS_MOBILE} role="menu" tabindex="-1">
-          {#if IS_MOBILE}
-            <div class="drawer-head">
-              <button data-x onclick={() => (plusMenuOpen = false)} aria-label={$t("Close")}>×</button>
-              <button class="drawer-profile" onclick={() => { plusMenuOpen = false; openAccounts(); }}>
-                <span>{$profile.display_name || $info?.username || "Aquamarine"}</span>
-                <small>@{$info?.username ?? ""}</small>
-              </button>
-            </div>
-            <button onclick={() => { plusMenuOpen = false; openNewChatDialog(); }}>{$t("New chat")}</button>
-            <button onclick={() => { plusMenuOpen = false; openNewGroup("group"); }}>{$t("New group")}</button>
-            <button onclick={() => { plusMenuOpen = false; openNewGroup("channel"); }}>{$t("New channel")}</button>
-          {/if}
-          {#if !IS_MOBILE}
-            <button onclick={() => { plusMenuOpen = false; openNewChatDialog(); }}>{$t("New chat")}</button>
-            <button onclick={() => { plusMenuOpen = false; openNewGroup("group"); }}>{$t("New group")}</button>
-            <button onclick={() => { plusMenuOpen = false; openNewGroup("supergroup"); }}>{$t("New server")}</button>
-          {/if}
-          {#if !$storiesOff}<button onclick={() => { plusMenuOpen = false; void addStory(IS_MOBILE ? "camera" : "gallery"); }}>{$t("Add a story")}</button>{/if}
-          {#if IS_MOBILE}
-            <!-- Telegram's ⋮: Saved Messages, day / night, the server. -->
-            {#if storiesHere}<button onclick={() => { plusMenuOpen = false; openStrip(); }}>{$t("Stories")}</button>{/if}
-            <button onclick={() => { plusMenuOpen = false; openAccounts(); }}>{$t("Accounts")}</button>
-            <button onclick={() => { plusMenuOpen = false; void selectChat("__saved__"); }}>{$t("Saved Messages")}</button>
-            <button onclick={() => { plusMenuOpen = false; toggleDayNight(); }}>{$t(shownMode($themeSettings) === "light" ? "Night mode" : "Day mode")}</button>
-            <button onclick={() => { plusMenuOpen = false; openServers(); }}>{$t("Server")}</button>
-          {/if}
-          {#if !IS_MOBILE}
-            <button onclick={() => { plusMenuOpen = false; openNewGroup("channel"); }}>{$t("New channel")}</button>
-            <button onclick={() => { plusMenuOpen = false; openNewGroup("community"); }}>{$t("New community")}</button>
-          {/if}
-          {#if $chats.some((c) => c.unread > 0)}<button onclick={() => { plusMenuOpen = false; markAllRead(); }}>{$t("Mark all as read")}</button>{/if}
-        </div>
-        <button class="plus-scrim" aria-label={$t("Close")} onclick={() => (plusMenuOpen = false)}></button>
-      {/if}
-    </div>
+  {#if IS_MOBILE}{@render composeMenu()}{/if}
   {#if IS_MOBILE && !searchMode && !sel.length}
     {#if fabOpen}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -2059,17 +2063,17 @@
     border-radius: calc(4px * var(--rk, 1));
     border: 1px solid var(--border);
   }
-  /* Small square "+" button next to the search bar. Pulses while
-     the user has no real chats yet so it reads as the primary
-     action, otherwise it sits quietly. */
   .plus-wrap { position: relative; flex-shrink: 0; }
-  .plus-wrap.desktop-compose { position: absolute; bottom: 18px; right: 18px; z-index: 35; }
-  .desktop-list:not(.compact) .chats { padding-bottom: 68px; }
-  .list.compact .desktop-compose { right: 8px; bottom: 10px; }
-  .list.compact .desktop-compose .plus-btn { width: 36px; height: 36px; }
-  .list.compact .desktop-compose .plus-pop { left: 0; right: auto; }
-  .desktop-compose .plus-btn { width: 48px; height: 48px; border-radius: calc(16px * var(--rk, 1)); }
-  .desktop-compose .plus-pop { top: auto; bottom: calc(100% + 8px); }
+  .desktop-compose { z-index: 35; }
+  .compact-compose { align-self: center; padding: 6px 0; }
+  .desktop-compose .plus-pop { left: 0; right: auto; }
+  .desktop-compose .plus-btn {
+    width: 36px; height: 36px; background: var(--bg-input); color: var(--fg-muted);
+    border: 1px solid var(--border); box-shadow: none;
+  }
+  .desktop-compose .plus-btn:hover, .desktop-compose .plus-btn[aria-expanded="true"] {
+    background: var(--accent-soft); color: var(--accent); box-shadow: none;
+  }
   .plus-pop {
     position: absolute; top: 42px; right: 0; z-index: 40;
     background: var(--bg-shell); border: 1px solid var(--border-strong);
@@ -2105,7 +2109,7 @@
     cursor: pointer;
     flex-shrink: 0;
     box-shadow: 0 4px 14px -6px var(--accent-glow);
-    transition: all 0.15s ease;
+    transition: background-color 160ms ease, color 160ms ease, transform 180ms var(--ease-out);
   }
   .plus-btn:hover {
     transform: translateY(-1px);
@@ -2114,13 +2118,6 @@
   .plus-glyph { width: 18px; height: 18px; display: block; }
   .search input { min-width: 0; }
   @container (max-width: 300px) { .search-kbd { display: none; } }
-  .plus-btn.nudge {
-    animation: plus-pulse 1.8s ease-in-out infinite;
-  }
-  @keyframes plus-pulse {
-    0%, 100% { box-shadow: 0 4px 14px -6px var(--accent-glow), 0 0 0 0 var(--accent-glow); }
-    50%      { box-shadow: 0 4px 14px -6px var(--accent-glow), 0 0 0 6px color-mix(in srgb, var(--accent) 0%, transparent); }
-  }
 
   /* "Start chat with …" row shown at the top of the list when the
      search term doesn't match an existing chat. One click opens the
@@ -2392,7 +2389,7 @@
   .chat-item.active {
     position: relative; z-index: 1;
     background: var(--tab);
-    width: calc(100% + 6px); margin-right: -6px;
+    box-shadow: 6px 0 var(--tab);
     border-radius: 12px 0 0 12px;
   }
   .chat-item.active::before, .chat-item.active::after {
@@ -2591,7 +2588,7 @@
     .m-menu svg { width: 18px; height: 18px; }
     .m-menu:active { background: var(--bg-hover); }
     .list-header { padding: 2px 14px 8px; }
-    .plus-btn { display: none; }
+    .plus-wrap:not(.desktop-compose) .plus-btn { display: none; }
     .plus-pop { position: fixed; top: calc(var(--sat, env(safe-area-inset-top, 0px)) + 46px); right: 14px; min-width: 200px; border-radius: calc(16px * var(--rk, 1)); padding: 6px; }
     .plus-pop button { padding: 12px 14px; font-size: 15px; border-radius: calc(11px * var(--rk, 1)); }
     .search { height: 36px; padding: 0 12px; border-radius: calc(18px * var(--rk, 1)); background: var(--bg-surface-2, var(--bg-input)); border-color: transparent; gap: 8px; }

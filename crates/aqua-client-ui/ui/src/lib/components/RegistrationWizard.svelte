@@ -396,6 +396,7 @@
   /** The account's sign-in protection said no: ask for what it wants. */
   function gate(e: unknown): boolean {
     const m = String(e);
+    if (/recovery key is required/i.test(m)) { step = 8; locked = false; error = null; return true; }
     if (/two-step verification code required/i.test(m)) { step = 7; error = null; return true; }
     if (/confirm the sign-in in Telegram/i.test(m)) { step = 9; error = null; tg = null; return true; }
     if (/not the Telegram account linked/i.test(m)) { step = 9; tg = null; error = tr("That's another Telegram account — confirm in the one linked to @{u}", { u: login }); return true; }
@@ -411,6 +412,7 @@
   async function signIn(withPhrase = false) {
     busy = true;
     let u = "";
+    serverUrl = normalizeServer(serverUrl);
     try {
       const code = step === 7 ? totp.trim() : undefined;
       const rec = useRecovery ? phrase.trim() : undefined;

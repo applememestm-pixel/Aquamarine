@@ -2704,7 +2704,7 @@ fn dir_err_status(e: &directory::DirError) -> StatusCode {
         directory::DirError::NotOwner => StatusCode::FORBIDDEN,
         directory::DirError::DevicesLocked | directory::DirError::DeviceBound => StatusCode::FORBIDDEN,
         directory::DirError::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
-        directory::DirError::NeedTotp | directory::DirError::BadTotp | directory::DirError::NeedTelegram | directory::DirError::WrongTelegram => StatusCode::UNAUTHORIZED,
+        directory::DirError::NeedRecovery | directory::DirError::NeedTotp | directory::DirError::BadTotp | directory::DirError::NeedTelegram | directory::DirError::WrongTelegram => StatusCode::UNAUTHORIZED,
         directory::DirError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     }

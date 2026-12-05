@@ -5,6 +5,8 @@
    * `plain` = Unicode only (the banner pattern is drawn from text).
    */
   import { onMount, tick } from "svelte";
+  import EmojiArt from "./EmojiArt.svelte";
+  import { IS_MOBILE } from "../platform";
   import AnimatedMedia from "./AnimatedMedia.svelte";
   import { t } from "../i18n";
   import { reactionPack, emojiPacks, loadEmojiPacks, loadReactionPack, REACTION_PACK } from "../reactionPack";
@@ -85,9 +87,9 @@
       {/each}
     </div>
   {/if}
-  <div class="ep-grid">
+  <div class="ep-grid" class:desktop={!IS_MOBILE}>
     {#if needle}
-      {#each unicodeHits as e (e)}<button class="u" class:on={value === e} onclick={() => pick(e)}>{e}</button>{/each}
+      {#each unicodeHits as e (e)}<button class="u" class:on={value === e} onclick={() => pick(e)}><EmojiArt token={e} play="hover" /></button>{/each}
       {#each packHits as it (it.token)}<button class:on={value === it.token} onclick={() => pick(it.token)} title={it.emoji}><AnimatedMedia emoji src={it.url} mime={it.mime} alt={it.emoji} play="hover" /></button>{/each}
       {#if !unicodeHits.length && !packHits.length}<div class="ep-empty">{$t("Nothing found")}</div>{/if}
     {:else if curPack}
@@ -96,7 +98,7 @@
     {:else if cats}
       {#each cats as [id, title, items] (id)}
         <div class="ep-title">{$t(title)}</div>
-        {#each items as [e] (e)}<button class="u" class:on={value === e} onclick={() => pick(e)}>{e}</button>{/each}
+        {#each items as [e] (e)}<button class="u" class:on={value === e} onclick={() => pick(e)}><EmojiArt token={e} play="hover" /></button>{/each}
       {/each}
     {:else}
       <div class="ep-empty">…</div>
@@ -107,7 +109,7 @@
 <style>
   .ep { position: fixed; z-index: 300; top: 0; left: 0; width: min(340px, 86vw); padding: 10px;
     background: var(--bg-shell); color: var(--fg); border: 1px solid var(--border-strong); border-radius: calc(14px * var(--rk, 1));
-    box-shadow: 0 22px 50px -14px rgba(0, 0, 0, .75); display: flex; flex-direction: column; gap: 8px; animation: ep-in .18s cubic-bezier(.2,.9,.25,1.1); }
+    box-shadow: 0 22px 50px -14px rgba(0, 0, 0, .75); display: flex; flex-direction: column; gap: 8px; animation: ep-in .18s var(--ease-out); }
   @keyframes ep-in { from { opacity: 0; transform: translateY(-4px) scale(.98); } }
   .ep-q { background: var(--bg-input); border: 1px solid var(--border); border-radius: calc(9px * var(--rk, 1)); color: var(--fg); font: inherit; font-size: 13px; padding: 8px 10px; outline: none; }
   .ep-q:focus { border-color: var(--accent); }
@@ -116,6 +118,7 @@
   .ep-tabs button.on { border-color: var(--accent); background: var(--accent-soft); }
   .ep-tabs :global(img), .ep-tabs :global(video), .ep-tabs :global(canvas) { width: 24px; height: 24px; object-fit: contain; }
   .ep-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px; max-height: 280px; overflow-y: auto; align-content: start; scrollbar-width: thin; }
+  .ep-grid.desktop { grid-template-columns: repeat(5, minmax(0, 1fr)); }
   .ep-grid button { aspect-ratio: 1; border: 1px solid transparent; background: none; border-radius: calc(8px * var(--rk, 1)); cursor: pointer; padding: 3px; display: grid; place-items: center; color: var(--fg); }
   .ep-grid button.u { font-size: 22px; line-height: 1; font-family: "Noto Color Emoji", "Apple Color Emoji", "Segoe UI Emoji", sans-serif; }
   .ep-grid button:hover { background: var(--bg-hover, rgba(255,255,255,.06)); }

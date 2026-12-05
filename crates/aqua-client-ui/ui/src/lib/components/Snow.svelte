@@ -25,12 +25,21 @@
 <script lang="ts">
   /** exteraGram's snow: a few flakes drifting down; `pile` — a snowdrift at
    *  the bottom that melts away after a while (or at a tap). */
+  import { t } from "../i18n";
+
   let { count = 18, pile = 0 }: { count?: number; pile?: number } = $props();
-  const flakes = Array.from({ length: count }, () => ({ x: Math.random() * 100, d: 9 + Math.random() * 10, dl: -Math.random() * 18, s: 2 + Math.random() * 3.5, dx: (Math.random() - 0.5) * 80 }));
+  const layers = $derived.by(() => Array.from({ length: 2 }, (_, layer) => ({
+    duration: 12 + layer * 7,
+    flakes: Array.from({ length: Math.ceil(count / 2) }, () => ({
+      x: Math.random() * 100, y: Math.random() * 100, size: 2 + Math.random() * 3.5,
+    })),
+  })));
   let melting = $state(false);
+  let melted = $state(false);
   $effect(() => {
     void pile;
     melting = false;
+    melted = false;
     if (!pile) return;
     const t = setTimeout(() => (melting = true), 25_000);
     return () => clearTimeout(t);
@@ -40,28 +49,49 @@
 </script>
 
 <div class="snow" aria-hidden="true">
-  {#each flakes as f, i (i)}<i style:left="{f.x}%" style:--d="{f.d}s" style:--dl="{f.dl}s" style:--s="{f.s}px" style:--dx="{f.dx}px"></i>{/each}
+  {#each layers as layer (layer.duration)}
+    <div class="flurry" style:--duration="{layer.duration}s">
+      {#each [0, 1] as repeat (repeat)}
+        <div class="flakes">
+          {#each layer.flakes as flake, i (i)}
+            <i style:left="{flake.x}%" style:top="{flake.y}%" style:--size="{flake.size}px"></i>
+          {/each}
+        </div>
+      {/each}
+    </div>
+  {/each}
 </div>
-{#if pile > 0}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="pile" class:melting style:--h="{pile}px" onclick={() => (melting = true)} title="❄">
-    <svg viewBox="0 0 100 40" preserveAspectRatio="none">
-      <path d={`M0 40 L0 ${bumps[0] / 2} ${bumps.map((b, i) => `Q ${i * 12.5 + 6} ${b / 3} ${(i + 1) * 12.5} ${b / 2}`).join(" ")} L100 40 Z`} />
-    </svg>
+{#if pile > 0 && !melted}
+  <div class="pile-area" style:--h="{pile}px">
+    <button class="pile" class:melting disabled={melting} onclick={() => (melting = true)}
+      ontransitionend={(event) => {
+        if (melting && event.propertyName === "opacity") melted = true;
+      }} aria-label={$t("Clear snow")}>
+      <svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">
+        <path d={`M0 40 L0 ${bumps[0] / 2} ${bumps.map((b, i) => `Q ${i * 12.5 + 6} ${b / 3} ${(i + 1) * 12.5} ${b / 2}`).join(" ")} L100 40 Z`} />
+      </svg>
+    </button>
   </div>
 {/if}
 
 <style>
   .snow { position: absolute; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
-  .snow i { position: absolute; top: -10px; width: var(--s); height: var(--s); border-radius: 50%; background: #fff; opacity: .7; filter: blur(.4px);
-    animation: snow var(--d) linear var(--dl) infinite; }
-  @keyframes snow { to { transform: translate(var(--dx), calc(100vh + 20px)); } }
-  .pile { position: absolute; left: 0; right: 0; bottom: 0; height: var(--h); z-index: 5; cursor: pointer;
-    filter: drop-shadow(0 -2px 6px rgba(160, 200, 255, .35)); transition: height 6s ease-in, opacity 6s ease-in; animation: pile-in .8s ease-out; }
+  .flurry { position: absolute; inset: -100% 0 0; animation: snow var(--duration) linear infinite; }
+  .flakes { position: relative; height: 50%; }
+  .flakes i { position: absolute; width: var(--size); height: var(--size); border-radius: 50%; background: #fff; opacity: .7; }
+  @keyframes snow { to { transform: translateY(50%); } }
+  .pile-area { position: absolute; inset: auto 0 0; height: var(--h); z-index: 5; overflow: hidden; pointer-events: none; }
+  .pile {
+    display: block; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: none;
+    cursor: pointer; pointer-events: auto;
+    transition: transform 650ms var(--ease-out), opacity 650ms ease-out;
+    animation: pile-in 450ms var(--ease-out);
+  }
   .pile svg { width: 100%; height: 100%; display: block; }
   .pile path { fill: #f4f8ff; }
-  .pile.melting { height: 0; opacity: 0; }
+  .pile.melting { transform: translateY(100%); opacity: 0; pointer-events: none; }
   @keyframes pile-in { from { transform: translateY(100%); } }
-  :global(html.reduce-motion) .snow, :global(html.reduce-motion) .pile { display: none; }
+  :global(html.reduce-motion) .snow, :global(html.reduce-motion) .pile-area,
+  :global(html.ps-particles) .snow, :global(html.ps-particles) .pile-area { display: none; }
+  @media (prefers-reduced-motion: reduce) { .snow, .pile-area { display: none; } }
 </style>

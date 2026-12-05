@@ -562,7 +562,7 @@ async fn fanout_offline(app: &AppHandle, peer: &str, me: &str, payload: &str, sy
             }
         }
     }
-    if (sync || peer == me) && !me.is_empty() {
+    if (peer == me || (sync && ok > 0)) && !me.is_empty() {
         let copy = if peer == me { payload.to_string() } else { wrap_sync(peer, payload) };
         let mine = offline_addresses(app, me);
         let my_addr = {

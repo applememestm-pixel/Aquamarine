@@ -3220,6 +3220,7 @@ export const RU: Record<string, string> = {
   "Hide my phone number": "Скрыть мой номер",
   "In Settings, for screenshots. Who sees it is set in Privacy.": "В настройках — для скриншотов. Кто видит номер, задаётся в «Конфиденциальности».",
   "Snow": "Снег",
+  "Clear snow": "Убрать снег",
   "New community": "Новое сообщество",
   "Community": "Сообщество",
   "Create community": "Создать сообщество",

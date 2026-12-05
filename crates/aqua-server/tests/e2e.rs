@@ -685,6 +685,32 @@ async fn encrypted_backup_moves_an_account_to_a_new_device() {
     assert_eq!(u, "mover");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_sign_in_adds_a_second_device() {
+    use aqua_client_core::Transport;
+    let base = format!("http://{}", spawn_server().await);
+    let username = "phrase_signin";
+    let password = "test-password-proof";
+    let recovery = "a".repeat(64);
+    let mut owner = Client::new(username);
+    let second = IdentityKeyPair::generate();
+    let http = test_http();
+    owner.login(&http, &base).await;
+    assert_eq!(Transport::signup_account(&base, &owner.identity, username, password, "Owner", "").await.unwrap(), username);
+    http.put(format!("{base}/v1/me/recovery")).bearer_auth(&owner.token)
+        .json(&serde_json::json!({ "check": recovery })).send().await.unwrap().error_for_status().unwrap();
+
+    let denied = Transport::signin_account(&base, &second, username, password, "Laptop", "", "").await.unwrap_err();
+    assert!(denied.to_string().contains("recovery key is required"));
+    assert_eq!(Transport::signin_account(&base, &second, username, password, "Laptop", "", &recovery).await.unwrap(), username);
+
+    let devices: serde_json::Value = http.get(format!("{base}/v1/devices/{username}")).send().await.unwrap().json().await.unwrap();
+    let devices = devices.as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[0]["primary"], true);
+    assert_eq!(devices[1]["name"], "Laptop");
+}
+
 /// Multi-device: one account signed in on two devices. Each device has its
 /// own identity and bundle, gets its own copy of every message, and the
 /// sender of a reply is visible per device.

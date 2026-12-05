@@ -224,14 +224,11 @@ pub async fn send_message(
             s.chats.get(&peer_id).map(|c| c.summary.live && !c.summary.has_lock).unwrap_or(false)
         };
         if is_bot_chat {
-            let (transport, out_msg) = {
-                let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let msg = text_msg_from_me(&text);
-                push_own_message(&mut s, &peer_id, msg.clone(), &text);
-                (s.transport.clone(), msg)
-            };
-            let Some(transport) = transport else { return Err("not connected to a server".into()); };
+            let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let transport = s.transport.as_ref().ok_or("not connected to a server")?;
             transport.send_plaintext(&peer_id, &text).map_err(|e| format!("send: {e}"))?;
+            let out_msg = text_msg_from_me(&text);
+            push_own_message(&mut s, &peer_id, out_msg.clone(), &text);
             return Ok(SendResult { id: out_msg.id, time: out_msg.time });
         }
     }
@@ -273,7 +270,11 @@ pub async fn send_message(
                     if let Some(c) = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chats.get_mut(&peer_id) {
                         c.summary.has_lock = false;
                     }
-                    t.send_plaintext(&peer_id, &text).map_err(|e| format!("send: {e}"))?;
+                    if let Err(e) = t.send_plaintext(&peer_id, &text) {
+                        drop_own_echo(&state, &peer_id, &out_msg.id);
+                        let _ = app.emit("aqua://chats_updated", ());
+                        return Err(format!("send: {e}"));
+                    }
                     let _ = app.emit("aqua://chats_updated", ());
                     return Ok(SendResult { id: out_msg.id, time: out_msg.time });
                 }
@@ -4427,9 +4428,8 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                     meta.get_or_insert_with(Default::default).unread_ping = Some(key);
                 }
                 let preview = preview_for(&kind);
-                let len = s.chats.get(&chat).map(|b| b.messages.len()).unwrap_or(0);
                 if let Some(book) = s.chats.get_mut(&chat) {
-                    book.messages.push(ChatMessage { meta, id: format!("d-{time}-{len}"), from: from.to_string(), time: time.clone(), at: crate::state::now_at(), kind });
+                    book.messages.push(ChatMessage { meta, id: format!("d-{}", crate::state::uuid_like()), from: from.to_string(), time: time.clone(), at: crate::state::now_at(), kind });
                     book.summary.preview = preview.clone();
                     book.summary.preview_by_me = false;
                     book.summary.time = time.clone();
@@ -4555,13 +4555,12 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                     meta.get_or_insert_with(Default::default).as_ = Some(a);
                 }
                 let preview = preview_for(&kind);
-                let len = s.chats.get(&gid).map(|b| b.messages.len()).unwrap_or(0);
                 let s_me = s.username.clone();
                 let mine = s_me.as_deref() == Some(author.as_str());
                 if let Some(book) = s.chats.get_mut(&gid) {
                     book.messages.push(ChatMessage {
                         meta,
-                        id: format!("g-{time}-{len}"),
+                        id: format!("g-{}", crate::state::uuid_like()),
                         from: author.clone(),
                         time: time.clone(),
                         at: crate::state::now_at(),

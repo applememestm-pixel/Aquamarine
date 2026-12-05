@@ -541,8 +541,7 @@ export async function loadActiveMessages() {
 export const silentChans = writable<Record<string, boolean>>((() => { try { return JSON.parse(localStorage.getItem("aqua.silentChans") ?? "{}"); } catch { return {}; } })());
 silentChans.subscribe((v) => { try { localStorage.setItem("aqua.silentChans", JSON.stringify(v)); } catch { /* private mode */ } });
 
-export async function sendCurrent(text: string): Promise<string | null> {
-  const id = get(activeId);
+export async function sendCurrent(text: string, id = get(activeId)): Promise<string | null> {
   if (!id) return "No chat selected";
   if (!text.trim()) return "Message is empty";
   try {
@@ -554,21 +553,20 @@ export async function sendCurrent(text: string): Promise<string | null> {
     } else {
       await api.sendMessage(id, text);
     }
-    // A bot mentioned in it gets this one message (guest bots).
-    void import("./botHelpers").then((m) => m.routeGuestMentions(id, text)).catch(() => {});
-    // Refresh both messages and chat list (backend bumps chat to top).
-    const [msgs, updated] = await Promise.all([history.fetch(id), api.listChats()]);
-    // Switched chats while it was going out: don't show this chat's
-    // messages in the other one.
-    if (get(activeId) === id) activeMessages.set(reuseUnchanged(get(activeMessages), msgs));
-    chats.set(updated);
-    // Clear draft.
-    drafts.update((d) => { const { [id]: _, ...rest } = d; return rest; });
-    return null;
   } catch (e) {
     console.error("send_message failed", e);
-    // The backend took back its echo of the unsent message.
     void loadActiveMessages();
     return String(e);
   }
+  void import("./botHelpers").then((m) => m.routeGuestMentions(id, text)).catch(() => {});
+  // Refreshes can fail independently of a successful send. In that case the
+  // next incoming update can reload the pane without restoring a sent draft.
+  try {
+    const [msgs, updated] = await Promise.all([history.fetch(id), api.listChats()]);
+    if (get(activeId) === id) activeMessages.set(reuseUnchanged(get(activeMessages), msgs));
+    chats.set(updated);
+  } catch (e) {
+    console.warn("refresh after send failed", e);
+  }
+  return null;
 }

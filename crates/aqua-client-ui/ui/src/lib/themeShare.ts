@@ -7,7 +7,7 @@
 import { get } from "svelte/store";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import { api } from "./tauri";
-import { settings, type Settings } from "./theme";
+import { settings, shownMode, type Settings } from "./theme";
 import { customSounds, refreshSounds } from "./sounds";
 import { streamUrl } from "./media";
 
@@ -99,13 +99,54 @@ export async function applyThemeText(text: string): Promise<string> {
   return f.name;
 }
 
+async function applyAceTheme(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const ace = await import("@applememestm-pixel/ace");
+  const theme = await ace.importAcePackage(new Blob([bytes]));
+  const tokens = ace.resolveAce({ version: 1, tokens: theme.tokens });
+  const mode = ace.acePresets.find((preset) => preset.id === tokens.palette)?.mode ?? shownMode(get(settings));
+  const palette = { ...ace.defaultColors(mode, tokens.palette), ...theme.colors?.[mode] };
+  const customColors = {
+    "--bg-shell": palette.bg, "--bg-list": palette.bar, "--bg-rail": palette.bar,
+    "--bg-input": palette.surface, "--bg-bubble-in": palette.raised,
+    "--fg": palette.text, "--fg-muted": palette.muted, "--fg-dim": palette.muted,
+    "--accent": palette.accent, "--accent-2": palette.secondary,
+  };
+  const changes: Partial<Settings> = {
+    mode, themePreset: undefined, customColors,
+    density: tokens.density === "compact" ? "compact" : "comfortable",
+    fontScale: tokens.textSize === "large" ? 1.15 : 1,
+    corners: tokens.corners === "square" ? 0.35 : tokens.corners === "rounded" ? 1.6 : 1,
+    wallpaper: "none", wallpaperPath: undefined, wallpaperCustom: undefined,
+    customFontName: undefined, customFontData: undefined,
+  };
+  if (typeof theme.layout?.radius === "number") changes.corners = theme.layout.radius / 16;
+  if (theme.font) {
+    const tag = new TextDecoder().decode(theme.font.subarray(0, 4));
+    const mime = tag === "wOF2" ? "woff2" : tag === "wOFF" ? "woff" : tag === "OTTO" ? "otf" : "ttf";
+    const source = `url(data:font/${mime};base64,${toB64(theme.font)})`;
+    await new FontFace("AceThemeImport", source).load();
+    changes.customFontName = theme.name;
+    changes.customFontData = source.slice(4, -1);
+  }
+  if (theme.background) {
+    const image = await createImageBitmap(new Blob([theme.background], { type: "image/png" }));
+    image.close();
+    changes.wallpaperPath = await api.saveWallpaper("ace-wallpaper.png", Array.from(theme.background));
+    changes.wallpaper = "custom";
+  }
+  settings.update((current) => ({ ...current, ...changes }));
+  return theme.name;
+}
+
 export async function applyThemeFromPath(path: string): Promise<string> {
-  return applyThemeText(await api.readThemeFile(path));
+  const bytes = new Uint8Array(await api.readThemeFile(path));
+  if (bytes[0] === 0x50 && bytes[1] === 0x4b) return applyAceTheme(bytes);
+  return applyThemeText(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
 /** Open dialog → apply. Returns the name, or null if cancelled. */
 export async function pickAndApplyTheme(): Promise<string | null> {
-  const res = await open({ multiple: false, directory: false, title: "Open theme", filters: [{ name: "Aquamarine theme", extensions: [THEME_EXT, "json"] }] });
+  const res = await open({ multiple: false, directory: false, title: "Open theme", filters: [{ name: "Aquamarine / ACE", extensions: [THEME_EXT, "aqtheme", "json"] }] });
   const path = Array.isArray(res) ? res[0] : res;
   if (!path) return null;
   return applyThemeFromPath(path);
