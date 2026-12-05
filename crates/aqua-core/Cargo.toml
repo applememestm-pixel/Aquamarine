@@ -3,7 +3,7 @@ name        = "aqua-core"
 version     = { workspace = true }
 edition     = { workspace = true }
 license     = { workspace = true }
-rust-version = { workspace = true }
+rust-version = "1.88"
 description = "Aquamarine E2EE core: X3DH + Double Ratchet, wire types, crypto primitives."
 
 [dependencies]

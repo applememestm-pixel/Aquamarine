@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use ort::environment::Environment;
-use ort::session::{Session, SessionInputValue};
+use ort::session::{builder::GraphOptimizationLevel, Session, SessionInputValue};
 use ort::value::Tensor;
 
 use crate::{chunks, ctc_greedy, join_tokens, parse_vocab, runtime_file, SAMPLE_RATE};
@@ -45,12 +45,23 @@ impl Recognizer {
         let lib = runtime_file().ok_or("voice-to-text isn't available on this platform")?;
         let env = environment(&dir.join(lib))?;
         let open = |name: &str| -> Result<Session, String> {
-            Session::builder(env)
+            let builder = Session::builder(env)
                 .map_err(err("session"))?
                 .with_intra_threads(threads.max(1))
-                .map_err(err("session"))?
-                .commit_from_file(dir.join(name))
-                .map_err(err("model"))
+                .map_err(err("session"))?;
+            // Keep the basic graph rewrites for the quantized CTC model.
+            // CPU-specific fusions changed its transcript on CI's Xeon.
+            // Use ONNX Runtime's overflow-safe integer kernels where needed.
+            let mut builder = if cfg!(target_arch = "x86_64") && name == "stt-model.onnx" {
+                builder
+                    .with_optimization_level(GraphOptimizationLevel::Level1)
+                    .map_err(err("model graph"))?
+                    .with_config_entry("session.x64quantprecision", "1")
+                    .map_err(err("model precision"))?
+            } else {
+                builder
+            };
+            builder.commit_from_file(dir.join(name)).map_err(err("model"))
         };
         let (vocab, blank) = parse_vocab(&std::fs::read_to_string(dir.join("stt-vocab.txt")).map_err(err("vocabulary"))?)?;
         Ok(Self { pre: open("stt-pre.onnx")?, model: open("stt-model.onnx")?, vocab, blank })

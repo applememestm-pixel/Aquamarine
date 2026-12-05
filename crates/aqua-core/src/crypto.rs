@@ -18,7 +18,7 @@ use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Password-verifier format shared by the relay and its clients.
 const PBKDF2_ROUNDS: u32 = 120_000;
@@ -128,7 +128,9 @@ impl<'de> Deserialize<'de> for DhSecret {
 impl DhSecret {
     /// Generate a fresh X25519 secret using the OS RNG.
     pub fn generate() -> Self {
-        DhSecret(StaticSecret::random_from_rng(OsRng))
+        let mut bytes = Zeroizing::new([0u8; X25519_LEN]);
+        OsRng.fill_bytes(bytes.as_mut());
+        DhSecret(StaticSecret::from(*bytes))
     }
 
     /// Derive the public component.
