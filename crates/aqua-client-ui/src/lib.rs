@@ -10,6 +10,9 @@ pub mod stars;
 #[cfg(desktop)]
 pub mod single;
 pub mod commands;
+mod incoming_crypto;
+#[cfg(any(target_os = "android", test))]
+mod push_preview;
 pub mod media;
 pub mod activity;
 pub mod web;
@@ -142,6 +145,8 @@ pub fn run() -> Result<()> {
             // A passcode in the vault: start locked (applock.rs).
             if let Ok(s) = state.lock().or_else(|e| Ok::<_, ()>(e.into_inner())) {
                 applock::init(&s);
+                #[cfg(target_os = "android")]
+                bgnotify::load_prefs(&s);
             }
             app.manage(state);
             let handle = app.handle().clone();

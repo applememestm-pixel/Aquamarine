@@ -231,3 +231,6 @@ if ($env:ANDROID_HOME) {
   Write-Host "[patch] local.properties -> $($env:ANDROID_HOME)"
 }
 Write-Host '[patch] done'
+
+python (Join-Path $PSScriptRoot "configure-fcm.py") $app
+if ($LASTEXITCODE -ne 0) { throw "Firebase build configuration failed" }

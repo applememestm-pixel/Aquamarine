@@ -124,6 +124,14 @@ impl Vault {
         Ok(vault)
     }
 
+    /// Open an existing vault for a task that only reads account and session
+    /// snapshots. The task cannot create a vault, migrate it or advance its
+    /// stored ratchet, including when the window opens at the same time.
+    pub fn open_read_only(path: &Path, master_key: MasterKey) -> Result<Self, VaultError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { conn, key: master_key })
+    }
+
     /// Open a vault backed by RAM only. Handy for tests.
     pub fn open_in_memory(master_key: MasterKey) -> Result<Self, VaultError> {
         let conn = Connection::open_in_memory()?;

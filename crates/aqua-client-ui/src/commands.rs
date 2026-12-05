@@ -9,7 +9,6 @@ use std::{
 use aqua_client_core::{PrekeyManager, Transport};
 use aqua_core::{
     file_transfer::{decrypt_file, encrypt_file_with_category, FileEnvelope},
-    session::Session,
     wire::BundleUpload,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -224,14 +223,11 @@ pub async fn send_message(
             s.chats.get(&peer_id).map(|c| c.summary.live && !c.summary.has_lock).unwrap_or(false)
         };
         if is_bot_chat {
-            let (transport, out_msg) = {
-                let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                let msg = text_msg_from_me(&text);
-                push_own_message(&mut s, &peer_id, msg.clone(), &text);
-                (s.transport.clone(), msg)
-            };
-            let Some(transport) = transport else { return Err("not connected to a server".into()); };
+            let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let transport = s.transport.as_ref().ok_or("not connected to a server")?;
             transport.send_plaintext(&peer_id, &text).map_err(|e| format!("send: {e}"))?;
+            let out_msg = text_msg_from_me(&text);
+            push_own_message(&mut s, &peer_id, out_msg.clone(), &text);
             return Ok(SendResult { id: out_msg.id, time: out_msg.time });
         }
     }
@@ -273,7 +269,11 @@ pub async fn send_message(
                     if let Some(c) = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).chats.get_mut(&peer_id) {
                         c.summary.has_lock = false;
                     }
-                    t.send_plaintext(&peer_id, &text).map_err(|e| format!("send: {e}"))?;
+                    if let Err(e) = t.send_plaintext(&peer_id, &text) {
+                        drop_own_echo(&state, &peer_id, &out_msg.id);
+                        let _ = app.emit("aqua://chats_updated", ());
+                        return Err(format!("send: {e}"));
+                    }
                     let _ = app.emit("aqua://chats_updated", ());
                     return Ok(SendResult { id: out_msg.id, time: out_msg.time });
                 }
@@ -4427,9 +4427,8 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                     meta.get_or_insert_with(Default::default).unread_ping = Some(key);
                 }
                 let preview = preview_for(&kind);
-                let len = s.chats.get(&chat).map(|b| b.messages.len()).unwrap_or(0);
                 if let Some(book) = s.chats.get_mut(&chat) {
-                    book.messages.push(ChatMessage { meta, id: format!("d-{time}-{len}"), from: from.to_string(), time: time.clone(), at: crate::state::now_at(), kind });
+                    book.messages.push(ChatMessage { meta, id: format!("d-{}", crate::state::uuid_like()), from: from.to_string(), time: time.clone(), at: crate::state::now_at(), kind });
                     book.summary.preview = preview.clone();
                     book.summary.preview_by_me = false;
                     book.summary.time = time.clone();
@@ -4555,13 +4554,12 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                     meta.get_or_insert_with(Default::default).as_ = Some(a);
                 }
                 let preview = preview_for(&kind);
-                let len = s.chats.get(&gid).map(|b| b.messages.len()).unwrap_or(0);
                 let s_me = s.username.clone();
                 let mine = s_me.as_deref() == Some(author.as_str());
                 if let Some(book) = s.chats.get_mut(&gid) {
                     book.messages.push(ChatMessage {
                         meta,
-                        id: format!("g-{time}-{len}"),
+                        id: format!("g-{}", crate::state::uuid_like()),
                         from: author.clone(),
                         time: time.clone(),
                         at: crate::state::now_at(),
@@ -4979,74 +4977,9 @@ async fn on_incoming_initial(
     message: aqua_core::wire::InitialMessage,
 ) {
     let state: State<'_, StdMutex<AppState>> = app.state();
-    // A second copy of a first message (relay + Bluetooth / Wi-Fi): taken
-    // again it would replace the session with a fresh one — back to its start.
-    if crate::multidev::already_decrypted(&message.ciphertext) {
-        return;
+    if let Some(text) = crate::incoming_crypto::accept_initial(state.inner(), &addr, &message) {
+        on_incoming_text(app, &addr, text).await;
     }
-
-    // SPK + optional OPK from the vault under the lock. The OPK is only read
-    // here; it is used up together with saving the session (REV-004).
-    // Reserve this first message first (REV-005): copies from the relay and
-    // Bluetooth / Wi-Fi are handled at once, and both passed the check.
-    let hash = crate::multidev::envelope_hash(&message.ciphertext);
-    let Some(_reserved) = crate::multidev::InitialGuard::reserve(hash) else { return };
-    let (identity_clone, spk, opk) = {
-        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The same first message again after a restart (the in-memory set
-        // is empty then): taken again it would replace the session.
-        if s.vault.initial_seen(&hash) {
-            return;
-        }
-        let identity = s.identity.clone();
-        let spk = match s.vault.latest_signed_prekey() {
-            Ok(Some((spk, _))) => spk,
-            _ => { tracing::warn!("no SPK for incoming initial"); return }
-        };
-        let opk = message.used_opk_id
-            .and_then(|id| s.vault.peek_one_time_prekey(id).ok().flatten());
-        drop(s);
-        (identity, spk, opk)
-    };
-
-    // Run the crypto outside the lock.
-    let (session, plain) = match Session::accept_initial(&identity_clone, spk, opk, &message) {
-        Ok(x) => x,
-        Err(e) => { tracing::warn!(?e, "accept_initial failed"); return }
-    };
-    let plain_text = String::from_utf8_lossy(&plain).to_string();
-
-    // The session belongs to the sender's DEVICE; the chat to the account.
-    {
-        let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Session + used-up prekey + replay mark in one transaction. If it
-        // fails, nothing changed: the message isn't taken (a copy of it can
-        // still open the session), and it isn't shown either.
-        match s.vault.commit_initial(&addr, &session, message.used_opk_id, &hash) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(e) => {
-                tracing::warn!(?e, "commit_initial failed — first message not taken");
-                return;
-            }
-        }
-        // Only now, when it's stored: marked earlier, a copy of a message
-        // whose commit failed would have been dropped as "already read".
-        crate::multidev::note_decrypted(&message.ciphertext);
-        // Both sides opened a session at once: theirs arrives after ours was
-        // already in use. Keep ours — what they sent with it still decrypts.
-        if let Some(old) = s.sessions.insert(addr.clone(), session) {
-            let _ = s.vault.save_session(&format!("{addr}{}", crate::state::PREV_SESSION), &old);
-            s.prev_sessions.insert(addr.clone(), old);
-        }
-    }
-    crate::multidev::note_sender(&addr);
-    // Presence, typing, group traffic… may open a session too (a new device
-    // of theirs): handle it like any other envelope, never as a bubble.
-    // The same path covers my own devices and blocked people.
-    // Everything goes the one way (before, a first message skipped the
-    // signed-device-list check and the rest of on_incoming_text).
-    on_incoming_text(app, &addr, plain_text).await;
 }
 
 async fn on_incoming_envelope(
@@ -5054,56 +4987,13 @@ async fn on_incoming_envelope(
     addr: String,
     envelope: aqua_core::wire::Envelope,
 ) {
+    use crate::incoming_crypto::EnvelopeResult;
     let state: State<'_, StdMutex<AppState>> = app.state();
-    // Decrypt and persist state. Keep this scope narrow so we don't
-    // hold the state lock across the subsequent emit.
-    let text = {
-        let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let plain = {
-            let Some(session) = s.sessions.get_mut(&addr) else {
-                drop(s);
-                if crate::multidev::already_decrypted(&envelope.ciphertext) { return; }
-                tracing::warn!(peer = %addr, "envelope for unknown session — starting a new one with the device");
-                crate::multidev::repair_session(app, &addr);
-                return;
-            };
-            match session.decrypt(&envelope) {
-                Ok(p) => p,
-                // Sent with the session a crossing one replaced: it works —
-                // make it the current one again (Signal does the same), so
-                // both ends settle on one session.
-                Err(e) => match s.prev_sessions.get_mut(&addr).map(|p| p.decrypt(&envelope)) {
-                    Some(Ok(p)) => {
-                        let prev = s.prev_sessions.remove(&addr).expect("just used");
-                        if let Some(cur) = s.sessions.insert(addr.clone(), prev) {
-                            s.prev_sessions.insert(addr.clone(), cur);
-                        }
-                        if let Some(cur) = s.prev_sessions.get(&addr) {
-                            let _ = s.vault.save_session(&format!("{addr}{}", crate::state::PREV_SESSION), cur);
-                        }
-                        tracing::info!(peer = %addr, "message from the previous session — switched back to it");
-                        p
-                    }
-                    _ => {
-                        drop(s);
-                        // A second copy of what already came: nothing wrong.
-                        if crate::multidev::already_decrypted(&envelope.ciphertext) { return; }
-                        tracing::warn!(?e, peer = %addr, "decrypt failed — starting a new session with the device");
-                        crate::multidev::repair_session(app, &addr);
-                        return;
-                    }
-                },
-            }
-        };
-        crate::multidev::note_decrypted(&envelope.ciphertext);
-        if let Some(session) = s.sessions.get(&addr) {
-            if let Err(e) = s.vault.save_session(&addr, session) {
-                tracing::warn!(?e, "save_session after decrypt");
-            }
-        }
-        String::from_utf8_lossy(&plain).to_string()
-    };
-    on_incoming_text(app, &addr, text).await;
+    match crate::incoming_crypto::decrypt_envelope(state.inner(), &addr, &envelope) {
+        EnvelopeResult::Decrypted(text) => on_incoming_text(app, &addr, text).await,
+        EnvelopeResult::RepairNeeded => crate::multidev::repair_session(app, &addr),
+        EnvelopeResult::Duplicate => {}
+    }
 }
 
 /// Is this a control payload (presence, typing, edits, group traffic…)

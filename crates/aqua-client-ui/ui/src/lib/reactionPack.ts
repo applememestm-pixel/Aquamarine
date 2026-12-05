@@ -18,7 +18,7 @@ import type { StickerItem } from "./types";
 export const REACTION_PACK = "eltaller47";
 export const REACTION_PACK_LINK = "https://t.me/addemoji/eltaller47";
 /** Telegram's default quick reactions — matched against the pack's emoji. */
-export const DEFAULT_REACTIONS = ["👍", "❤️", "🔥", "😂", "😮", "😢", "🙏", "🎉"];
+export const DEFAULT_REACTIONS = ["👍", "❤️", "🔥", "😂", "😮", "😢", "🙏", "🎉", "😍", "👀"];
 
 export interface ReactionItem {
   /** What gets sent / stored as the reaction. */
@@ -41,11 +41,11 @@ function cached(): PackState {
 /** Starts from last run's list, so reactions draw at once instead of after
  *  the library scan / relay round-trip; loadReactionPack refreshes it. */
 export const reactionPack = writable<PackState>(cached());
+let cachedItems: ReactionItem[] | undefined;
 reactionPack.subscribe((p) => {
-  if (p.source === "none") return;
+  if (p.source === "none" || cachedItems === p.items) return;
+  cachedItems = p.items;
   try { localStorage.setItem(CACHE_KEY, JSON.stringify(p)); } catch { /* ignore */ }
-  // Warm the image cache for the quick-reaction bar.
-  if (typeof Image !== "undefined") for (const it of p.items.slice(0, 64)) { const i = new Image(); i.decoding = "async"; i.src = it.url; }
 });
 
 const strip = (e: string) => e.replace(/️/g, "");
@@ -142,12 +142,11 @@ export function reactionUrl(r: string, items = get(reactionPack).items): { url: 
   const { file, pack } = parseReaction(r);
   if (!file) {
     // A plain emoji next to the pixel-art pack stood out: the pack's own
-    // picture for it if there is one, else a pixelated copy.
+    // picture for it if there is one.
     if (!items.length || !r || r.length > 16) return null;
     const same = items.find((i) => strip(i.emoji) === strip(r));
     if (same) return { url: same.url, mime: same.mime };
-    const px = pixelEmoji(r);
-    return px ? { url: px, mime: "image/png" } : null;
+    return null;
   }
   if (!pack || pack === REACTION_PACK) {
     const it = items.find((x) => x.file === file);
@@ -165,7 +164,7 @@ export function reactionUrl(r: string, items = get(reactionPack).items): { url: 
   return null;
 }
 
-/** The 8 reactions on the quick bar: Telegram's defaults, drawn from the pack. */
+/** The quick reactions, in order, drawn from the pack when available. */
 export function quickReactions(items = get(reactionPack).items): string[] {
   if (!items.length) return DEFAULT_REACTIONS;
   const out: string[] = [];

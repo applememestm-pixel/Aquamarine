@@ -44,7 +44,7 @@
     await osNotify("Aquamarine", tr("Notifications work 🎉"));
   }
   /** UnifiedPush (push.rs): {on, endpoint, distributor, distributors}. */
-  type PushState = { on?: boolean; endpoint?: string; distributor?: string; distributors?: string[] };
+  type PushState = { fcm_ready?: boolean; on?: boolean; endpoint?: string; distributor?: string; distributors?: string[] };
   let push = $state<PushState>({});
   async function togglePush() {
     try {
@@ -75,7 +75,7 @@
   import { askInput, closeInput } from "./InputPrompt.svelte";
   import AnimatedMedia from "./AnimatedMedia.svelte";
   import type { StickerPack } from "../types";
-  import { ensureNotifyPermission } from "../notify";
+  import { ensureNotifyPermission, notificationPreview } from "../notify";
   import { accounts, loadAccounts, switchAccount, accountsFull } from "../accounts";
   import { api, bytesToDataUrl, assetUrl, type DeviceInfo, type GpuStatus } from "../tauri";
   import { showToast } from "./Toast.svelte";
@@ -497,7 +497,11 @@
   $effect(() => { if ($settingsOpen && section === "devices") void loadDevices(); });
   const invoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T> => (await import("@tauri-apps/api/core")).invoke<T>(cmd, args);
   // After `invoke` exists (it is a const: earlier, opening Settings threw).
-  if (IS_ANDROID) void invoke<PushState>("push_unifiedpush_state").then((v) => (push = v)).catch(() => {});
+  $effect(() => {
+    if (IS_ANDROID && $settingsOpen && section === "notifications") {
+      void invoke<PushState>("push_unifiedpush_state").then((v) => (push = v)).catch(() => {});
+    }
+  });
   // ---- Data and storage (Telegram's "Download path" + "Local storage") ----
   type StConf = { mode: "default" | "temp" | "custom"; custom: string; total_mb: number; cache_mb: number; max_days: number };
   type StInfo = { conf: StConf; downloads: string; default_dir: string; temp_dir: string };
@@ -798,48 +802,20 @@
         if (!lab) { sec.classList.add("open"); return; }
         lab.setAttribute("role", "button");
         lab.tabIndex = 0;
-        // Opening one block folds the other: both glide (height), and the
-        // title you tapped stays where it was on screen — before, the page
-        // jumped up and down.
+        lab.setAttribute("aria-expanded", String(sec.classList.contains("open")));
         const toggle = () => {
-          const was = sec.classList.contains("open");
-          const closing = [...node.querySelectorAll<HTMLElement>(":scope > section.acc.open")];
-          const opening = was ? null : sec;
-          const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-          const scroller = (() => {
-            let p = node.parentElement;
-            while (p && !/(auto|scroll)/.test(getComputedStyle(p).overflowY)) p = p.parentElement;
-            return p;
-          })();
+          const opening = !sec.classList.contains("open");
           const anchor = lab.getBoundingClientRect().top;
-          const heightOf = (el: HTMLElement, open: boolean) => {
-            const had = el.classList.contains("open");
-            el.classList.toggle("open", open);
-            const h = el.getBoundingClientRect().height;
-            el.classList.toggle("open", had);
-            return h;
-          };
-          const plan = [
-            ...closing.map((el) => ({ el, from: el.getBoundingClientRect().height, to: heightOf(el, false), open: false })),
-            ...(opening ? [{ el: opening, from: opening.getBoundingClientRect().height, to: heightOf(opening, true), open: true }] : []),
-          ];
-          const DUR = reduce ? 0 : 260;
-          for (const p of plan) {
-            // Opening shows its content at once (clipped); closing keeps it until the end.
-            if (p.open) p.el.classList.add("open");
-            if (!DUR) { if (!p.open) p.el.classList.remove("open"); continue; }
-            p.el.style.overflow = "hidden";
-            const an = p.el.animate([{ height: `${p.from}px` }, { height: `${p.to}px` }], { duration: DUR, easing: "cubic-bezier(.2,.8,.2,1)" });
-            an.onfinish = an.oncancel = () => { p.el.style.overflow = ""; if (!p.open) p.el.classList.remove("open"); };
+          const scroller = node.closest<HTMLElement>(".content");
+          for (const other of node.querySelectorAll<HTMLElement>(":scope > section.acc.open")) {
+            other.classList.remove("open");
+            other.querySelector(":scope > .label")?.setAttribute("aria-expanded", "false");
           }
-          if (!scroller) return;
-          const t0 = performance.now();
-          const keep = () => {
-            const d = lab.getBoundingClientRect().top - anchor;
-            if (Math.abs(d) > 0.5) scroller.scrollTop += d;
-            if (performance.now() - t0 < DUR + 40) requestAnimationFrame(keep);
-          };
-          requestAnimationFrame(keep);
+          if (opening) {
+            sec.classList.add("open");
+            lab.setAttribute("aria-expanded", "true");
+          }
+          if (scroller) scroller.scrollTop += lab.getBoundingClientRect().top - anchor;
         };
         lab.addEventListener("click", toggle);
         lab.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
@@ -2111,6 +2087,9 @@
       {#if IS_MOBILE}
       <section class="group">
         <div class="label">{$t("In the background")}</div>
+        {#if push.fcm_ready}
+          <div class="foot-note">{$t("Push notifications are active. Aquamarine wakes when messages arrive.")}</div>
+        {:else}
         <button class="toggle-row" onclick={() => settings.update((x) => ({ ...x, bgConnection: x.bgConnection === false }))}>
           <div class="tr-text"><div class="tr-title">{$t("Stay connected")}</div><div class="tr-sub">{$t("New messages and their notifications arrive while the app is closed. Android shows a quiet notification “Connected” for it.")}</div></div>
           <span class="switch" class:on={$settings.bgConnection !== false}></span>
@@ -2124,6 +2103,7 @@
         </button>
         {#if push.on}
         <div class="foot-note">{push.endpoint ? $t("Through {d}", { d: push.distributor || "" }) : $t("Waiting for the UnifiedPush app…")}</div>
+        {/if}
         {/if}
         {/if}
       </section>
@@ -2147,7 +2127,7 @@
         {#if $settings.notifyDesktop}
           <div class="row">
             <span class="row-label">{$t("Notification shows")}</span>
-            <Select class="sel" value={$settings.notifyPreview ?? "none"} options={[{ value: "full", label: $t("Sender and text") }, { value: "sender", label: $t("Only the sender") }, { value: "none", label: $t("Only \"New message\"") }]}
+            <Select class="sel" value={notificationPreview($settings)} options={[{ value: "full", label: $t("Sender and text") }, { value: "sender", label: $t("Only the sender") }, { value: "none", label: $t("Only \"New message\"") }]}
               onchange={(v) => settings.update((s) => ({ ...s, notifyPreview: v as "full" | "sender" | "none" }))} />
           </div>
           <button class="mini-btn" onclick={testNotification}>{$t("Send a test notification")}</button>
@@ -3205,6 +3185,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     font-size: 14px; font-weight: 500; text-align: left;
     position: relative;
   }
+  .nav-item { transition: background-color 140ms ease; }
   .nav-item:hover { background: var(--bg-hover); }
   .nav-item.active { background: var(--accent-soft); }
   .nav-item.active .nav-lbl { color: var(--accent); font-weight: 700; }
@@ -3308,7 +3289,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     .sheet.wide:not(.sized) { width: min(1220px, 97vw); height: min(800px, 93vh); }
   }
   .ap-split { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 4px; align-items: start; padding-right: 16px; }
-  .ap-controls { min-width: 0; }
+  .ap-controls { min-width: 0; overflow-anchor: none; }
   .ap-preview { position: sticky; top: 64px; margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
   .mesh-ways { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
   .mesh-way { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; font-size: 12.5px; color: var(--fg-muted); background: var(--bg-input); border: 1px solid var(--border); }
@@ -3396,12 +3377,10 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     .pv-card { height: min(380px, 52dvh); }
     .pv-note { display: none; }
   }
-  /* Sections slide in when you switch (transform/opacity only: cheap). */
-  .content .group, .content .ap-div, .content .ap-preview { animation: sec-in 0.2s cubic-bezier(.2,.8,.3,1) both; }
-  .content .group:nth-of-type(2) { animation-delay: 0.025s; }
-  .content .group:nth-of-type(3) { animation-delay: 0.05s; }
-  @keyframes sec-in { from { opacity: 0; transform: translateY(6px); } }
-  @media (prefers-reduced-motion: reduce) { .content .group, .content .ap-div, .content .ap-preview { animation: none; } }
+  .ap-controls :global(.acc.open > :nth-child(2)) { animation: sec-in 160ms var(--ease-out); }
+  @keyframes sec-in { from { opacity: 0; transform: translateY(3px); } }
+  :global(html.wk-lowfx) .ap-controls :global(.acc.open > :nth-child(2)) { animation: none; }
+  @media (prefers-reduced-motion: reduce) { .ap-controls :global(.acc.open > :nth-child(2)) { animation: none; } }
   /* Global inside the panel: sections drawn by child components
      (NetworkSettings, VoiceVideoSettings) look like the rest. */
   /* Icon, then the text from the left edge, the arrow at the far right. */

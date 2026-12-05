@@ -93,7 +93,13 @@ class WidgetArgs {
   var data: String = "{}"
 }
 
-/** ksWrap: the vault master key (hex) to wrap. */
+@InvokeArg
+class FcmArgs {
+  var instance: String = "main"
+  var path: String? = null
+  var ready: Boolean? = null
+}
+
 @InvokeArg
 class PushArgs {
   /** Whose: the account slot on this phone (each has its own token and
@@ -250,6 +256,10 @@ class AquaRelayPlugin(private val activity: Activity) : Plugin(activity) {
    *  without it Android froze the app and messages came only when opened. */
   @Command
   fun syncStart(invoke: Invoke) {
+    if (AquaFcm.ready(activity)) {
+      invoke.resolve(JSObject().put("ok", true))
+      return
+    }
     AquaPrefs.setSync(activity, true)
     invoke.parseArgs(SyncArgs::class.java).reminder?.let { AquaPrefs.setReminder(activity, it) }
     // The app is open again: the reminder after a reboot has done its job.
@@ -305,6 +315,32 @@ class AquaRelayPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
+  @Command
+  fun fcmReady(invoke: Invoke) {
+    val ready = invoke.parseArgs(FcmArgs::class.java).ready == true
+    AquaFcm.setReady(activity, ready)
+    if (ready) {
+      AquaPrefs.setSync(activity, false)
+      activity.stopService(Intent(activity, AquaSyncService::class.java))
+      activity.getSystemService(NotificationManager::class.java).cancel(7793)
+    }
+    invoke.resolve(JSObject().put("ok", true))
+  }
+
+  @Command
+  fun fcmClear(invoke: Invoke) {
+    AquaFcm.clear(activity)
+    invoke.resolve(JSObject().put("ok", true))
+  }
+
+  @Command
+  fun fcmState(invoke: Invoke) {
+    val args = invoke.parseArgs(FcmArgs::class.java)
+    AquaFcm.configure(activity, args.instance, args.path)
+    if (args.path == null) AquaFcm.clear(activity)
+    invoke.resolve(JSObject().put("token", AquaFcm.token(activity) ?: ""))
+  }
+
   /** Waking through UnifiedPush (AquaPush): register with the distributor
    *  installed on this phone (ntfy, NextPush… — no Google), or stop. */
   @Command
@@ -332,6 +368,7 @@ class AquaRelayPlugin(private val activity: Activity) : Plugin(activity) {
     val list = JSArray()
     AquaPush.distributors(activity).forEach { list.put(it) }
     invoke.resolve(JSObject()
+      .put("fcm_ready", AquaFcm.ready(activity))
       .put("on", AquaPush.on(activity, a.instance))
       .put("endpoint", AquaPush.endpoint(activity, a.instance) ?: "")
       .put("distributor", AquaPush.distributor(activity) ?: "")

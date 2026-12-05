@@ -132,20 +132,30 @@ pub fn write_text_file(path: String, text: String) -> Result<(), String> {
     std::fs::write(p, text).map_err(|e| format!("write: {e}"))
 }
 
-/// Read a theme config (picked by the user, or received in a chat).
+/// Read a theme picked by the user or downloaded from a chat.
 #[tauri::command]
-pub fn read_theme_file(app: tauri::AppHandle, path: String) -> Result<String, String> {
-    if path.starts_with("content://") || path.starts_with("file://") {
-        let bytes = crate::commands::read_picked_bytes(&app, &path)?;
+pub async fn read_theme_file(app: tauri::AppHandle, path: String) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+        use tauri_plugin_fs::FsExt;
+        let mut bytes = Vec::new();
+        let file = if path.starts_with("content://") || path.starts_with("file://") {
+            let url = tauri::Url::parse(&path).map_err(|e| e.to_string())?;
+            if let Ok(local) = url.to_file_path() {
+                std::fs::File::open(local)
+            } else {
+                let mut options = tauri_plugin_fs::OpenOptions::new();
+                options.read(true);
+                app.fs().open(tauri_plugin_fs::FilePath::Url(url), options)
+            }
+        } else {
+            let local = if ext_of(&path) == "aqtheme" { PathBuf::from(path) } else { theme_path_ok(&path)? };
+            std::fs::File::open(local)
+        }.map_err(|e| e.to_string())?;
+        file.take(MAX_THEME + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
         if bytes.len() as u64 > MAX_THEME { return Err("theme too large".into()); }
-        return String::from_utf8(bytes).map_err(|e| format!("read theme: {e}"));
-    }
-    let p = theme_path_ok(&path)?;
-    let len = std::fs::metadata(&p).map_err(|e| e.to_string())?.len();
-    if len > MAX_THEME {
-        return Err("theme too large".into());
-    }
-    std::fs::read_to_string(p).map_err(|e| format!("read: {e}"))
+        Ok(tauri::ipc::Response::new(bytes))
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Write bytes the UI made (a cropped photo…) to a temp file and return

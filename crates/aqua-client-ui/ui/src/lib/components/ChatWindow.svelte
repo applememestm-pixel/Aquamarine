@@ -68,6 +68,7 @@
   import { startOutgoingCall, callState } from "./CallModal.svelte";
   import { openMediaPicker, closeMediaPicker, pickerState, pickerTab, panelClaimsDrop } from "./MediaPicker.svelte";
   import AnimatedMedia from "./AnimatedMedia.svelte";
+  import EmojiArt from "./EmojiArt.svelte";
   import RichComposer from "./RichComposer.svelte";
   import { openProfile } from "./ProfileModal.svelte";
   import { reactionPack, quickReactions, parseReaction, reactionUrl, loadReactionPack, REACTION_PACK, emojiPacks, reactionSource, loadEmojiPacks } from "../reactionPack";
@@ -1475,39 +1476,36 @@
         return;
       }
     }
+    if (!chat) return;
     const original = text;
-    // Plugins (Settings → Experimental): "/cmd args" of a plugin runs it and
-    // sends its answer; then every plugin's onSend may change the text.
-    const pc = /^\/([a-z0-9_]+)(?:\s+([\s\S]*))?$/i.exec(t);
-    const plug = pc ? $pluginCommands.find((c) => c.cmd === pc[1].toLowerCase()) : undefined;
-    if (plug && chat) {
-      const out = await runPluginCommand(plug, (pc?.[2] ?? "").trim(), chat.id);
-      if (!out) { text = ""; return; }
-      t = out;
-    }
-    if (chat) {
-      const tp = await pluginsOnSend(chat.id, t);
-      if (tp === null) { showToast(tr("A plugin stopped this message")); return; }
-      t = tp;
-    }
     const rt = replyTarget;
+    // Claim this draft before any asynchronous plugin or network callback.
     text = "";
     replyTarget = null;
-    // Reset the textarea height AFTER the cleared value has hit the DOM,
-    // otherwise scrollHeight is still the tall value and the field stays
-    // grown until the next reload.
     queueMicrotask(() => autoresize());
-    // Wrap as a quoted reply when replying.
-    const payload = rt
-      ? "[reply:v1]" + JSON.stringify({ quoted_author: rt.author, quoted_text: rt.text, text: t })
-      : t;
-    const err = await sendCurrent(payload);
+    let err: string | null;
+    try {
+      const pc = /^\/([a-z0-9_]+)(?:\s+([\s\S]*))?$/i.exec(t);
+      const plug = pc ? $pluginCommands.find((c) => c.cmd === pc[1].toLowerCase()) : undefined;
+      if (plug) {
+        const out = await runPluginCommand(plug, (pc?.[2] ?? "").trim(), chat.id);
+        if (!out) return;
+        t = out;
+      }
+      const transformed = await pluginsOnSend(chat.id, t);
+      if (transformed === null) {
+        err = "A plugin stopped this message";
+      } else {
+        const payload = rt
+          ? "[reply:v1]" + JSON.stringify({ quoted_author: rt.author, quoted_text: rt.text, text: transformed })
+          : transformed;
+        err = await sendCurrent(payload, chat.id);
+      }
+    } catch (e) {
+      err = String(e);
+    }
     if (err) {
-      // Restore the message + reply target so nothing is lost — in front of
-      // whatever was typed while it was going out (that used to be wiped).
-      if (chat && $activeChat?.id !== chat.id) {
-        // Another chat is open by now: back into this one's draft, not into
-        // the field of the other.
+      if ($activeChat?.id !== chat.id) {
         drafts.update((d) => ({ ...d, [chat.id]: d[chat.id]?.trim() ? `${original}\n${d[chat.id]}` : original }));
       } else {
         text = text.trim() ? `${original}\n${text}` : original;
@@ -1515,7 +1513,7 @@
         queueMicrotask(() => autoresize());
       }
       showToast(tr(err), 6000);
-    } else if (chat?.id.startsWith("grp_")) {
+    } else if (chat.id.startsWith("grp_")) {
       armSlowMode(chat.id);
     }
   }
@@ -3718,15 +3716,30 @@
     const author = m.outgoing ? ($info?.username ?? "me") : (isGroup ? m.from : ($activeChat?.id ?? "peer"));
     return `${author}:${hashContent(reactionContent(m))}`;
   }
-  let quickTarget = $state<{ row: Row; left: number; top: number; below: boolean } | null>(null);
-  let quickExpanded = $state(false);
+  let quickTarget = $state<{ row: Row; left: number; top: number } | null>(null);
+  let quickIndex = $state(0);
+  let quickWheelUntil = 0;
   let quickHideTimer: ReturnType<typeof setTimeout> | undefined;
-  const nearReactions = $derived(filterReactions(quickReactions($reactionPack.items)).filter((emoji) => emoji !== favEmoji));
+  const nearReactions = $derived((allowedReactions ?? quickReactions($reactionPack.items)).slice(0, 10));
 
   function clearQuick() {
     clearTimeout(quickHideTimer);
     quickTarget = null;
-    quickExpanded = false;
+    quickIndex = 0;
+    quickWheelUntil = 0;
+  }
+
+  function moveQuick(direction: number) {
+    quickIndex = Math.max(0, Math.min(nearReactions.length - 3, quickIndex + direction));
+  }
+
+  function wheelQuick(event: WheelEvent) {
+    if (!event.deltaY || event.ctrlKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (performance.now() < quickWheelUntil) return;
+    quickWheelUntil = performance.now() + 85;
+    moveQuick(event.deltaY < 0 ? 1 : -1);
   }
 
   function hideQuick() {
@@ -3750,10 +3763,12 @@
 
     const rect = bubble.getBoundingClientRect();
     const room = messagesEl.getBoundingClientRect();
-    const left = rect.right + 3 + 34 <= room.right - 4 ? rect.right + 3 : rect.left - 37;
-    const top = Math.max(room.top + 3, Math.min(rect.bottom - 29, room.bottom - 34));
-    quickExpanded = false;
-    quickTarget = { row, left: Math.max(room.left + 4, left), top, below: top - room.top < 142 };
+    const width = 8 + Math.min(3, nearReactions.length) * 32;
+    const left = Math.max(room.left + 4, Math.min(rect.right - width, room.right - width - 4));
+    const top = rect.top - 37 >= room.top ? rect.top - 37 : rect.bottom - 4;
+    quickIndex = 0;
+    quickWheelUntil = 0;
+    quickTarget = { row, left, top: Math.min(top, room.bottom - 38) };
   }
   $effect(() => {
     void $activeChat?.id;
@@ -4961,7 +4976,7 @@
                         {fmtSize(content.size)}
                         {#if content.mime}· {content.mime}{/if}
                       </div>
-                      {#if content.saved_at && /\.aquatheme$/i.test(content.name)}
+                      {#if content.saved_at && /\.aq(?:ua)?theme$/i.test(content.name)}
                         <div class="file-btns">
                           <button class="file-dl primary" onclick={() => applyThemeFile(content.saved_at)}>🎨 {$t("Apply theme")}</button>
                           <button class="file-dl" onclick={() => saveFileAs(content.saved_at, content.name)}>{$t("Save as…")}</button>
@@ -5205,41 +5220,27 @@
     </div>
     </div>
 
-    {#if quickTarget && !menu.open && nearReactions[0]}
+    {#if quickTarget && !menu.open && nearReactions.length}
       {@const target = quickTarget}
-      {@const first = nearReactions[0]}
-      {@const firstMedia = first ? reactionUrl(first, $reactionPack.items) : null}
-      <div class="quick-react" role="group" aria-label={$t("Reactions")} class:below={target.below}
+      <div class="quick-react" role="group" aria-label={$t("Reactions")}
         style:left="{target.left}px" style:top="{target.top}px"
+        onwheel={wheelQuick}
         onpointerenter={() => clearTimeout(quickHideTimer)} onpointerleave={hideQuick}
         onfocusin={() => clearTimeout(quickHideTimer)} onfocusout={(event) => {
           if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) hideQuick();
         }}>
-        <button class="quick-react-trigger" aria-label={$t("React with {emoji}", { emoji: parseReaction(first).emoji })}
-          onclick={() => { reactTo(target.row, first); clearQuick(); }} onpointerenter={() => (quickExpanded = true)}
-          onfocus={() => (quickExpanded = true)}>
-          {#if firstMedia}<AnimatedMedia src={firstMedia.url} mime={firstMedia.mime} alt="" play="never" />{:else}{first}{/if}
-        </button>
-        {#if quickExpanded && nearReactions.length > 1}
-          <div class="quick-react-panel">
-            {#each nearReactions.slice(1) as reaction (reaction)}
-              {@const art = reactionUrl(reaction, $reactionPack.items)}
-              {@const emoji = parseReaction(reaction).emoji}
-              <button aria-label={$t("React with {emoji}", { emoji })} title={emoji}
-                onclick={() => { reactTo(target.row, reaction); clearQuick(); }}>
-                {#if art}<AnimatedMedia src={art.url} mime={art.mime} alt="" play="hover" />{:else}{emoji}{/if}
-              </button>
-            {/each}
-            {#if allowedReactions === null || (allowedReactions?.length ?? 0) > nearReactions.length}
-              <button aria-label={$t("All reactions")} title={$t("All reactions")} onclick={() => {
-                const row = target.row, x = target.left, y = target.top;
-                clearQuick();
-                menu = { open: true, row, x, y };
-                reactAll = true;
-              }}>+</button>
-            {/if}
-          </div>
-        {/if}
+        {#each nearReactions.slice(quickIndex, quickIndex + 3) as reaction, index (index)}
+          {@const emoji = parseReaction(reaction).emoji}
+          <button aria-label={$t("React with {emoji}", { emoji })} title={emoji}
+            onkeydown={(event) => {
+              if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+              event.preventDefault();
+              moveQuick(event.key === "ArrowUp" ? 1 : -1);
+            }}
+            onclick={() => { reactTo(target.row, reaction); clearQuick(); }}>
+            {#key reaction}<EmojiArt token={reaction} play="hover" />{/key}
+          </button>
+        {/each}
       </div>
     {/if}
 
@@ -7266,17 +7267,21 @@
     animation: ctx-in 0.1s ease-out;
   }
   .ctx-menu.touch { width: min(320px, calc(100vw - 24px)); }
-  .quick-react { position: fixed; z-index: 25; width: 34px; height: 34px; }
-  .quick-react button { display: grid; place-items: center; width: 30px; height: 30px; padding: 5px; border: 0; background: transparent; color: var(--fg); border-radius: 50%; cursor: pointer; font-size: 16px; }
-  .quick-react button:hover, .quick-react button:focus-visible { background: var(--bg-hover); }
-  .quick-react .quick-react-trigger { width: 34px; height: 34px; padding: 7px; background: var(--bg-surface-2); border: 1px solid var(--border-strong); box-shadow: 0 3px 9px #0003; }
-  .quick-react-panel {
-    display: grid; gap: 1px; position: absolute; bottom: calc(100% - 3px); left: 0; padding: 5px 2px; max-height: min(45vh, 280px); overflow-y: auto; overscroll-behavior: contain;
-    background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 999px;
-    box-shadow: 0 4px 14px #0004;
+  .quick-react {
+    position: fixed; z-index: 25; display: flex; padding: 3px;
+    background: var(--bg-surface-2); border: 1px solid var(--border-strong);
+    border-radius: 999px; box-shadow: 0 4px 14px #0004;
+    animation: quick-in 160ms var(--ease-out);
   }
-  .quick-react.below .quick-react-panel { bottom: auto; top: calc(100% - 3px); }
-  .quick-react :global(.am) { width: 100%; height: 100%; }
+  .quick-react button {
+    display: grid; place-items: center; width: 32px; height: 30px; padding: 4px;
+    border: 0; background: transparent; color: var(--fg); border-radius: 50%;
+    cursor: pointer; font-size: 19px; transition: background-color 150ms ease, transform 170ms var(--ease-out);
+  }
+  .quick-react button:hover, .quick-react button:focus-visible { background: var(--bg-hover); transform: scale(1.08); }
+  .quick-react button > :global(span) { animation: quick-in 140ms var(--ease-out); }
+  :global(html.wk-lowfx) .quick-react, :global(html.wk-lowfx) .quick-react button > :global(span) { animation: none; }
+  @keyframes quick-in { from { opacity: 0; transform: translateY(3px); } }
   .ctx-card, .ctx-reactions {
     background: color-mix(in srgb, var(--bg-surface-2) 94%, transparent);
     backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);

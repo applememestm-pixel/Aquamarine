@@ -139,10 +139,12 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    AquaFcm.foreground = true
     nativeSetNotificationForeground(true)
   }
 
   override fun onPause() {
+    AquaFcm.foreground = false
     nativeSetNotificationForeground(false)
     super.onPause()
   }

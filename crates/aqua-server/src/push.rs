@@ -227,15 +227,41 @@ pub fn drop_stale(dir: &crate::directory::Directory, user: &str) {
 /// or, within [`debounce`] of the last wake, once more when it ends. In the
 /// background; never blocks delivery.
 pub fn wake(state: &crate::AppState, user: &str) {
+    wake_matching(state, user, |_, _| true);
+}
+
+/// A socket stopped confirming deliveries. Target its device alone, and
+/// only if that device registered for FCM.
+pub(crate) fn wake_unconfirmed(state: &crate::AppState, address: &str) {
+    let user = crate::base_user(address);
+    let primary = state.directory.identity_for(user).map(hex::encode);
+    let extra = address.split_once('~').map(|(_, suffix)| suffix);
+    wake_matching(state, user, |device, kind| {
+        if kind != "gateway" {
+            return false;
+        }
+        match extra {
+            Some(suffix) => hex::decode(device).ok()
+                .is_some_and(|dh| crate::directory::device_id(&dh) == suffix),
+            None => primary.as_deref() == Some(device),
+        }
+    });
+}
+
+fn wake_matching(
+    state: &crate::AppState,
+    user: &str,
+    matches_device: impl Fn(&str, &str) -> bool,
+) {
     let rows = state.directory.push_endpoints(user);
     if rows.is_empty() {
         return;
     }
     // Only devices that are still the account's (signed out → dropped).
-    let rows: Vec<_> = rows.into_iter().filter(|(dev, _, _)| {
+    let rows: Vec<_> = rows.into_iter().filter(|(dev, kind, _)| {
         let ours = is_device_of(&state.directory, user, dev);
         if !ours { state.directory.push_unregister(user, dev); }
-        ours
+        ours && matches_device(dev, kind)
     }).collect();
     let now = Instant::now();
     let limit = debounce();

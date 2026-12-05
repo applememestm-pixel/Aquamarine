@@ -4,7 +4,12 @@
  * Linux and Windows. Falls back to it outside Tauri (dev in a browser).
  */
 import { get } from "svelte/store";
-import { settings } from "./theme";
+import { settings, type Settings } from "./theme";
+import { IS_ANDROID } from "./platform";
+
+export function notificationPreview(prefs: Settings): NonNullable<Settings["notifyPreview"]> {
+  return prefs.notifyPreview ?? (IS_ANDROID ? "full" : "none");
+}
 
 const inTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 let granted: boolean | null = null;
@@ -109,8 +114,8 @@ export function startBgNotify(): () => void {
   let unsubscribe: Array<() => void> = [];
   void Promise.all([
     import("./chatPrefs"), import("./i18n"), import("./chatLocks"), import("./lock"),
-    import("./privacy"), import("./contacts"), import("./wrote"),
-  ]).then(([cp, i18n, cl, lock, privacy, contacts, wrote]) => {
+    import("./privacy"), import("./contacts"), import("./wrote"), import("./ghost"),
+  ]).then(([cp, i18n, cl, lock, privacy, contacts, wrote, ghost]) => {
     if (stopped) return;
     let queued = false;
     const push = () => {
@@ -129,12 +134,13 @@ export function startBgNotify(): () => void {
         send("notify_prefs", { prefs: {
           enabled: !!s.notifyDesktop,
           muted: [...get(cp.mutedChats)],
+          blocked: [...get(ghost.blocked)],
           locked: Object.keys(get(cl.chatLocks)),
           locked_text: i18n.tr("New message in a locked chat"),
           new_text: i18n.tr("New message"),
           read_text: i18n.tr("Mark as read"),
           reply_text: i18n.tr("Reply"),
-          preview: s.notifyPreview ?? "none",
+          preview: notificationPreview(s),
           restricted: rules.who !== "everybody",
           denied: rules.deny,
           allowed: [...allowed],
@@ -146,7 +152,7 @@ export function startBgNotify(): () => void {
       });
     };
     unsubscribe = [settings, cp.mutedChats, cp.archived, cl.chatLocks, lock.locked, lock.lockLoaded,
-      privacy.privacy, contacts.contacts, wrote.wroteTo, i18n.lang].map((store) => store.subscribe(push));
+      privacy.privacy, contacts.contacts, wrote.wroteTo, ghost.blocked, i18n.lang].map((store) => store.subscribe(push));
   });
   return () => {
     stopped = true;

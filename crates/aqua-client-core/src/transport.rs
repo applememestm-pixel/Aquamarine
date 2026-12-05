@@ -777,6 +777,28 @@ impl Transport {
 
     // ---- Waking this device while it isn't connected (/v1/me/push) ----
 
+    /// Read the device's encrypted notification candidates without opening a
+    /// WebSocket or acknowledging any delivery. Old relays have no snapshot.
+    pub async fn push_inbox(
+        server_url: &str,
+        identity: &IdentityKeyPair,
+    ) -> Result<Vec<RelayMessage>, TransportError> {
+        let http = http_client()?;
+        let token = sign_in(&http, server_url, identity).await?;
+        let url = format!("{}/v1/me/push/inbox", server_url.trim_end_matches('/'));
+        let response = http.get(url).bearer_auth(token).send().await?;
+        if response.status().as_u16() == 404 {
+            return Ok(Vec::new());
+        }
+        if !response.status().is_success() {
+            return Err(TransportError::Server {
+                status: response.status().as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+        Ok(response.json().await?)
+    }
+
     /// Where the relay wakes this device: `kind` "unifiedpush" (an endpoint
     /// of the person's own distributor) or "gateway" (a push-gateway token).
     /// `Ok(false)`: the relay is older and has no push.
@@ -785,7 +807,8 @@ impl Transport {
         let r = self.http.post(&url).bearer_auth(self.bearer().await?)
             .json(&serde_json::json!({ "kind": kind, "endpoint": endpoint })).send().await?;
         match r.status().as_u16() {
-            200..=299 => Ok(true),
+            200..=299 => Ok(kind != "gateway"
+                || r.headers().get("x-aqua-push-preview").is_some_and(|value| value == "1")),
             404 | 405 => Ok(false),
             status => Err(TransportError::Server { status, body: r.text().await.unwrap_or_default() }),
         }

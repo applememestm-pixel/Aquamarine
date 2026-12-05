@@ -398,10 +398,33 @@ fn merge_post_edit(local: &mut ChatMessage, remote: &ChatMessage) -> bool {
     true
 }
 
+fn collapse_stable_posts(messages: Vec<ChatMessage>, me: &str) -> Vec<ChatMessage> {
+    let mut positions = HashMap::new();
+    let mut unique = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if let Some(post) = msg.meta.as_ref().and_then(|meta| meta.post_id.as_ref()) {
+            let author = if msg.from == "me" { me } else { &msg.from };
+            let key = (author.to_owned(), post.clone());
+            match positions.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    merge_post_edit(&mut unique[*entry.get()], &msg);
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(unique.len()); }
+            }
+        }
+        unique.push(msg);
+    }
+    unique
+}
+
 /// Merge `theirs` into `ours`, keeping our order and putting each message we
 /// don't have right after the last one we both have. Identical messages are
 /// counted, so two "ok" at the same minute stay two. Returns how many came in.
 pub(crate) fn merge(ours: &mut Vec<ChatMessage>, theirs: Vec<ChatMessage>, me: &str) -> usize {
+    let before = ours.len();
+    *ours = collapse_stable_posts(std::mem::take(ours), me);
+    let removed = before - ours.len();
     let keys: Vec<String> = ours.iter().map(|m| key_of(m, me)).collect();
     // Where each key occurs in ours, in order.
     let mut at: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -413,6 +436,7 @@ pub(crate) fn merge(ours: &mut Vec<ChatMessage>, theirs: Vec<ChatMessage>, me: &
     // a message we have that theirs don't match exactly, with the same
     // author and text and a time within three hours, is that one — it used
     // to come in a second time, out of order.
+    let theirs = collapse_stable_posts(theirs, me);
     let their_keys: HashSet<String> = theirs.iter().map(|m| key_of(m, me)).collect();
     let mut loose: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, k) in keys.iter().enumerate() {
@@ -453,7 +477,7 @@ pub(crate) fn merge(ours: &mut Vec<ChatMessage>, theirs: Vec<ChatMessage>, me: &
     }
     let n = inserts.len();
     if n == 0 {
-        return upgraded;
+        return upgraded + removed;
     }
     let mut out = Vec::with_capacity(ours.len() + n);
     let mut ins = inserts.into_iter().peekable();
@@ -465,7 +489,7 @@ pub(crate) fn merge(ours: &mut Vec<ChatMessage>, theirs: Vec<ChatMessage>, me: &
     }
     out.extend(ins.map(|(_, m)| m));
     *ours = out;
-    n + upgraded
+    n + upgraded + removed
 }
 
 
@@ -736,6 +760,19 @@ mod tests {
         let again = ours.clone();
         assert_eq!(merge(&mut ours, again, "vlad"), 0);
         assert_eq!(ours.len(), 6);
+    }
+
+    #[test]
+    fn stable_posts_merge_once_while_same_text_with_other_ids_survives() {
+        let post = |id: &str| {
+            let mut m = msg("ann", "10:00", "same text");
+            m.meta.get_or_insert_with(Default::default).post_id = Some(id.into());
+            m
+        };
+        let mut ours = vec![post("p-01"), post("p-01")];
+        assert_eq!(merge(&mut ours, vec![post("p-01"), post("p-02"), post("p-02")], "me"), 2);
+        assert_eq!(ours.len(), 2);
+        assert_eq!(merge(&mut ours, vec![post("p-01"), post("p-02")], "me"), 0);
     }
 
     #[test]

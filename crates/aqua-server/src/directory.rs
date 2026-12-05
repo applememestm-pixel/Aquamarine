@@ -433,6 +433,8 @@ pub enum DirError {
     BadNameLogin,
     #[error("this account lives on one device — turn on two-step verification there to sign in on another one")]
     DeviceBound,
+    #[error("the recovery key is required to sign in on this device")]
+    NeedRecovery,
     /// This device's key already has an account here (one per key): said
     /// to the key's holder only (the request is signed with it).
     #[error("this device already has an account here: @{0} — sign in to it")]
@@ -1679,10 +1681,8 @@ impl Directory {
         Ok(())
     }
 
-    /// Sign in on another device with @username + password. Only accounts
-    /// with two-step verification can do this (and need the code, a backup
-    /// code or the recovery key); without it an account stays on the device
-    /// it was made on — there is no way to recover it.
+    /// A new device needs the password and a configured second factor
+    /// or the account's recovery key.
     pub fn sign_in_plain(&self, username: &str, password: &str, identity_dh: &[u8; 32], name: &str, code: &str, recovery: &str) -> Result<String, DirError> {
         self.sign_in_plain_tg(username, password, identity_dh, name, code, recovery, None)
     }
@@ -1715,34 +1715,32 @@ impl Directory {
             v.1 = now;
             e
         };
-        let db = self.db.lock().unwrap();
-        let row: Option<(String, String, String)> = db
-            .query_row(
-                "SELECT password, security, recovery FROM users WHERE username=?1 AND is_bot=0",
-                rusqlite::params![username],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .ok();
-        let Some((stored, json, rec)) = row else { return Err(fail(DirError::BadNameLogin)) };
+        let stored: Option<String> = self.db.lock().unwrap().query_row(
+            "SELECT password FROM users WHERE username=?1 AND is_bot=0",
+            [&username], |r| r.get(0),
+        ).optional()?;
+        let Some(stored) = stored else { return Err(fail(DirError::BadNameLogin)) };
         if stored.is_empty() || !verify_password(password, &stored) {
             return Err(fail(DirError::BadNameLogin));
         }
-        drop(db);
-        if self.device_role(&username, identity_dh).is_some() {
-            return Ok(username);
+        // Password verification is expensive. Take the write lock afterward,
+        // and reject a credential rotated while it was being verified.
+        let mut conn = self.db.lock().unwrap();
+        let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let row = db.query_row(
+            "SELECT security, recovery FROM users WHERE username=?1 AND password=?2 AND is_bot=0",
+            rusqlite::params![username, stored],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ).optional()?;
+        let Some((json, rec)) = row else { return Err(DirError::BadNameLogin) };
+        if let Some(other) = Self::find_device_account(&db, identity_dh) {
+            return if other == username { Ok(username) } else { Err(DirError::KeyHasAccount(other)) };
         }
-        let db = self.db.lock().unwrap();
         let mut sec: Security = serde_json::from_str(&json).unwrap_or_default();
-        if !sec.portable() {
-            // These keys are another account's here (renamed in the network,
-            // another name than remembered): say whose, not "another device".
-            drop(db);
-            if let Some(other) = self.username_for_identity(identity_dh).filter(|o| *o != username) {
-                return Err(DirError::KeyHasAccount(other));
-            }
-            return Err(DirError::DeviceBound);
-        }
         let by_recovery = !recovery.trim().is_empty();
+        if !sec.portable() && !by_recovery {
+            return Err(if rec.is_empty() { DirError::DeviceBound } else { DirError::NeedRecovery });
+        }
         let by_tg = tg.is_some_and(|t| !sec.tg.is_empty() && t == sec.tg);
         if by_recovery {
             if rec.is_empty() || !subtle_eq(recovery_hash(recovery.trim()).as_bytes(), rec.as_bytes()) {
@@ -1770,8 +1768,8 @@ impl Directory {
             }
             Self::put_security(&db, &username, &sec)?;
         }
-        drop(db);
-        self.add_device(&username, identity_dh, name)?;
+        Self::append_device(&db, &username, identity_dh, name, now)?;
+        db.commit()?;
         name_fails().lock().unwrap().remove(&username);
         tracing::info!(%username, "signed in on another device (no e-mail)");
         Ok(username)
@@ -1792,19 +1790,17 @@ impl Directory {
         }
         let mut conn = self.db.lock().unwrap();
         let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let (json, primary, devices): (String, Vec<u8>, String) = db.query_row(
-            "SELECT security, identity_dh, devices FROM users WHERE username=?1 AND is_bot=0",
+        let json: String = db.query_row(
+            "SELECT security FROM users WHERE username=?1 AND is_bot=0",
             rusqlite::params![username],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| r.get(0),
         ).map_err(|_| DirError::WrongTelegram)?;
         let mut sec: Security = serde_json::from_str(&json).map_err(|_| DirError::WrongTelegram)?;
         if !sec.telegram_login || sec.tg.is_empty() || sec.tg != tg_id {
             return Err(DirError::WrongTelegram);
         }
-        let mut devices: Vec<Device> = serde_json::from_str(&devices).map_err(|_| DirError::BadUsername)?;
-        let dh = hex::encode(identity_dh);
-        if primary.as_slice() == identity_dh.as_slice() || devices.iter().any(|d| d.dh == dh) {
-            return Ok(username);
+        if let Some(other) = Self::find_device_account(&db, identity_dh) {
+            return if other == username { Ok(username) } else { Err(DirError::KeyHasAccount(other)) };
         }
         if sec.lock {
             return Err(DirError::DevicesLocked);
@@ -1822,15 +1818,22 @@ impl Directory {
             }
             Self::put_security(&db, &username, &sec)?;
         }
-        while devices.len() >= MAX_DEVICES {
-            devices.remove(0);
-        }
-        devices.push(Device { dh, name: name.trim().chars().take(48).collect(), added: now as i64 });
-        let json = serde_json::to_string(&devices).map_err(|_| DirError::BadUsername)?;
-        db.execute("UPDATE users SET devices=?2 WHERE username=?1", rusqlite::params![username, json])?;
+        Self::append_device(&db, &username, identity_dh, name, now)?;
         db.commit()?;
         name_fails().lock().unwrap().remove(&username);
         Ok(username)
+    }
+
+    fn append_device(db: &Connection, username: &str, identity: &[u8; 32], name: &str, now: u64) -> Result<(), DirError> {
+        let json: String = db.query_row("SELECT devices FROM users WHERE username=?1", [username], |r| r.get(0))?;
+        let mut devices: Vec<Device> = serde_json::from_str(&json).map_err(|_| DirError::BadUsername)?;
+        while devices.len() >= MAX_DEVICES {
+            devices.remove(0);
+        }
+        devices.push(Device { dh: hex::encode(identity), name: name.trim().chars().take(48).collect(), added: now as i64 });
+        let json = serde_json::to_string(&devices).map_err(|_| DirError::BadUsername)?;
+        db.execute("UPDATE users SET devices=?2 WHERE username=?1", rusqlite::params![username, json])?;
+        Ok(())
     }
 
     /// `name` belongs to an account of another relay (name registry).
@@ -3343,6 +3346,22 @@ impl Directory {
             .unwrap_or_default()
     }
 
+    /// A bounded snapshot of recent envelopes for wake-up previews.
+    /// The WebSocket delivery path still owns acknowledgment and removal.
+    pub(crate) fn inbox_recent(&self, user: &str) -> Result<Vec<Vec<u8>>, DirError> {
+        let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cutoff = now_secs().saturating_sub(Self::INBOX_TTL_SECS) as i64;
+        let mut query = db.prepare(
+            "SELECT msg FROM (
+                SELECT id, msg FROM inbox
+                WHERE user = ?1 AND at >= ?2 AND length(msg) <= 65536
+                ORDER BY id DESC LIMIT 32
+             ) ORDER BY id",
+        )?;
+        let rows = query.query_map(rusqlite::params![user, cutoff], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Write the WAL back into the database file (before copying it).
     pub fn checkpoint(&self) {
         let db = self.db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -3430,7 +3449,10 @@ impl Directory {
 
     /// The username registered to an identity key, if any.
     pub fn username_for_identity(&self, identity_dh: &[u8; 32]) -> Option<String> {
-        let db = self.db.lock().unwrap();
+        Self::find_device_account(&self.db.lock().unwrap(), identity_dh)
+    }
+
+    fn find_device_account(db: &Connection, identity_dh: &[u8; 32]) -> Option<String> {
         let primary: Option<String> = db.query_row(
             "SELECT username FROM users WHERE identity_dh=?1 AND is_bot=0 LIMIT 1",
             rusqlite::params![identity_dh.as_slice()],
@@ -4956,6 +4978,24 @@ mod tests {
     }
 
     #[test]
+    fn recovery_key_admits_a_second_device_without_totp() {
+        let d = dir();
+        let user = "recovery_only";
+        let owner = [41; 32];
+        let second = [42; 32];
+        let recovery = "a".repeat(64);
+        d.register_plain(user, &owner, "test-password", "").unwrap();
+        d.set_recovery(user, &owner, &recovery).unwrap();
+        assert!(matches!(d.sign_in_plain(user, "test-password", &second, "", "", ""), Err(DirError::NeedRecovery)));
+        assert!(matches!(d.sign_in_plain(user, "wrong-password", &second, "", "", &recovery), Err(DirError::BadNameLogin)));
+        assert!(matches!(d.sign_in_plain(user, "test-password", &second, "", "", &"b".repeat(64)), Err(DirError::BadRecovery)));
+        assert!(d.device_role(user, &second).is_none());
+        assert_eq!(d.sign_in_plain(user, "test-password", &second, "Laptop", "", &recovery).unwrap(), user);
+        assert_eq!(d.device_role(user, &second), Some(false));
+        assert_eq!(d.device_role(user, &owner), Some(true));
+    }
+
+    #[test]
     fn one_account_per_key_names_it() {
         let d = dir();
         d.register_plain("papa", &[9u8; 32], "pass-word-1", "").unwrap();
@@ -5091,6 +5131,8 @@ mod tests {
         d.inbox_push("bkuser", b"one").unwrap();
         d.inbox_push("bkuser", b"two").unwrap();
         d.inbox_push("other", b"x").unwrap();
+        assert_eq!(d.inbox_recent("bkuser").unwrap(), vec![b"one".to_vec(), b"two".to_vec()]);
+        assert_eq!(d.inbox_recent("bkuser").unwrap().len(), 2);
         let got = d.inbox_take("bkuser");
         assert_eq!(got.iter().map(|(_, m)| m.as_slice()).collect::<Vec<_>>(), vec![&b"one"[..], &b"two"[..]]);
         d.inbox_ack(got[0].0);

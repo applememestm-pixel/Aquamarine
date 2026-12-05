@@ -49,10 +49,16 @@ extern "system" fn Java_app_aquamarine_messenger_MainActivity_nativeSetNotificat
 }
 static PREFS: Mutex<Option<Prefs>> = Mutex::new(None);
 
+#[cfg(target_os = "android")]
+const PREFS_RECORD: &str = "notifications:prefs";
+
 #[derive(serde::Deserialize, Default, Clone)]
+#[cfg_attr(target_os = "android", derive(serde::Serialize))]
 pub struct Prefs {
     pub enabled: bool,
     pub muted: Vec<String>,
+    #[serde(default)]
+    pub blocked: Vec<String>,
     pub locked: Vec<String>,
     /// "New message in a locked chat", in the UI language.
     pub locked_text: String,
@@ -87,8 +93,28 @@ fn prefs() -> Option<Prefs> {
         .clone()
 }
 
+#[cfg(target_os = "android")]
+pub(crate) fn persisted_prefs(vault: &aqua_client_core::Vault) -> Option<Prefs> {
+    let bytes = vault.get_record(PREFS_RECORD).ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn load_prefs(state: &AppState) {
+    *PREFS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        persisted_prefs(&state.vault);
+}
+
 #[tauri::command]
 pub async fn notify_prefs(app: AppHandle, prefs: Prefs) {
+    #[cfg(target_os = "android")]
+    if let Err(error) = serde_json::to_vec(&prefs).map_err(anyhow::Error::from).and_then(|bytes| {
+        let state = app.state::<Mutex<AppState>>();
+        let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.vault.put_record(PREFS_RECORD, &bytes).map_err(anyhow::Error::from)
+    }) {
+        tracing::warn!(%error, "saving Android notification preferences");
+    }
     let old = {
         let mut saved = PREFS
             .lock()
@@ -129,6 +155,13 @@ pub async fn notify_prefs(app: AppHandle, prefs: Prefs) {
         ]) {
             tracing::warn!("register message notification actions: {e}");
         }
+    }
+    #[cfg(target_os = "android")]
+    if old.as_ref().is_some_and(|p| {
+        p.preview != prefs.preview || p.enabled != prefs.enabled || p.locked != prefs.locked
+            || p.blocked != prefs.blocked || p.muted != prefs.muted
+    }) {
+        crate::relay_host::android::fcm_clear();
     }
     let hidden: Vec<_> = prefs
         .locked
@@ -180,6 +213,8 @@ pub fn clear_chat(app: &AppHandle, chat: &str) {
 }
 
 pub fn hide_on_lock(app: &AppHandle) {
+    #[cfg(target_os = "android")]
+    crate::relay_host::android::fcm_clear();
     let state = app.state::<Mutex<AppState>>();
     let chats: Vec<String> = state
         .lock()
@@ -200,11 +235,33 @@ pub fn hide_on_lock(app: &AppHandle) {
     }
 }
 
-fn allowed(p: &Prefs, peer: &str) -> bool {
+pub(crate) fn allowed(p: &Prefs, peer: &str) -> bool {
     peer.starts_with("grp_")
         || peer.starts_with("dm~")
         || p.allowed.iter().any(|id| id == peer)
         || (!p.restricted && !p.denied.iter().any(|id| id == peer))
+}
+
+pub(crate) fn message_preview(
+    prefs: &Prefs,
+    app_locked: bool,
+    peer: &str,
+    name: String,
+    preview: &str,
+) -> (String, String, bool) {
+    if app_locked || prefs.locked.iter().any(|id| id == peer) {
+        return ("Aquamarine".into(), prefs.locked_text.clone(), true);
+    }
+    let title = match prefs.preview.as_str() {
+        "full" | "sender" => name,
+        _ => "Aquamarine".into(),
+    };
+    let body = if prefs.preview == "full" && !preview.trim().is_empty() {
+        preview.chars().take(160).collect()
+    } else {
+        prefs.new_text.clone()
+    };
+    (title, body, false)
 }
 
 fn show_message(app: &AppHandle, p: &Prefs, peer: &str, title: Option<String>, preview: &str) {
@@ -228,22 +285,8 @@ fn show_message(app: &AppHandle, p: &Prefs, peer: &str, title: Option<String>, p
             can_reply,
         )
     };
-    let hidden = crate::applock::is_locked() || p.locked.iter().any(|id| id == peer);
-    let (title, body) = if hidden {
-        ("Aquamarine".into(), p.locked_text.clone())
-    } else {
-        let title = if p.preview == "none" {
-            "Aquamarine".into()
-        } else {
-            title.unwrap_or(name)
-        };
-        let body = if p.preview == "full" && !preview.trim().is_empty() {
-            preview.chars().take(160).collect()
-        } else {
-            p.new_text.clone()
-        };
-        (title, body)
-    };
+    let (title, body, hidden) =
+        message_preview(p, crate::applock::is_locked(), peer, title.unwrap_or(name), preview);
     let id = notification_id(&account, peer);
     let actions = !hidden && p.preview != "none";
     #[cfg(windows)]
@@ -517,3 +560,31 @@ fn widget(app: &AppHandle, p: &Prefs) {
 
 #[cfg(windows)]
 mod windows_toast;
+
+
+#[cfg(test)]
+mod preview_tests {
+    use super::{message_preview, Prefs};
+
+    #[test]
+    fn previews_follow_privacy_on_both_delivery_paths() {
+        let mut prefs = Prefs {
+            preview: "full".into(),
+            new_text: "New message".into(),
+            locked_text: "Locked chat".into(),
+            ..Default::default()
+        };
+        let render = |prefs: &Prefs, locked| {
+            message_preview(prefs, locked, "alice", "Alice".into(), "See you tomorrow")
+        };
+        assert_eq!(render(&prefs, false), ("Alice".into(), "See you tomorrow".into(), false));
+        assert_eq!(render(&prefs, true), ("Aquamarine".into(), "Locked chat".into(), true));
+        prefs.locked.push("alice".into());
+        assert_eq!(render(&prefs, false), ("Aquamarine".into(), "Locked chat".into(), true));
+        prefs.locked.clear();
+        prefs.preview = "sender".into();
+        assert_eq!(render(&prefs, false), ("Alice".into(), "New message".into(), false));
+        prefs.preview = "none".into();
+        assert_eq!(render(&prefs, false), ("Aquamarine".into(), "New message".into(), false));
+    }
+}

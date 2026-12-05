@@ -134,6 +134,18 @@ async fn an_absent_device_gets_only_a_wake_signal() {
         let text = String::from_utf8_lossy(body);
         for leak in ["secret text", "pushsender", "pushsleeper", "pushgw"] { assert!(!text.contains(leak), "{leak} in {text}"); }
     }
+    let inbox = format!("{ua}/v1/me/push/inbox");
+    assert_eq!(http.get(&inbox).send().await.unwrap().status(), 401);
+    let unrelated = http.get(&inbox).bearer_auth(&ta).send().await.unwrap()
+        .error_for_status().unwrap().json::<Vec<RelayMessage>>().await.unwrap();
+    assert!(unrelated.is_empty(), "the sender may not read the recipient's inbox");
+    for _ in 0..2 {
+        let queued = http.get(&inbox).bearer_auth(&tb).send().await.unwrap();
+        assert_eq!(queued.headers().get("cache-control").unwrap(), "no-store");
+        let queued: Vec<RelayMessage> = queued.error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(queued.len(), 2);
+        assert!(queued.iter().all(|message| message.payload == secret));
+    }
     // The messages are waiting as always; bob gets them when he connects.
     let mut wb = ws(&a, "pushsleeper", &tb).await;
     assert_eq!(recv(&mut wb).await.payload, secret);

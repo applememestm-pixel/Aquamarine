@@ -40,26 +40,43 @@ pub async fn sync(app: &AppHandle) {
         let Some(t) = transport(app) else { return };
         let id = std::sync::Arc::as_ptr(&t) as usize;
         let instance = crate::accounts::active_slot(app);
-        let Ok(st) = crate::relay_host::android::push_state(&instance) else { return };
-        let on = st["on"].as_bool().unwrap_or(false);
-        let endpoint = st["endpoint"].as_str().unwrap_or_default().to_string();
-        let want = on && !endpoint.is_empty();
+        let path = {
+            let state = app.state::<StdMutex<AppState>>();
+            let state = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.registered.then(|| state.data_dir.clone())
+        };
+        let fcm = crate::relay_host::android::fcm_state(&instance, path.as_deref()).unwrap_or_default();
+        let (kind, endpoint) = if fcm.is_empty() || path.is_none() {
+            let Ok(st) = crate::relay_host::android::push_state(&instance) else { return };
+            let endpoint = st["on"].as_bool().filter(|on| *on)
+                .and_then(|_| st["endpoint"].as_str()).unwrap_or_default().to_owned();
+            ("unifiedpush", endpoint)
+        } else {
+            ("gateway", fcm)
+        };
+        let want = !endpoint.is_empty();
         let told = TOLD.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if !needs_telling(told.as_ref(), id, want, &endpoint) {
             return;
         }
         let res = if want {
-            t.push_set("unifiedpush", &endpoint).await.map(|ok| {
+            t.push_set(kind, &endpoint).await.map(|ok| {
+                crate::relay_host::android::fcm_ready(ok && kind == "gateway");
                 if !ok {
                     tracing::info!("push: this relay has no push (older version)");
                 }
             })
         } else {
+            crate::relay_host::android::fcm_ready(false);
             t.push_unset().await
         };
         match res {
             Ok(()) => *TOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, want, endpoint)),
-            Err(e) => tracing::warn!(%e, "push: the relay didn't take the wake address"),
+            Err(e) => {
+                crate::relay_host::android::fcm_ready(false);
+                tracing::warn!(%e, "push: the relay didn't take the wake address");
+            }
+
         }
     }
     #[cfg(not(target_os = "android"))]
@@ -85,7 +102,10 @@ pub async fn watch(app: AppHandle) {
 pub fn on_log_out(app: &AppHandle, t: Option<std::sync::Arc<aqua_client_core::transport::Transport>>) {
     #[cfg(target_os = "android")]
     {
-        let _ = crate::relay_host::android::push_set(&crate::accounts::active_slot(app), false, "");
+        let slot = crate::accounts::active_slot(app);
+        let _ = crate::relay_host::android::fcm_state(&slot, None);
+        crate::relay_host::android::fcm_ready(false);
+        let _ = crate::relay_host::android::push_set(&slot, false, "");
         *TOLD.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(t) = t {
             tauri::async_runtime::spawn(async move {
