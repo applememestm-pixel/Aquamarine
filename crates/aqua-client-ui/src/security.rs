@@ -91,3 +91,11 @@ pub async fn tg_link(state: State<'_, StdMutex<AppState>>, ticket: String, teleg
 pub async fn tg_unlink(state: State<'_, StdMutex<AppState>>) -> Result<serde_json::Value, String> {
     call(&state, None, "DELETE", "tg", None).await
 }
+
+#[tauri::command]
+pub async fn cezeos_login_proof(
+    state: State<'_, StdMutex<AppState>>,
+    request: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    call(&state, None, "POST", "cezeos-proof", Some(request)).await
+}

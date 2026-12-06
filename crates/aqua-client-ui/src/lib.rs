@@ -387,6 +387,7 @@ pub fn run() -> Result<()> {
             security::pass_create,
             security::tg_link,
             security::tg_unlink,
+            security::cezeos_login_proof,
             commands::tg_login_start,
             commands::has_motion_clip,
             commands::bot_hand_over,

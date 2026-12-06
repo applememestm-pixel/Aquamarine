@@ -89,6 +89,7 @@
   import { reactionPack, quickReactions, reactionUrl, pixelEmoji, parseReaction, importReactionPack, REACTION_PACK_LINK } from "../reactionPack";
   import PrivacyRules from "./PrivacyRules.svelte";
   import SignInProtection from "./SignInProtection.svelte";
+  import CezeosLogin from "./CezeosLogin.svelte";
   import { deviceTrust } from "./DeviceApproval.svelte";
   import { ghost, blocked, setBlocked } from "../ghost";
   import { lockConf, setAutoLock, lockNow, removePasscode, passcodeSetupOpen, biometricAvailable, setBiometric } from "../lock";
@@ -1325,7 +1326,7 @@
           <button class="mini-btn" onclick={() => passcodeSetupOpen.set(true)}>{$t("Set a passcode")}</button>
         {/if}
       </section>
-      {#if $info?.registered}<SignInProtection />{/if}
+      {#if $info?.registered}<SignInProtection /><CezeosLogin />{/if}
       <section class="group">
         <div class="label">{$t("Blocked users")}</div>
         {#if $blocked.size === 0}

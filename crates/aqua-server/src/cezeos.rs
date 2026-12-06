@@ -99,6 +99,20 @@ pub(crate) async fn proof(
     let domain = match request.purpose.as_deref() {
         None | Some("link") => {
             claims["purpose"] = json!("link");
+            let uid = state.directory.uid_of(&username).filter(|uid| !uid.is_empty()).ok_or(StatusCode::NOT_FOUND)?;
+            let subject = config.account_subject(&uid);
+            let mut subjects = vec![subject.clone(), config.subject(identity)];
+            for device in state.directory.devices(&username).into_iter().take(crate::directory::MAX_DEVICES) {
+                if let Some(key) = hex::decode(device.dh).ok().and_then(|bytes| bytes.try_into().ok()) {
+                    let alias = config.subject(key);
+                    if !subjects.contains(&alias) { subjects.push(alias); }
+                }
+            }
+            if let Some(primary) = state.directory.identity_for(&username) {
+                let alias = config.subject(primary);
+                if !subjects.contains(&alias) { subjects.push(alias); }
+            }
+            claims["account"] = json!({ "subject": subject, "subjects": subjects });
             claims["handle"] = json!(username);
             "aquamarine-cezeos-link-v1"
         }
