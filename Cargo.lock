@@ -40,7 +40,7 @@ dependencies = [
  "anyhow",
  "aqua-core",
  "argon2",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "chacha20poly1305",
  "flate2",
@@ -67,7 +67,7 @@ dependencies = [
 name = "aqua-core"
 version = "1.21.0-30"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "chacha20poly1305",
  "ed25519-dalek",
@@ -101,7 +101,7 @@ dependencies = [
  "aqua-core",
  "aqua-nsfw",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "dashmap",
  "ed25519-dalek",
