@@ -34,6 +34,7 @@ pub mod fed;
 pub mod replay;
 pub mod games;
 pub mod directory;
+mod cezeos;
 pub mod tgapi;
 pub mod botx;
 pub mod site;
@@ -3891,6 +3892,11 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/users/register",     post(register_user))
         .route("/v1/users/signup",       post(signup_user))
         .route("/v1/users/signin",       post(signin_user))
+        .route("/v1/me/cezeos-proof", post(cezeos::proof))
+        .route("/v1/me/cezeos-cosmetics", get(cezeos::cosmetics))
+        .route("/v1/me/cezeos-crosspost", post(cezeos::crosspost))
+        .route("/v1/me/cezeos-share", post(cezeos::share))
+        .route("/v1/cezeos/telegram-lookup", post(cezeos::telegram_lookup))
         .route("/v1/me/backup",          get(backup_mine))
         .route("/v1/me/pass",            post(pass_create))
         .route("/v1/me/devlist",         axum::routing::put(devlist_put))

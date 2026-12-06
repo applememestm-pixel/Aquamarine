@@ -2061,6 +2061,32 @@ impl Directory {
         Self::security_of(&db, username).map(|s| s.portable()).unwrap_or(false)
     }
 
+    /// Resolve a current, unambiguous Telegram link to the account's verified device identities.
+    pub(crate) fn cezeos_telegram_link(&self, telegram_id: &str) -> Result<Option<(String, String, Vec<[u8; 32]>)>, DirError> {
+        let db = self.db.lock().unwrap();
+        let mut query = db.prepare(
+            "SELECT username, identity_dh, devices, uid FROM users
+             WHERE is_bot=0 AND json_extract(CASE WHEN json_valid(security) THEN security ELSE '{}' END, '$.tg')=?1
+             LIMIT 2"
+        )?;
+        let mut rows = query.query(rusqlite::params![telegram_id])?;
+        let Some(row) = rows.next()? else { return Ok(None); };
+        let username = row.get::<_, String>(0)?;
+        let primary: [u8; 32] = row.get::<_, Vec<u8>>(1)?.try_into().map_err(|_| DirError::NotOwner)?;
+        let devices: Option<String> = row.get(2)?;
+        let uid = row.get::<_, String>(3)?;
+        if uid.is_empty() { return Err(DirError::NotOwner); }
+        if rows.next()?.is_some() { return Err(DirError::Conflict); }
+        let mut identities = vec![primary];
+        let devices: Vec<Device> = devices.as_deref().and_then(|d| serde_json::from_str(d).ok()).unwrap_or_default();
+        for device in devices.into_iter().take(MAX_DEVICES) {
+            if let Some(identity) = hex::decode(device.dh).ok().and_then(|key| key.try_into().ok()) {
+                if !identities.contains(&identity) { identities.push(identity); }
+            }
+        }
+        Ok(Some((username, uid, identities)))
+    }
+
     /// Link a Telegram account (from a confirmed `tglogin` ticket).
     pub fn tg_link(&self, username: &str, tg_id: &str, tg_name: &str) -> Result<(), DirError> {
         let db = self.db.lock().unwrap();
@@ -4780,6 +4806,22 @@ mod tests {
         assert_eq!(d.poll_link("link@x.com", "another-app-nonce-0000000"), None);
         assert!(d.verify_code("link@x.com", &code).is_ok());
         assert!(!d.confirm_link("nope"));
+    }
+
+    #[test]
+    fn cezeos_lookup_requires_a_unique_current_telegram_link() {
+        let d = dir();
+        let first = [41u8; 32];
+        let second = [42u8; 32];
+        d.register_plain("first", &first, "password-1", "").unwrap();
+        d.register_plain("second", &second, "password-2", "").unwrap();
+        assert_eq!(d.cezeos_telegram_link("12345").unwrap(), None);
+        d.tg_link("first", "12345", "").unwrap();
+        assert_eq!(d.cezeos_telegram_link("12345").unwrap(), Some(("first".to_string(), d.uid_of("first").unwrap(), vec![first])));
+        d.tg_link("second", "12345", "").unwrap();
+        assert!(matches!(d.cezeos_telegram_link("12345"), Err(DirError::Conflict)));
+        d.tg_unlink("first").unwrap();
+        assert_eq!(d.cezeos_telegram_link("12345").unwrap(), Some(("second".to_string(), d.uid_of("second").unwrap(), vec![second])));
     }
 
     #[test]
