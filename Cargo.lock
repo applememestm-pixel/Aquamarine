@@ -104,6 +104,7 @@ dependencies = [
  "base64 0.22.1",
  "bincode",
  "dashmap",
+ "ed25519-dalek",
  "form_urlencoded",
  "futures-util",
  "hex",
