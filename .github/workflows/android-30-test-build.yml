@@ -1,4 +1,4 @@
-name: Aquamarine 30 Android test build
+name: Aquamarine 31 Android test build
 
 on:
   push:
@@ -177,7 +177,7 @@ jobs:
           "$bt/apksigner" sign --ks ks.jks --ks-pass "pass:$KS_PASS" --key-pass "pass:${KS_PASS}" \
             --ks-key-alias "$KS_ALIAS" --out dist/Aquamarine.apk aligned.apk
           "$bt/apksigner" verify --print-certs dist/Aquamarine.apk
-          "$bt/aapt" dump badging dist/Aquamarine.apk | grep "^package: name='app.aquamarine.messenger' versionCode='121000030' versionName='1.21.0-30'"
+          "$bt/aapt" dump badging dist/Aquamarine.apk | grep "^package: name='app.aquamarine.messenger' versionCode='121000031' versionName='1.21.0-31'"
           "$bt/aapt2" dump resources dist/Aquamarine.apk > "$RUNNER_TEMP/aqua-apk-resources"
           grep -q 'string/google_app_id' "$RUNNER_TEMP/aqua-apk-resources"
           grep -q 'string/gcm_defaultSenderId' "$RUNNER_TEMP/aqua-apk-resources"
@@ -187,7 +187,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: aquamarine-android-1.21.0-30
+          name: aquamarine-android-1.21.0-31
           path: dist/*
           if-no-files-found: error
 

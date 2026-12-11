@@ -453,7 +453,17 @@
   let chatsEl = $state<HTMLDivElement | null>(null);
   let storiesEl = $state<HTMLDivElement | null>(null);
   let wheelAcc = 0, wheelT: ReturnType<typeof setTimeout> | null = null;
+  function watchStoriesWheel(node: HTMLElement) {
+    node.addEventListener("wheel", storiesWheel, { passive: true });
+    return { destroy() {
+      node.removeEventListener("wheel", storiesWheel);
+      if (wheelT) clearTimeout(wheelT);
+      wheelT = null;
+      wheelAcc = 0;
+    } };
+  }
   function storiesWheel(e: WheelEvent) {
+    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
     const archHid = archCan && $archiveHidden && !archPeek;
     if ((!storiesHere && !archHid) || !chatsEl || chatsEl.scrollTop > 0) { wheelAcc = 0; return; }
     wheelAcc += e.deltaY;
@@ -1261,7 +1271,7 @@
     </div>
   {/if}
 
-  <div class="chats" class:home={searchHome} bind:this={chatsEl} onscroll={storiesScroll} onwheel={storiesWheel}
+  <div class="chats" class:home={searchHome} bind:this={chatsEl} onscroll={storiesScroll} use:watchStoriesWheel
     ontouchstart={storiesTouchStart} ontouchmove={storiesTouchMove} ontouchend={storiesTouchEnd} ontouchcancel={storiesTouchEnd}>
     {#if storyMenu}
       {@const sm = storyMenu}

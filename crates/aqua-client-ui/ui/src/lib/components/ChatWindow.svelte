@@ -920,13 +920,74 @@
       void galleryLoad(); void albumsLoad();
     }
   });
-  // Video messages, like Telegram: a silent loop until tapped; a tap plays
-  // it with sound from the start, the next tap pauses (before, a tap only
-  // toggled the sound and the circle never stopped), at the end it goes
-  // back to the silent loop. One circle sounds at a time.
+  // Keep one decoder playing round videos at a time. History can contain
+  // dozens of mounted videos outside the scroll viewport.
+  const visibleCircles = new Set<HTMLVideoElement>();
+  let circleObserver: IntersectionObserver | undefined;
+  let autoCircle: HTMLVideoElement | undefined;
+  let manualCircle: HTMLVideoElement | undefined;
+  let circleAutoplay = false;
+
+  function updateCircleAutoplay() {
+    const visible = autoCircle && visibleCircles.has(autoCircle) ? autoCircle : visibleCircles.values().next().value;
+    const next = circleAutoplay && !manualCircle && !document.hidden
+      ? visible
+      : undefined;
+    if (next === autoCircle) return;
+    autoCircle?.pause();
+    autoCircle = next;
+    if (next?.hasAttribute("src")) void next.play().catch(() => {});
+  }
+
+  $effect(() => {
+    circleAutoplay = $power.videos;
+    updateCircleAutoplay();
+  });
+  $effect(() => {
+    document.addEventListener("visibilitychange", updateCircleAutoplay);
+    return () => {
+      document.removeEventListener("visibilitychange", updateCircleAutoplay);
+      circleObserver?.disconnect();
+    };
+  });
+
+  function observeCircle(video: HTMLVideoElement, url: string) {
+    const source = streamSrc(video, url, () => {
+      if (autoCircle === video || (manualCircle === video && !video.paused)) {
+        void video.play().catch(() => {});
+      }
+    });
+    if (typeof IntersectionObserver !== "function") return source;
+    circleObserver ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const target = entry.target as HTMLVideoElement;
+        if (target.isConnected && entry.isIntersecting && entry.intersectionRatio >= 0.5) visibleCircles.add(target);
+        else visibleCircles.delete(target);
+      }
+      updateCircleAutoplay();
+    }, { threshold: 0.5 });
+    circleObserver.observe(video);
+    return {
+      update: source.update,
+      destroy() {
+        source.destroy();
+        circleObserver?.unobserve(video);
+        visibleCircles.delete(video);
+        if (manualCircle === video) {
+          video.pause();
+          manualCircle = undefined;
+        }
+        updateCircleAutoplay();
+      },
+    };
+  }
+
   function circleTap(v: HTMLVideoElement) {
     if (v.muted) {
-      for (const o of document.querySelectorAll<HTMLVideoElement>("video.circle-vid.live")) if (o !== v) circleDone(o);
+      const previous = manualCircle;
+      manualCircle = v;
+      if (previous) circleDone(previous);
+      updateCircleAutoplay();
       v.muted = false; v.loop = false; v.currentTime = 0;
       v.classList.add("live");
       void v.play().catch(() => {});
@@ -939,7 +1000,9 @@
   function circleDone(v: HTMLVideoElement) {
     v.classList.remove("live");
     v.muted = true; v.loop = true;
-    if ($power.videos) void v.play().catch(() => {}); else v.pause();
+    v.pause();
+    if (manualCircle === v) manualCircle = undefined;
+    updateCircleAutoplay();
   }
   let mediaMode = $state<"voice" | "circle">("voice");
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1367,6 +1430,7 @@
       text = $drafts[c.id] ?? "";
       prevId = c.id;
       scrolledUp = false;
+      followsLatest = true;
       queueMicrotask(() => autoresize());
       queueScrollBottom();
     }
@@ -1376,7 +1440,7 @@
   // person has scrolled up to read older ones — the ↓ button is there).
   $effect(() => {
     void $activeMessages.length;
-    if (!untrack(() => scrolledUp)) queueScrollBottom();
+    if (followsLatest) queueScrollBottom();
   });
 
   /** Stay pinned to the bottom for a moment: pictures, videos, link previews
@@ -1384,8 +1448,16 @@
    *  to open in the middle (or near the top). Any scrolling by the person
    *  lets go at once. */
   let stickUntil = 0;
+  let followsLatest = true;
+  const NEAR_BOTTOM = 40;
+  let pinFrame = 0;
   function pinBottom() {
-    if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (pinFrame) return;
+    const pane = messagesEl;
+    pinFrame = requestAnimationFrame(() => {
+      pinFrame = 0;
+      if (pane && pane === messagesEl && performance.now() < stickUntil) pane.scrollTop = pane.scrollHeight;
+    });
   }
   function queueScrollBottom() {
     stickUntil = performance.now() + 3000;
@@ -1396,28 +1468,55 @@
     const el = messagesEl;
     if (!el) return;
     const ro = new ResizeObserver(() => { if (performance.now() < stickUntil) pinBottom(); });
-    const watch = () => { for (const c of el.children) ro.observe(c); };
-    watch();
-    const mo = new MutationObserver(() => { watch(); if (performance.now() < stickUntil) pinBottom(); });
+    const watch = (node: Node) => {
+      if (node instanceof Element && node.parentElement === el && !node.classList.contains("quick-react")) ro.observe(node);
+    };
+    for (const child of el.children) watch(child);
+    const mo = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.removedNodes) if (node instanceof Element) ro.unobserve(node);
+        for (const node of record.addedNodes) watch(node);
+      }
+      if (performance.now() < stickUntil) pinBottom();
+    });
     mo.observe(el, { childList: true });
+    const grabScrollbar = (event: PointerEvent) => { if (event.target === el) letGo(); };
+    el.addEventListener("pointerdown", grabScrollbar);
     el.addEventListener("wheel", letGo, { passive: true });
     el.addEventListener("touchstart", letGo, { passive: true });
     el.addEventListener("keydown", letGo);
-    return () => { ro.disconnect(); mo.disconnect(); el.removeEventListener("wheel", letGo); el.removeEventListener("touchstart", letGo); el.removeEventListener("keydown", letGo); };
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+      cancelAnimationFrame(scrollFrame);
+      cancelAnimationFrame(pinFrame);
+      scrollFrame = pinFrame = 0;
+      el.removeEventListener("pointerdown", grabScrollbar);
+      el.removeEventListener("wheel", letGo);
+      el.removeEventListener("touchstart", letGo);
+      el.removeEventListener("keydown", letGo);
+    };
   });
 
   /** Scroll a long way up → show a floating "jump to bottom" button.
    *  Threshold is "more than one viewport away from the bottom". */
   let scrolledUp = $state(false);
+  let scrollFrame = 0;
   function onMessagesScroll() {
-    if (!messagesEl) return;
-    const dist = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-    scrolledUp = dist > messagesEl.clientHeight * 0.9;
-    clearTimeout(trimTimer);
-    if (dist <= 40 && shownCount > WINDOW_STEP + WINDOW_FIRST) trimTimer = setTimeout(() => void trimOlder(), 1500);
-    // Not while it's still settling at the bottom: the first paint starts at
-    // the top, and loading older messages there pulled the chat up.
-    if (performance.now() >= stickUntil && messagesEl.scrollTop < 600) void showOlder();
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      const el = messagesEl;
+      if (!el) return;
+      const top = el.scrollTop, height = el.clientHeight;
+      const dist = el.scrollHeight - top - height;
+      scrolledUp = dist > height * 0.9;
+      if (performance.now() < stickUntil) return;
+      followsLatest = dist <= NEAR_BOTTOM;
+      clearTimeout(trimTimer);
+      if (followsLatest && shownCount > WINDOW_STEP + WINDOW_FIRST) trimTimer = setTimeout(() => void trimOlder(), 1500);
+      if (!followsLatest && top < 600) void showOlder();
+    });
   }
   function jumpToBottom() {
     if (!messagesEl) return;
@@ -2570,12 +2669,13 @@
   });
   let growing = false;
   async function showOlder() {
-    if (growing || !messagesEl || shownCount >= rows.length) return;
+    const el = messagesEl, peer = $activeChat?.id;
+    if (growing || !el || shownCount >= rows.length) return;
     growing = true;
-    const h0 = messagesEl.scrollHeight, top0 = messagesEl.scrollTop;
+    const h0 = el.scrollHeight;
     shownCount += WINDOW_STEP;
     await tick();
-    if (messagesEl) messagesEl.scrollTop = top0 + (messagesEl.scrollHeight - h0);
+    if (el === messagesEl && peer === $activeChat?.id) el.scrollTop += el.scrollHeight - h0;
     growing = false;
   }
   /** Rows pile up while reading back. Once the person rests at the bottom
@@ -2583,13 +2683,13 @@
    *  layout slow on phones. Not while searching or selecting. */
   let trimTimer: ReturnType<typeof setTimeout> | undefined;
   async function trimOlder() {
-    const el = messagesEl;
+    const el = messagesEl, peer = $activeChat?.id;
     if (growing || !el || searchOpen || selecting) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight > 40) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > NEAR_BOTTOM) return;
     growing = true;
     shownCount = WINDOW_STEP;
     await tick();
-    el.scrollTop = el.scrollHeight;
+    if (el === messagesEl && peer === $activeChat?.id) el.scrollTop = el.scrollHeight;
     growing = false;
   }
   /** Make sure a row is rendered before scrolling to it. */
@@ -3734,7 +3834,7 @@
   }
 
   function wheelQuick(event: WheelEvent) {
-    if (!event.deltaY || event.ctrlKey) return;
+    if (!event.shiftKey || !event.deltaY || event.ctrlKey || event.metaKey) return;
     event.preventDefault();
     event.stopPropagation();
     if (performance.now() < quickWheelUntil) return;
@@ -3750,6 +3850,7 @@
   function hoverMessage(e: PointerEvent) {
     if (e.pointerType !== "mouse" || IS_MOBILE || e.buttons || selecting || menu.open || !nearReactions.length) return;
     const target = e.target as Element;
+    if (target.closest(".quick-react")) return;
     const bubble = target.closest<HTMLElement>(".bubble, .circle-wrap, .sticker-wrap");
     const id = bubble?.closest<HTMLElement>("[data-msg-id]")?.dataset.msgId;
     if (!bubble || !id || !messagesEl || !messagesEl.contains(bubble)) {
@@ -3768,7 +3869,11 @@
     const top = rect.top - 37 >= room.top ? rect.top - 37 : rect.bottom - 4;
     quickIndex = 0;
     quickWheelUntil = 0;
-    quickTarget = { row, left, top: Math.min(top, room.bottom - 38) };
+    quickTarget = {
+      row,
+      left: left - room.left,
+      top: Math.min(top, room.bottom - 38) - room.top + messagesEl.scrollTop,
+    };
   }
   $effect(() => {
     void $activeChat?.id;
@@ -4884,7 +4989,7 @@
                   <div class="circle-wrap">
                     {#if url}
                       <!-- svelte-ignore a11y_media_has_caption -->
-                      <video class="circle-vid" use:streamSrc={url} loop playsinline autoplay={$power.videos} muted
+                      <video class="circle-vid" use:observeCircle={url} loop playsinline preload="metadata" muted
                         onclick={(e) => circleTap(e.currentTarget as HTMLVideoElement)}
                         onended={(e) => circleDone(e.currentTarget as HTMLVideoElement)}
                         title={$t("Tap: play with sound / pause")}></video>
@@ -5217,8 +5322,6 @@
           </div>
         {/if}
       {/each}
-    </div>
-    </div>
 
     {#if quickTarget && !menu.open && nearReactions.length}
       {@const target = quickTarget}
@@ -5243,6 +5346,8 @@
         {/each}
       </div>
     {/if}
+    </div>
+    </div>
 
     {#if scrolledUp}
       <button class="jump-btn" style:bottom="{jumpBottom}px" onclick={jumpToBottom} title={$t("Jump to latest")} aria-label={$t("Scroll to bottom")}>
@@ -6264,6 +6369,7 @@
     z-index: 1;
     min-height: 0;
     overscroll-behavior: contain;
+    overflow-anchor: none; /* History prepends restore the position explicitly. */
   }
   /* isolate: the wallpaper / messages z-order stays inside this box, so the
      composer's popups (attach menu, mentions…) still draw above the messages. */
@@ -7268,7 +7374,7 @@
   }
   .ctx-menu.touch { width: min(320px, calc(100vw - 24px)); }
   .quick-react {
-    position: fixed; z-index: 25; display: flex; padding: 3px;
+    position: absolute; z-index: 25; display: flex; padding: 3px;
     background: var(--bg-surface-2); border: 1px solid var(--border-strong);
     border-radius: 999px; box-shadow: 0 4px 14px #0004;
     animation: quick-in 160ms var(--ease-out);

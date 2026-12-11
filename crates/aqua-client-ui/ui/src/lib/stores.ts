@@ -500,7 +500,8 @@ function sameData(a: unknown, b: unknown): boolean {
 /** Keep the old object for every message that didn't change, so a
  *  refresh after one new message doesn't re-render the whole chat. */
 function reuseUnchanged(prev: ChatMessage[], next: ChatMessage[]): ChatMessage[] {
-  if (!prev.length) return next;
+  if (prev === next) return prev;
+  if (!prev.length) return next.length ? next : prev;
   const old = new Map(prev.map((m) => [m.id, m]));
   let same = prev.length === next.length;
   const out = next.map((m, i) => {
@@ -512,22 +513,29 @@ function reuseUnchanged(prev: ChatMessage[], next: ChatMessage[]): ChatMessage[]
   return same ? prev : out;
 }
 
+function publishActiveMessages(messages: ChatMessage[]) {
+  const previous = get(activeMessages);
+  const next = reuseUnchanged(previous, messages);
+  // Svelte notifies subscribers even when set() receives the same array.
+  if (next !== previous) activeMessages.set(next);
+}
+
 const history = historyCache((id, since) => api.getMessagesDelta(id, since));
 /** The next read of any chat is a full one (how times are shown changed). */
 export const forgetHistory = () => history.forget();
 
 export async function loadActiveMessages() {
   const id = get(activeId);
-  if (!id) { activeMessages.set([]); return; }
+  if (!id) { publishActiveMessages([]); return; }
   try {
     const msgs = await history.fetch(id);
     // Another chat was opened meanwhile: its own load fills the view (before,
     // a slow answer for the old chat could land in the new one).
     if (get(activeId) !== id) return;
-    activeMessages.set(reuseUnchanged(get(activeMessages), msgs));
+    publishActiveMessages(msgs);
   } catch (e) {
     console.error("get_messages failed", e);
-    if (get(activeId) === id) activeMessages.set([]);
+    if (get(activeId) === id) publishActiveMessages([]);
   }
 }
 
@@ -563,7 +571,7 @@ export async function sendCurrent(text: string, id = get(activeId)): Promise<str
   // next incoming update can reload the pane without restoring a sent draft.
   try {
     const [msgs, updated] = await Promise.all([history.fetch(id), api.listChats()]);
-    if (get(activeId) === id) activeMessages.set(reuseUnchanged(get(activeMessages), msgs));
+    if (get(activeId) === id) publishActiveMessages(msgs);
     chats.set(updated);
   } catch (e) {
     console.warn("refresh after send failed", e);
