@@ -38,7 +38,7 @@
   import ChatThemeSheet from "./ChatThemeSheet.svelte";
   import { slide, scale as scaleIn, fade } from "svelte/transition";
   import { backOut } from "svelte/easing";
-  import { motionMs } from "../motion";
+  import { compositedMotionMs, motionMs } from "../motion";
   import { SvelteSet } from "svelte/reactivity";
   import { askConfirm } from "./Confirm.svelte";
   import { askSend, VIDEO_RE, type SendMode } from "./SendDialog.svelte";
@@ -804,7 +804,7 @@
   function closeSheet() {
     if (sheetClosing) return;
     albumMenu = false;
-    const duration = phoneUI ? motionMs(260) : 0;
+    const duration = phoneUI ? (IS_MOBILE ? compositedMotionMs(120) : motionMs(260)) : 0;
     if (!duration) { attachMenuOpen = false; return; }
     sheetClosing = true;
     setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, duration);
@@ -1401,8 +1401,10 @@
     if (!el || !id || id === lastShownChat) return;
     const first = !lastShownChat;
     lastShownChat = id;
-    if (first || matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.classList.contains("soft-render") || document.documentElement.classList.contains("wk-lowfx")) return;
-    el.animate([{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }], { duration: 240, easing: "cubic-bezier(.2,.8,.2,1)" });
+    const duration = IS_MOBILE ? compositedMotionMs(140) : motionMs(240);
+    if (first || !duration) return;
+    const change = el.animate([{ opacity: .68 }, { opacity: 1 }], { duration, easing: "cubic-bezier(.2,.8,.2,1)" });
+    return () => change.cancel();
   });
   let composerEl: RichComposer | undefined = $state();
   // Telegram's smiley: emoji, stickers and GIFs live behind it.
@@ -4374,7 +4376,7 @@
         // The whole bar opens the chat / channel / profile info, except
         // the action buttons on the right and other real controls.
         const t = e.target as HTMLElement;
-        if (t.closest(".chat-actions, .back-btn, .verified-btn, .e2ee-btn, a")) return;
+        if (t.closest(".chat-actions, .hm-drop, .back-btn, .verified-btn, .e2ee-btn, a")) return;
         openChatInfo();
       }}
       title={$activeChat.id === "__saved__" ? "" : isGroup ? "Info & settings" : "Profile & privacy"}
@@ -4538,6 +4540,17 @@
           <button class="icon-btn" title={$t("Shared media & files")} onclick={toggleSharedMedia}>{@html icons.info}</button>
         {/if}
       </div>
+      {#if phoneUI && (callMenu || toolsMenu || ttlMenu)}
+        <div class="ttl-wrap hm-drop" role="menu" tabindex="-1" data-motion transition:fade={{ duration: compositedMotionMs(120) }}>
+          {#if ttlMenu}
+            <div class="hm-drop-ttl">{@render ttlPanel($activeChat.id)}</div>
+          {:else}
+            {#each callMenu ? callChoices : toolItems as it (it.id)}
+              <button class="hm-item" class:on={it.on} role="menuitem" onclick={() => { callMenu = false; toolsMenu = false; it.run(); }}><span class="hm-ic">{@html it.icon}</span><span class="hm-tx"><b>{it.label}</b>{#if it.sub}<small>{it.sub}</small>{/if}</span></button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
     </header>
     {#if thread && !lockedNow}
       {@const th = thread}
@@ -4559,20 +4572,6 @@
         onAs={(gid) => { if ($activeChat) setSendAs($activeChat.id, gid); }}
       />
       {/key}
-    {/if}
-    {#if phoneUI && (callMenu || toolsMenu || ttlMenu)}
-      <!-- Phones: the header menus open under the header and push the room
-           tabs and the pinned message down (like the search bar), instead of
-           floating over them; they fold back up when closed. -->
-      <div class="ttl-wrap hm-drop" role="menu" tabindex="-1" transition:slide={{ duration: 170 }}>
-        {#if ttlMenu}
-          <div class="hm-drop-ttl">{@render ttlPanel($activeChat.id)}</div>
-        {:else}
-          {#each callMenu ? callChoices : toolItems as it (it.id)}
-            <button class="hm-item" class:on={it.on} role="menuitem" onclick={() => { callMenu = false; toolsMenu = false; it.run(); }}><span class="hm-ic">{@html it.icon}</span><span class="hm-tx"><b>{it.label}</b>{#if it.sub}<small>{it.sub}</small>{/if}</span></button>
-          {/each}
-        {/if}
-      </div>
     {/if}
     {#if phoneUI && rooms.length > 1 && activeGroup}
       <!-- Phones: every room of the server as tabs under the header (like
@@ -6103,7 +6102,13 @@
   .bot-menu-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bot-menu-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
   .ttl-wrap { position: relative; display: inline-flex; }
-  .hm-drop { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--bg-list); flex-shrink: 0; overflow: hidden; }
+  .chat-header:has(.hm-drop) { z-index: 6; }
+  .ttl-wrap.hm-drop {
+    position: absolute; inset: calc(100% + 6px) 0 auto; display: flex; flex-direction: column; gap: 2px;
+    max-height: 55dvh; overflow-y: auto; padding: 6px 8px; border: 1px solid var(--border);
+    border-radius: calc(14px * var(--rk, 1));
+    background: linear-gradient(var(--bg-surface), var(--bg-surface)), var(--bg-shell);
+  }
   .hm-drop .hm-item { padding: 10px; }
   .hm-drop-ttl { padding: 6px 6px 4px; }
   .hm-pop { width: 270px; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
@@ -6386,8 +6391,8 @@
        hide them. */
     :global(html:is(:not(.glass), .wk-lowfx)) .active-chat.phone > :global(:is(.rec-bar, .room-tabs, .rkb, .channel-locked, .not-live-banner, .sb-reacts, .noshare-bar, .pin-bar, .mp)[data-gf]) { background-color: var(--bg-list); }
     :global(html.glass) .hm-drop {
-      margin: 0 8px 6px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent); border-radius: calc(18px * var(--rk, 1));
-      background: var(--bg-surface, #12151d); box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
+      border-color: color-mix(in srgb, var(--fg) 16%, transparent); border-radius: calc(18px * var(--rk, 1));
+      box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
     }
     :global(html.glass) .chat-header, :global(html.glass) .composer {
       margin: 6px 8px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
@@ -7149,9 +7154,11 @@
   .ap-dock.low.dragging { transition: none; }
   .ap-dock.closing { transform: translateY(140%); opacity: 0; }
   .ap-dock.low.closing { transform: translateY(calc(var(--h-half) + 140%)); }
-  :global(html.phone.wk-lowfx) :is(.ap-scrim, .attach-pop.sheet, .ap-dock, .ap-albums) {
-    animation: none; transition: none; will-change: auto;
-  }
+  :global(html.phone) .ap-scrim { animation: aq-fade var(--motion-quick) var(--ease-out); transition: opacity var(--motion-quick) var(--ease-out); }
+  :global(html.phone) :is(.attach-pop.sheet, .ap-dock, .ap-albums) { animation: aq-rise var(--motion-screen) var(--ease-out); }
+  :global(html.phone) :is(.attach-pop.sheet, .ap-dock) { transition: transform var(--motion-quick) var(--ease-out), opacity var(--motion-quick) var(--ease-out); }
+  :global(html.phone) :is(.attach-pop.sheet, .ap-dock).dragging { transition: none; }
+  :global(html.phone.wk-lowfx) .attach-pop.sheet { will-change: auto; }
   :global(html.phone.wk-lowfx) :is(.attach-pop.sheet, .ap-albums) { background: var(--bg-shell); }
   @keyframes ap-dock-in { from { transform: translateY(140%); } }
   .ap-dock .ap-items {
@@ -7389,6 +7396,7 @@
   .quick-react button:hover, .quick-react button:focus-visible { background: var(--bg-hover); transform: scale(1.08); }
   .quick-react button > :global(span) { animation: quick-in 140ms var(--ease-out); }
   :global(html.wk-lowfx) .quick-react, :global(html.wk-lowfx) .quick-react button > :global(span) { animation: none; }
+  :global(html.phone.wk-lowfx) .quick-react { animation: aq-rise var(--motion-quick) var(--ease-out); }
   @keyframes quick-in { from { opacity: 0; transform: translateY(3px); } }
   .ctx-card, .ctx-reactions {
     background: color-mix(in srgb, var(--bg-surface-2) 94%, transparent);
@@ -8023,6 +8031,7 @@
   }
   .send-btn:hover { background: var(--bg-hover); }
   .send-btn.ready { color: var(--accent); animation: send-pop .22s cubic-bezier(.2,.9,.3,1.4); }
+  :global(html.phone) .send-btn.ready { animation: aq-reveal var(--motion-quick) var(--ease-out); }
   .send-btn.ready:hover { background: var(--accent-soft); transform: translateX(1px); }
   @keyframes send-pop { from { transform: scale(.5) rotate(-25deg); opacity: 0; } }
   .send-btn :global(svg) { width: 22px; height: 22px; }

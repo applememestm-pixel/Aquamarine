@@ -197,6 +197,8 @@ html.phone.call-strip.gcall-strip body { padding-top: calc(var(--sat, env(safe-a
 @media (max-width: 720px) and (prefers-reduced-motion: no-preference) {
   html:not(.wk-lowfx) body.chat-open .main-pane { animation: aq-slide-in .28s var(--ease-out); }
   html:not(.wk-lowfx) body:not(.chat-open) .app > .list { animation: aq-slide-back .26s var(--ease-out); }
+  html.phone.wk-lowfx body.chat-open .main-pane,
+  html.phone.wk-lowfx body:not(.chat-open) .app > :is(.list, .panel) { animation: aq-reveal var(--motion-screen) var(--ease-out); }
 }
 
 /* Scrollbars — thin, themed, rounded, and invisible until the pointer is
@@ -248,6 +250,8 @@ input, textarea, .bubble, .art-md, .msg-col, [contenteditable],
 :root {
   --ease-out: cubic-bezier(.2, .8, .2, 1);
   --ease-spring: cubic-bezier(.2, .9, .25, 1.12);
+  --motion-quick: 120ms;
+  --motion-screen: 170ms;
 }
 button, a, input, select, textarea {
   transition-property: background-color, color, border-color, box-shadow, opacity, scale;
@@ -263,6 +267,8 @@ html.wk-lowfx :is(button, a, input, select, textarea) {
    then grows" right after the button's own press. */
 @keyframes aq-pop-spring { from { opacity: 0; transform: translateY(12px); } }
 @keyframes aq-fade { from { opacity: 0; } }
+@keyframes aq-reveal { from { opacity: .72; } }
+@keyframes aq-rise { from { opacity: .55; translate: 0 6px; } }
 @keyframes aq-slide-in { from { opacity: .4; transform: translateX(36px); } }
 @keyframes aq-slide-back { from { opacity: .4; transform: translateX(-28px); } }
 @media (prefers-reduced-motion: no-preference) {
@@ -275,6 +281,9 @@ html.wk-lowfx :is(button, a, input, select, textarea) {
   /* Opacity only: a transform here overrode menus centred with one, and they
      jumped into place when the animation ended. */
   html:not(.wk-lowfx) :is([role="menu"], [role="listbox"]) { animation: aq-fade .14s var(--ease-out); }
+  html.phone.wk-lowfx :where([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]):where(:not([data-motion])) {
+    animation: aq-reveal var(--motion-quick) var(--ease-out);
+  }
 }
 
 /* Focus */

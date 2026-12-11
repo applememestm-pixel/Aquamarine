@@ -34,7 +34,8 @@ export function startKeyboardInset(): () => void {
     const open = nk ? nk.shown : overlay || (typing && shrunk > 120);
     const cover = nk ? nk.css : kb;
     if (!typing && shrunk > 120 && kb <= 120) tall = window.innerHeight;
-    root.style.setProperty("--kb", overlay ? `${cover}px` : "0px");
+    const height = overlay ? `${cover}px` : "0px";
+    if (root.style.getPropertyValue("--kb") !== height) root.style.setProperty("--kb", height);
     root.classList.toggle("kb-open", open);
     // Undo the browser's own "scroll the caret into view": the room is ours now.
     if (overlay && (window.scrollY || document.scrollingElement?.scrollTop)) window.scrollTo(0, 0);
@@ -54,11 +55,12 @@ export function startKeyboardInset(): () => void {
     }
   };
   const schedule = () => {
+    if (raf) return;
     // Remember who was at the bottom before the size changes.
     for (const el of document.querySelectorAll<HTMLElement>(".messages")) {
       el.dataset.atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 48 ? "1" : "0";
     }
-    if (!raf) raf = requestAnimationFrame(apply);
+    raf = requestAnimationFrame(apply);
   };
   vv?.addEventListener("resize", schedule);
   vv?.addEventListener("scroll", schedule);

@@ -1770,7 +1770,7 @@
     animation: tgc-in .22s ease-out;
   }
   @keyframes tgc-in { from { opacity: 0; transform: scale(1.03); } }
-  :global(html.phone.wk-lowfx) .tgc { animation: none; }
+  :global(html.phone.wk-lowfx) .tgc { animation: aq-reveal var(--motion-screen) var(--ease-out); }
   /* PC: Telegram Desktop's call window — a card in the middle, not the whole screen. */
   .tgc.desk {
     inset: auto; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -1987,6 +1987,7 @@
   /* The video call: the picture fills the screen, the bars lie over it,
      clear of the status bar and the navigation bar (Telegram). */
   :global(html.phone) .stage { inset: 0; display: block; border: none; border-radius: 0; background: #000; z-index: 400; animation: none; }
+  :global(html.phone.wk-lowfx) .stage { animation: aq-reveal var(--motion-screen) var(--ease-out); }
   :global(html.phone) .st-main { position: absolute; inset: 0; padding: 0; }
   :global(html.phone) .st-main > :global(.tile) { border-radius: 0; }
   :global(html.phone) .st-main :is(.tile-tag, .tile-res) { display: none; }

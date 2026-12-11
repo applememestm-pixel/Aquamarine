@@ -3071,7 +3071,8 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     overflow: hidden;
     animation: slide-up 0.22s ease-out;
   }
-  :global(html.phone.wk-lowfx) :is(.backdrop, .sheet) { animation: none; }
+  :global(html.phone.wk-lowfx) .backdrop { animation: aq-fade var(--motion-quick) var(--ease-out); }
+  :global(html.phone.wk-lowfx) .sheet { animation: aq-reveal var(--motion-screen) var(--ease-out); }
   .layout { flex: 1; display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
   /* Telegram-mobile look: a profile card, then grouped rounded lists of
      rows with coloured icon tiles and chevrons. */
@@ -3269,6 +3270,9 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     .phone-only { display: flex; }
     .sheet:not(.detail) .content { display: none; }
     .sheet.detail .nav { display: none; }
+    :global(html.phone.wk-lowfx) :is(.sheet.detail .content, .sheet:not(.detail) .nav) {
+      animation: aq-reveal var(--motion-quick) var(--ease-out);
+    }
     .sheet .foot { display: none; }
     .head { padding: 10px 12px; gap: 6px; }
     .head h2 { font-size: 17px; }
