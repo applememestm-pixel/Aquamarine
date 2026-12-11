@@ -3071,6 +3071,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     overflow: hidden;
     animation: slide-up 0.22s ease-out;
   }
+  :global(html.phone.wk-lowfx) :is(.backdrop, .sheet) { animation: none; }
   .layout { flex: 1; display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
   /* Telegram-mobile look: a profile card, then grouped rounded lists of
      rows with coloured icon tiles and chevrons. */

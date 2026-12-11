@@ -802,11 +802,12 @@
     }
   }
   function closeSheet() {
-    if (!phoneUI) { attachMenuOpen = false; return; }
     if (sheetClosing) return;
-    sheetClosing = true;
     albumMenu = false;
-    setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, 260);
+    const duration = phoneUI ? motionMs(260) : 0;
+    if (!duration) { attachMenuOpen = false; return; }
+    sheetClosing = true;
+    setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, duration);
   }
   async function galleryAsk() {
     try { const { invoke } = await import("@tauri-apps/api/core"); await invoke("gallery_ask"); } catch { /* not here */ }
@@ -2634,13 +2635,10 @@
   let flowMessages = $derived(roomMessages.some(isComment) ? roomMessages.filter((m) => !isComment(m)) : roomMessages);
   let rows = $derived(computeRows(flowMessages, myUsername, $lang));
 
-  // ---- Windowed rendering: only the newest WINDOW_STEP rows are in the
-  // DOM; scrolling near the top reveals the next page (scroll position
-  // kept). Long chats stay as light as short ones.
-  // A chat opens with the newest WINDOW_FIRST rows (a few screens) — the
-  // first layout is the expensive part of opening a chat in WebKitGTK.
-  const WINDOW_FIRST = 40;
-  const WINDOW_STEP = 80;
+  // Mount fewer rows at a time on Android so opening the chat and prepending
+  // history require less layout and media setup in a single frame.
+  const WINDOW_FIRST = IS_ANDROID ? 24 : 40;
+  const WINDOW_STEP = IS_ANDROID ? 32 : 80;
   let shownCount = $state(WINDOW_FIRST);
   // This chat's own look (chatTheme.ts): CSS variables on <main>.
   let themeFor = $state<string | null>(null);
@@ -7151,6 +7149,10 @@
   .ap-dock.low.dragging { transition: none; }
   .ap-dock.closing { transform: translateY(140%); opacity: 0; }
   .ap-dock.low.closing { transform: translateY(calc(var(--h-half) + 140%)); }
+  :global(html.phone.wk-lowfx) :is(.ap-scrim, .attach-pop.sheet, .ap-dock, .ap-albums) {
+    animation: none; transition: none; will-change: auto;
+  }
+  :global(html.phone.wk-lowfx) :is(.attach-pop.sheet, .ap-albums) { background: var(--bg-shell); }
   @keyframes ap-dock-in { from { transform: translateY(140%); } }
   .ap-dock .ap-items {
     display: flex; gap: 0; overflow-x: auto; scrollbar-width: none; padding: 5px; border-radius: calc(26px * var(--rk, 1));

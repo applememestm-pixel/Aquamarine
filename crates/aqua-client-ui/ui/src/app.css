@@ -195,8 +195,8 @@ html.phone.call-strip body, html.phone.gcall-strip body {
 html.phone.call-strip.gcall-strip body { padding-top: calc(var(--sat, env(safe-area-inset-top, 0px)) + 104px); }
 /* Phones: the conversation slides in over the list, and back. */
 @media (max-width: 720px) and (prefers-reduced-motion: no-preference) {
-  body.chat-open .main-pane { animation: aq-slide-in .28s var(--ease-out); }
-  body:not(.chat-open) .list { animation: aq-slide-back .26s var(--ease-out); }
+  html:not(.wk-lowfx) body.chat-open .main-pane { animation: aq-slide-in .28s var(--ease-out); }
+  html:not(.wk-lowfx) body:not(.chat-open) .app > .list { animation: aq-slide-back .26s var(--ease-out); }
 }
 
 /* Scrollbars — thin, themed, rounded, and invisible until the pointer is

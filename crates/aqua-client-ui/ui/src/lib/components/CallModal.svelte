@@ -1770,6 +1770,7 @@
     animation: tgc-in .22s ease-out;
   }
   @keyframes tgc-in { from { opacity: 0; transform: scale(1.03); } }
+  :global(html.phone.wk-lowfx) .tgc { animation: none; }
   /* PC: Telegram Desktop's call window — a card in the middle, not the whole screen. */
   .tgc.desk {
     inset: auto; left: 50%; top: 50%; transform: translate(-50%, -50%);
