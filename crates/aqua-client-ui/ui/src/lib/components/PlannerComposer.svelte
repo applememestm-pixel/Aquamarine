@@ -15,6 +15,12 @@
   import MonthGrid from "./MonthGrid.svelte";
   import { get } from "svelte/store";
 
+  let { embedded, onclose }: {
+    embedded?: { kind: "event" | "tasks"; chat: string; day?: number };
+    onclose?: () => void;
+  } = $props();
+  const composer = $derived(embedded ?? $plannerComposer);
+
   // Event
   let title = $state("");
   let date = $state(new Date());
@@ -33,14 +39,14 @@
   let busy = $state(false);
 
   $effect(() => {
-    const p = $plannerComposer;
+    const p = composer;
     if (!p) return;
     title = ""; place = ""; note = ""; items = ["", ""]; mode = "all"; n = 2; seq = false; open = true; remind = [60, 5]; dur = 60;
-    const base = p.day ? new Date(p.day) : new Date(Date.now() + 86400_000);
-    date = base; hh = p.day ? 19 : 19; mm = 0;
+    const day = p.day;
+    date = day ? new Date(day) : new Date(Date.now() + 86400_000); hh = 19; mm = 0;
   });
 
-  function close() { plannerComposer.set(null); }
+  function close() { if (embedded) onclose?.(); else plannerComposer.set(null); }
 
   async function sendText(chat: string, text: string) {
     if (chat.startsWith("grp_")) await api.groupSend(chat, text);
@@ -50,7 +56,7 @@
   }
 
   async function submit() {
-    const p = $plannerComposer;
+    const p = composer;
     if (!p || busy) return;
     if (!title.trim()) { showToast(tr("Give it a title")); return; }
     busy = true;
@@ -74,7 +80,9 @@
   const pad = (x: number) => String(x).padStart(2, "0");
 </script>
 
-{#if $plannerComposer}
+{#if embedded}
+  <div class="pc-inline">{@render fields()}</div>
+{:else if $plannerComposer}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="pc-veil" onclick={(e) => { if (e.target === e.currentTarget) close(); }}>
     <div class="pc" role="dialog" aria-modal="true" aria-label={$t($plannerComposer.kind === "event" ? "New event" : "New checklist")}>
@@ -82,9 +90,15 @@
         <b>{$plannerComposer.kind === "event" ? "📅 " + $t("New event") : "☑️ " + $t("New checklist")}</b>
         <button data-x class="pc-x" onclick={close} aria-label={$t("Close")}>✕</button>
       </header>
+      {@render fields()}
+    </div>
+  </div>
+{/if}
+
+{#snippet fields()}
       <div class="pc-body">
-        <input class="pc-title" placeholder={$plannerComposer.kind === "event" ? $t("What's happening?") : $t("Checklist title")} bind:value={title} maxlength="120" />
-        {#if $plannerComposer.kind === "event"}
+        <input class="pc-title" placeholder={composer?.kind === "event" ? $t("What's happening?") : $t("Checklist title")} bind:value={title} maxlength="120" />
+        {#if composer?.kind === "event"}
           <div class="pc-cols">
             <MonthGrid bind:selected={date} />
             <div class="pc-side">
@@ -145,11 +159,10 @@
         <button class="pc-btn ghost" onclick={close}>{$t("Cancel")}</button>
         <button class="pc-btn" onclick={submit} disabled={busy}>{busy ? "…" : $t("Send")}</button>
       </footer>
-    </div>
-  </div>
-{/if}
+{/snippet}
 
 <style>
+  .pc-inline .pc-body { overflow: visible; }
   .pc-veil { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; background: rgba(4, 6, 12, 0.5); animation: pc-fade 0.14s ease-out; }
   .pc { width: min(560px, calc(100vw - 20px)); max-height: calc(100dvh - 24px); display: flex; flex-direction: column; background: var(--bg-shell); border: 1px solid var(--border-strong); border-radius: calc(18px * var(--rk, 1)); overflow: hidden; animation: pc-pop 0.18s cubic-bezier(.2,.9,.3,1.15); }
   .pc-head { display: flex; align-items: center; padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }

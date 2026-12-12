@@ -5,6 +5,7 @@ import { IS_DESKTOP } from "./lib/platform";
 import { accountBoot } from "./lib/accounts";
 import { api } from "./lib/tauri";
 import { startInsets } from "./lib/insets";
+import { startAutoscroll } from "./lib/autoscroll";
 
 // Phones and tablets: no desktop title bar even when the screen is turned
 // sideways and wider than the phone layout's breakpoint.
@@ -13,54 +14,7 @@ if (/android|iphone|ipad/i.test(navigator.userAgent)) document.documentElement.c
 if (/android/i.test(navigator.userAgent)) document.documentElement.classList.add("android");
 // Android: the system bars as the page really sees them (lib/insets.ts).
 startInsets();
-
-// Middle button: fast auto-scroll of our own. The browser's version left its
-// round marker painted on the screen; this one has no marker, only the
-// cursor shows it. Hold and move = scroll while held; a short click = keeps
-// scrolling with the mouse until the next click (like Chrome). The speed
-// grows with the distance from where it started.
-{
-  let box: HTMLElement | null = null, ox = 0, oy = 0, mx = 0, my = 0, at = 0, moved = false, raf = 0, last = 0;
-  const scrollable = (el: Element | null): HTMLElement | null => {
-    for (let n = el as HTMLElement | null; n && n !== document.body; n = n.parentElement) {
-      const cs = getComputedStyle(n);
-      if (/(auto|scroll)/.test(cs.overflowY + cs.overflowX) && (n.scrollHeight > n.clientHeight + 1 || n.scrollWidth > n.clientWidth + 1)) return n;
-    }
-    return null;
-  };
-  const speed = (d: number) => { const a = Math.max(0, Math.abs(d) - 12); return Math.sign(d) * Math.pow(a, 1.35) / 10; };
-  const stop = () => {
-    box = null; cancelAnimationFrame(raf);
-    document.documentElement.classList.remove("aq-autoscroll");
-    removeEventListener("mousemove", move, true);
-  };
-  const tickScroll = (t: number) => {
-    if (!box) return;
-    const dt = last ? Math.min(48, t - last) / 16.7 : 1; last = t;
-    box.scrollBy(speed(mx - ox) * dt, speed(my - oy) * dt);
-    raf = requestAnimationFrame(tickScroll);
-  };
-  const move = (e: MouseEvent) => { mx = e.clientX; my = e.clientY; if (Math.hypot(mx - ox, my - oy) > 12) moved = true; };
-  addEventListener("mousedown", (e) => {
-    if (box) { e.preventDefault(); e.stopPropagation(); stop(); return; }
-    if (e.button !== 1) return;
-    e.preventDefault(); // no browser auto-scroll, no marker
-    if ((e.target as Element)?.closest?.("a[href]")) return; // middle-click on a link stays a link
-    const b = scrollable(e.target as Element);
-    if (!b) return;
-    box = b; ox = mx = e.clientX; oy = my = e.clientY; at = performance.now(); moved = false; last = 0;
-    document.documentElement.classList.add("aq-autoscroll");
-    addEventListener("mousemove", move, true);
-    raf = requestAnimationFrame(tickScroll);
-  }, true);
-  addEventListener("mouseup", (e) => {
-    // Held and dragged: let go = stop. A short click keeps it on.
-    if (box && e.button === 1 && (moved || performance.now() - at > 400)) stop();
-  }, true);
-  addEventListener("keydown", (e) => { if (box && e.key === "Escape") stop(); }, true);
-  addEventListener("wheel", () => { if (box) stop(); }, { capture: true, passive: true });
-  addEventListener("blur", () => { if (box) stop(); });
-}
+if (IS_DESKTOP) startAutoscroll();
 
 // Linux desktop = WebKitGTK, which paints CSS blur on the CPU every frame
 // (no Chrome in the UA there; Android's WebView and Windows' WebView2 have it,

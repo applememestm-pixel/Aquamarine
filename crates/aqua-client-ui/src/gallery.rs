@@ -48,6 +48,25 @@ pub async fn gallery_ask() -> Result<serde_json::Value, String> {
     Err("unsupported".into())
 }
 
+#[tauri::command]
+pub async fn file_pick_volumes() -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return android::files("listVolumes", serde_json::Value::Null).await;
+    #[cfg(not(target_os = "android"))]
+    Err("unsupported".into())
+}
+
+#[tauri::command]
+pub async fn file_pick_from(location: Option<String>, audio: bool) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    return android::files("pickFiles", serde_json::json!({ "location": location.unwrap_or_default(), "audio": audio })).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (location, audio);
+        Err("unsupported".into())
+    }
+}
+
 #[cfg(target_os = "android")]
 pub mod android {
     use std::sync::OnceLock;
@@ -66,6 +85,27 @@ pub mod android {
                 Ok(())
             })
             .build()
+    }
+
+    static FILES: OnceLock<PluginHandle<Wry>> = OnceLock::new();
+
+    pub fn files_plugin() -> TauriPlugin<Wry> {
+        Builder::new("aquafiles")
+            .setup(|_app, api| {
+                match api.register_android_plugin("app.aquamarine.messenger", "AquaFilesPlugin") {
+                    Ok(handle) => { let _ = FILES.set(handle); }
+                    Err(e) => tracing::warn!(?e, "file picker: Android plugin missing"),
+                }
+                Ok(())
+            })
+            .build()
+    }
+
+    pub async fn files(command: &'static str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            FILES.get().ok_or("file picker plugin not loaded")?
+                .run_mobile_plugin::<serde_json::Value>(command, args).map_err(|e| e.to_string())
+        }).await.map_err(|e| e.to_string())?
     }
 
     pub fn call(cmd: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
