@@ -1,0 +1,98 @@
+name: Aquamarine 1.22 Android preview
+on:
+  push:
+    branches: [codex/preview-apk-122]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 49000598537
+          name: aquamarine-android-debug
+          path: input
+      - name: Package a separate ARM64 preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          bt="$(find "$ANDROID_SDK_ROOT/build-tools" -type f -name apksigner | sort -V | tail -1 | xargs dirname)"
+          input=''
+          while IFS= read -r -d '' candidate; do
+            "$bt/aapt" dump badging "$candidate" > "$RUNNER_TEMP/aqua-badging"
+            if grep -Fq "versionName='1.22.0'" "$RUNNER_TEMP/aqua-badging" && grep -q '^native-code:.*arm64-v8a' "$RUNNER_TEMP/aqua-badging"; then
+              input="$candidate"
+              break
+            fi
+          done < <(find input -type f -name '*.apk' -print0)
+          test -n "$input"
+          mkdir -p output
+          python3 - "$input" <<'PY'
+          import re
+          import struct
+          import sys
+          from zipfile import ZipFile
+
+          old = 'app.aquamarine.messenger'
+          new = 'app.aquamarine.preview22'
+          suffixes = ('', '.fileprovider', '.androidx-startup', '.firebaseinitprovider', '.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION')
+          with ZipFile(sys.argv[1]) as source, ZipFile('unsigned.apk', 'w') as dest:
+              manifest = bytearray(source.read('AndroidManifest.xml'))
+              assert struct.unpack_from('<H', manifest)[0] == 3
+              pool = struct.unpack_from('<H', manifest, 2)[0]
+              kind, head, size, count, _, flags, start, _ = struct.unpack_from('<HH6I', manifest, pool)
+              assert kind == 1 and pool + size <= len(manifest)
+              utf8 = bool(flags & 0x100)
+              encoding = 'utf-8' if utf8 else 'utf-16le'
+              replacements = {(old + s).encode(encoding): (new + s).encode(encoding) for s in suffixes}
+              package_found = False
+              for i in range(count):
+                  offset = struct.unpack_from('<I', manifest, pool + head + 4*i)[0]
+                  pos = pool + start + offset
+                  if utf8:
+                      pos += 2 if manifest[pos] & 0x80 else 1
+                      length = manifest[pos]
+                      pos += 1
+                      if length & 0x80:
+                          length = ((length & 0x7f) << 8) | manifest[pos]
+                          pos += 1
+                  else:
+                      length = struct.unpack_from('<H', manifest, pos)[0]
+                      pos += 2
+                      if length & 0x8000:
+                          length = ((length & 0x7fff) << 16) | struct.unpack_from('<H', manifest, pos)[0]
+                          pos += 2
+                      length *= 2
+                  value = bytes(manifest[pos:pos + length])
+                  if value in replacements:
+                      assert len(replacements[value]) == length
+                      manifest[pos:pos + length] = replacements[value]
+                      package_found |= value == old.encode(encoding)
+              assert package_found
+              for entry in source.infolist():
+                  if re.fullmatch(r'META-INF/(MANIFEST\.MF|.+\.(RSA|SF|DSA|EC))', entry.filename, re.I):
+                      continue
+                  dest.writestr(entry, manifest if entry.filename == 'AndroidManifest.xml' else source.read(entry))
+          PY
+          "$bt/zipalign" -P 16 -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -keystore "$RUNNER_TEMP/preview.jks" -storepass android -keypass android -alias preview -keyalg RSA -keysize 2048 -validity 365 -dname 'CN=Aquamarine Test'
+          apk=output/Aquamarine-1.22.0-preview-arm64.apk
+          "$bt/apksigner" sign --ks "$RUNNER_TEMP/preview.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias preview --out "$apk" aligned.apk
+          "$bt/apksigner" verify --verbose "$apk"
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/aqua-preview-badging"
+          grep "^package: name='app.aquamarine.preview22'.*versionName='1.22.0'" "$RUNNER_TEMP/aqua-preview-badging"
+          grep "^launchable-activity: name='app.aquamarine.messenger.MainActivity'" "$RUNNER_TEMP/aqua-preview-badging"
+          grep "^native-code:.*arm64-v8a" "$RUNNER_TEMP/aqua-preview-badging"
+          "$bt/aapt" dump xmltree "$apk" AndroidManifest.xml > "$RUNNER_TEMP/aqua-preview-manifest"
+          if grep -E 'android:authorities.*"app\.aquamarine\.messenger\.' "$RUNNER_TEMP/aqua-preview-manifest"; then exit 1; fi
+          rm -f output/*.idsig
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Aquamarine-1.22.0-preview-arm64
+          path: output/Aquamarine-1.22.0-preview-arm64.apk
+          if-no-files-found: error
+          retention-days: 7
