@@ -441,10 +441,10 @@
   function openAvatars() {
     if (!avatarPages.length) return;
     const at = Math.max(0, avatarPages.indexOf(shownAvatar));
-    openGallery(avatarPages.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), at);
+    openGallery(avatarPages.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), at, "profile");
   }
   // Phones, someone's profile (Telegram): the avatar opens out to the whole
-  // width — a tap on it or pulling the top of the profile down; scrolling on
+  // width when pulling the top of the profile down; scrolling on
   // folds it back. A tap on the big photo: every photo full screen.
   let hero = $state(false);
   let pullY: number | null = null;
@@ -459,7 +459,7 @@
   function openBanners() {
     const list = bannerPages.length ? bannerPages : shownBanner ? [shownBanner] : [];
     if (!list.length) return;
-    openGallery(list.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), Math.max(0, list.indexOf(shownBanner)));
+    openGallery(list.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), Math.max(0, list.indexOf(shownBanner)), "profile");
   }
   let bannerA = $derived((editing && isMe && draft) ? draft.banner_a : (view?.banner_a ?? "#4F7AFE"));
   let bannerB = $derived((editing && isMe && draft) ? draft.banner_b : (view?.banner_b ?? "#9B6CFF"));
@@ -828,7 +828,7 @@
             {#if shownAvatar}
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
               <img src={shownAvatar} alt={view.display_name} class:zoomable={!editing}
-                onclick={() => { if (heroOk()) hero = true; else if (!editing && shownAvatar) openAvatars(); }} />
+                onclick={() => { if (!editing) openAvatars(); }} />
             {:else}
               {view.display_name.charAt(0).toUpperCase()}
             {/if}
@@ -1518,14 +1518,13 @@
   .sheet.tgp .banner { height: 150px; }
   /* The avatar opened out (Telegram): the photo is the header, name and
      "last seen" on it; the banner, circle and centred name step aside. */
-  .hero { position: relative; width: 100%; height: min(100vw, 70dvh); overflow: hidden; cursor: zoom-in; animation: hero-in .32s cubic-bezier(.22,1,.36,1); transform-origin: 50% 30%; }
+  .hero { position: relative; width: 100%; height: min(100vw, 70dvh); overflow: hidden; cursor: zoom-in; }
   .hero img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
   .hero::after { content: ""; position: absolute; inset: auto 0 0 0; height: 45%; background: linear-gradient(to top, rgba(0,0,0,.72), transparent); pointer-events: none; }
   .hero-txt { position: absolute; z-index: 1; left: 18px; right: 18px; bottom: 16px; display: flex; flex-direction: column; gap: 3px; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,.5); }
   .hero-txt b { font-size: 26px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .hero-txt span { font-size: 15px; opacity: .85; }
   .hero-txt span.on { color: var(--accent); opacity: 1; }
-  @keyframes hero-in { from { transform: scale(.35); border-radius: 50%; opacity: .4; } }
   .sheet.hero-on .banner, .sheet.hero-on .avatar-wrap, .sheet.hero-on .tg-name, .sheet.hero-on .tg-seen { display: none; }
   .sheet.tgp.hero-on .body { margin-top: 0; padding-top: 16px; }
   .sheet.tgp .body { margin-top: -62px; }

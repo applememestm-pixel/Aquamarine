@@ -12,7 +12,6 @@ import android.provider.DocumentsContract;
 import androidx.activity.result.ActivityResult;
 import app.tauri.annotation.ActivityCallback;
 import app.tauri.annotation.Command;
-import app.tauri.annotation.InvokeArg;
 import app.tauri.annotation.TauriPlugin;
 import app.tauri.plugin.Invoke;
 import app.tauri.plugin.Plugin;
@@ -59,19 +58,13 @@ public final class AquaFilesPlugin extends Plugin {
         invoke.resolveObject(result);
     }
 
-    @InvokeArg
-    public static final class PickOptions {
-        public String location = "";
-        public boolean audio;
-    }
-
     @Command
     public void pickFiles(Invoke invoke) {
         try {
-            PickOptions options = invoke.parseArgs(PickOptions.class);
-            String id = options.location == null ? "" : options.location;
+            String id = invoke.getArgs().optString("location");
+            boolean audio = invoke.getArgs().optBoolean("audio");
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .setType(options.audio ? "audio/*" : "*/*")
+                .setType(audio ? "audio/*" : "*/*")
                 .addCategory(Intent.CATEGORY_OPENABLE)
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);

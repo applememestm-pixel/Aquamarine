@@ -13,7 +13,7 @@
   /** Back-compat alias for single-item callers. */
   export type LightboxItem = GalleryItem;
 
-  interface GalleryState { items: GalleryItem[]; index: number }
+  interface GalleryState { items: GalleryItem[]; index: number; presentation?: "profile" }
 
   export const gallery = writable<GalleryState | null>(null);
   /** Currently shown item (or null when closed). */
@@ -21,10 +21,10 @@
 
   let enteredFullscreen = false;
 
-  export function openGallery(items: GalleryItem[], index: number): void {
+  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile"): void {
     if (!items || items.length === 0) return;
     const i = Math.max(0, Math.min(items.length - 1, Math.floor(index) || 0));
-    gallery.set({ items: [...items], index: i });
+    gallery.set({ items: [...items], index: i, presentation });
   }
 
   export function openLightbox(item: GalleryItem): void {
@@ -222,12 +222,12 @@
     if (!g || g.items.length < 2) return;
     const n = g.items.length;
     lastDirection = Math.sign(delta);
-    gallery.set({ items: g.items, index: (g.index + delta + n) % n });
+    gallery.set({ ...g, index: (g.index + delta + n) % n });
   }
   function jump(i: number) {
     const g = $gallery;
     if (!g || i === g.index) return;
-    gallery.set({ items: g.items, index: i });
+    gallery.set({ ...g, index: i });
   }
 
   // ── Zoom / pan ──────────────────────────────────────────────
@@ -552,7 +552,7 @@
 {/snippet}
 
 {#if $gallery && cur}
-  <div class="lb fullscreen-layer" role="dialog" aria-modal="true" aria-label={fileName(cur)}>
+  <div class="lb fullscreen-layer" class:profile-view={$gallery.presentation === "profile"} role="dialog" aria-modal="true" aria-label={fileName(cur)}>
     <!-- Top bar -->
     <header class="lb-top">
       <div class="lb-info">
@@ -838,6 +838,10 @@
     -webkit-user-drag: none;
   }
   :global(html.phone) .lb-img { box-shadow: none; }
+  .lb.profile-view { background: #020306; backdrop-filter: none; -webkit-backdrop-filter: none; animation: none; }
+  @media (prefers-reduced-motion: no-preference) {
+    .profile-view .lb-img:not(.hidden) { animation: lb-fade 120ms ease-out; }
+  }
   .lb-img.hidden { opacity: 0; pointer-events: none; }
   .lb-center {
     position: absolute; inset: 0;
