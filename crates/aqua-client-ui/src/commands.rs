@@ -72,21 +72,33 @@ pub fn list_chats(state: State<'_, StdMutex<AppState>>) -> Result<Vec<ChatSummar
         .filter(|id| me.is_empty() || **id != me)
         .filter_map(|id| s.chats.get(id).map(|c| {
             let mut sum = c.summary.clone();
-            let last = c.messages.iter().rev()
-                .filter(|m| !crate::state::stray_control(m)
-                    && !m.meta.as_ref().is_some_and(|meta| meta.deleted)
-                    && !matches!(&m.kind, MessageKind::Text { text } if id.starts_with("grp_") && text.starts_with(crate::state::COMMENT_PREFIX)))
-                .reduce(|newer, candidate| if candidate.at > newer.at { candidate } else { newer });
-            sum.unread_mentions = c.messages.iter().filter(|m| {
-                m.meta.as_ref().is_some_and(|meta| !meta.deleted && meta.unread_ping.is_some())
-            }).count().min(u32::MAX as usize) as u32;
+            let is_group = id.starts_with("grp_");
+            let mut last: Option<&ChatMessage> = None;
+            sum.unread_mentions = 0;
+            for msg in c.messages.iter().rev() {
+                if let Some(meta) = &msg.meta {
+                    if meta.deleted { continue; }
+                    if meta.unread_ping.is_some() {
+                        sum.unread_mentions = sum.unread_mentions.saturating_add(1);
+                    }
+                }
+                // Old summaries can have out-of-order timestamps, but a row
+                // that cannot win needn't run the control-message checks.
+                if last.is_some_and(|newer| msg.at <= newer.at) { continue; }
+                if crate::state::stray_control(msg)
+                    || (is_group && matches!(&msg.kind, MessageKind::Text { text } if text.starts_with(crate::state::COMMENT_PREFIX)))
+                {
+                    continue;
+                }
+                last = Some(msg);
+            }
             sum.last_at = last.and_then(|m| m.at);
             if !sum.preview_is_typing {
                 if let Some(last) = last {
                     sum.preview = preview_for(&last.kind);
                     sum.preview_by_me = last.from == "me" || last.from == me;
                     sum.time.clone_from(&last.time);
-                    sum.preview_from = (id.starts_with("grp_") && !sum.preview_by_me
+                    sum.preview_from = (is_group && !sum.preview_by_me
                         && !last.from.is_empty() && last.from != "system").then(|| last.from.clone());
                 }
             }

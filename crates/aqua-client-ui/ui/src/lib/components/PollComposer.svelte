@@ -11,6 +11,8 @@
   import { showToast } from "./Toast.svelte";
   import { t, tr } from "../i18n";
 
+  let { inline = false, onclose = closePollComposer }: { inline?: boolean; onclose?: () => void } = $props();
+
   let question = $state("");
   let options = $state<string[]>(["", ""]);
   let multi = $state(false);
@@ -72,17 +74,20 @@
     if (err) { showToast(err); return; }
     await loadActiveMessages();
     reset();
-    closePollComposer();
+    onclose();
   }
 
   onMount(() => {
+    if (inline) return;
     const h = (e: KeyboardEvent) => { if (e.key === "Escape") closePollComposer(); };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
   });
 </script>
 
-{#if $pollComposerOpen}
+{#if inline}
+  <div class="pc-inline">{@render fields()}</div>
+{:else if $pollComposerOpen}
   <div class="pc-backdrop" role="button" tabindex="-1" aria-label={$t("Close")}
        onclick={(e) => { if ((e.target as HTMLElement).classList.contains("pc-backdrop")) closePollComposer(); }}
        onkeydown={(e) => { if (e.key === "Escape") closePollComposer(); }}>
@@ -91,6 +96,12 @@
         <h3>{quiz ? $t("New quiz") : $t("New poll")}</h3>
         <button data-x class="pc-close" onclick={closePollComposer} title={$t("Close (Esc)")}>×</button>
       </div>
+      {@render fields()}
+    </div>
+  </div>
+{/if}
+
+{#snippet fields()}
       <div class="pc-body">
         <label class="pc-field">
           <span>{$t("Question")}</span>
@@ -150,14 +161,17 @@
         </div>
       </div>
       <div class="pc-foot">
-        <button class="pc-ghost" onclick={closePollComposer}>{$t("Cancel")}</button>
+        <button class="pc-ghost" onclick={onclose}>{$t("Cancel")}</button>
         <button class="pc-create" onclick={create} disabled={busy}>{busy ? $t("Sending…") : quiz ? $t("Create quiz") : $t("Create poll")}</button>
       </div>
-    </div>
-  </div>
-{/if}
+{/snippet}
 
 <style>
+  .pc-inline { min-width: 0; }
+  .pc-inline .pc-body { overflow: visible; padding: 8px 12px; }
+  .pc-inline .pc-foot { padding: 8px 12px 12px; }
+  .pc-inline .pc-field input, .pc-inline .pc-opt input { min-width: 0; box-sizing: border-box; }
+
   .pc-backdrop {
     position: fixed; inset: 0; background: rgba(6,7,12,0.55);
     backdrop-filter: blur(4px); display: grid; place-items: center;

@@ -36,9 +36,9 @@
   import { tick, onMount, untrack } from "svelte";
   import { chatThemes, themeStyle } from "../chatTheme";
   import ChatThemeSheet from "./ChatThemeSheet.svelte";
-  import { slide, scale as scaleIn, fade } from "svelte/transition";
+  import { scale as scaleIn, fade } from "svelte/transition";
   import { backOut } from "svelte/easing";
-  import { motionMs } from "../motion";
+  import { calm, compositedMotionMs, motionMs } from "../motion";
   import { SvelteSet } from "svelte/reactivity";
   import { askConfirm } from "./Confirm.svelte";
   import { askSend, VIDEO_RE, type SendMode } from "./SendDialog.svelte";
@@ -61,7 +61,7 @@
   import { openFingerprint, verifiedKeys, keyState, verifiedBy, sendKeyOk, sunState, listenKeyOk } from "./FingerprintModal.svelte";
   import { showToast } from "./Toast.svelte";
   import { pluginCommands, pluginsOnSend, runPluginCommand, pluginButtons, pressPluginButton } from "../plugins";
-  import { ATTACH_ITEMS, attachFront, attachHidden, attachDock, attachBots, toggleAttachBot, type AttachId } from "../attachMenu";
+  import { ATTACH_ITEMS, attachColorKey, attachFront, attachHidden, attachDock, attachFullscreen, attachBots, toggleAttachBot, type AttachId } from "../attachMenu";
   import { openRoomRequest } from "../roomNav";
   import { AUTODL_DEFAULT, type DblTap } from "../theme";
   import { openPopout } from "../popouts";
@@ -78,10 +78,10 @@
   import Snow, { lastOpened, markOpened, pileFor } from "./Snow.svelte";
   import Transcript from "./Transcript.svelte";
   import MediaPlayer from "./MediaPlayer.svelte";
-  import { openGallery, type GalleryItem } from "./Lightbox.svelte";
+  import { gallery as viewerGallery, openGallery, type GalleryItem } from "./Lightbox.svelte";
   import { openArticleComposer } from "../panels/articleComposer";
   import { openCircleRecorder, releaseCircleHold, cancelCircleHold, circleDrag, CANCEL_PX } from "./CircleRecorder.svelte";
-  import { openPollComposer } from "./PollComposer.svelte";
+  import PollComposer, { openPollComposer } from "./PollComposer.svelte";
   import { openForward, type ForwardItem } from "./ForwardPicker.svelte";
   import { playQueue, type Track } from "../player";
   import { toggleSharedMedia } from "./SharedMediaPanel.svelte";
@@ -108,13 +108,13 @@
   import StarMark from "./StarMark.svelte";
   import { rememberBotMenu } from "../botMenus";
   import TrackCardView from "./TrackCard.svelte";
-  import { musicOn, openMusic, parseTrack } from "../music";
+  import { musicOn, musicSources, openMusic, parseTrack, search as searchMusic, sendCard as sendMusicCard, type Song, type Src } from "../music";
   import { parseSpecial, newId as plannerId } from "../planner";
   import { parseDoc, parseBoard, newWsId } from "../workspace";
   import DocCard, { docEditor } from "./DocCard.svelte";
   import BoardCard from "./BoardCard.svelte";
   import CapsuleCard from "./CapsuleCard.svelte";
-  import { capsuleComposer } from "./CapsuleComposer.svelte";
+  import CapsuleComposer, { capsuleComposer } from "./CapsuleComposer.svelte";
   import { parseCapsule } from "../capsules";
   import { btSheet } from "../bluetooth";
   import { chatLocks, unlocked, unlockChat, noteLeft, unlockChatTrusted } from "../chatLocks";
@@ -126,7 +126,7 @@
   import ChannelStats, { statsFor, type StatPost } from "./ChannelStats.svelte";
   import EventCard from "./EventCard.svelte";
   import TasksCard from "./TasksCard.svelte";
-  import { openPlanner } from "./PlannerComposer.svelte";
+  import PlannerComposer, { openPlanner } from "./PlannerComposer.svelte";
   import { calendarFor } from "./ChatCalendar.svelte";
   import GroupCallPanel from "./GroupCallPanel.svelte";
   import { groupCall, activeGroupCalls, joinGroupCall } from "../groupCall";
@@ -276,11 +276,15 @@
   $effect(() => { attachMore = attachMenuOpen; });
   function attachAvailable(id: AttachId): boolean {
     if (id === "bluetooth") return DESKTOP_APP;
-    if (id === "music") return $musicOn;
     if (id === "sealed") return !!$activeChat && !isGroup && !isBotChat && $activeChat.id !== "__saved__";
     return true;
   }
   function runAttach(id: AttachId) {
+    if (id === "media" && phoneUI) {
+      pickAlbum("");
+      galleryEl?.scrollTo({ top: 0 });
+      return;
+    }
     attachMenuOpen = false;
     const chat = $activeChat;
     switch (id) {
@@ -295,7 +299,10 @@
       case "board": void newBoard(); break;
       case "checklist": if (chat) openPlanner("tasks", chat.id); break;
       case "sealed": if (chat) capsuleComposer.set(chat.id); break;
-      case "music": if (chat) openMusic(chat.id); break;
+      case "music":
+        if (chat && $musicOn) openMusic(chat.id);
+        else void pickAndSendFile("media", true);
+        break;
     }
   }
 
@@ -538,7 +545,7 @@
     const p = await openCamera();
     if (p) await sendFiles(chat.id, [p], "media");
   }
-  async function pickAndSendFile(preset?: SendMode) {
+  async function pickAndSendFile(preset?: SendMode, audioOnly = false) {
     const chat = $activeChat;
     if (!chat) {
       showToast(tr("Pick a chat on the left first"));
@@ -558,7 +565,7 @@
         multiple: true,
         directory: false,
         title: "Attach files",
-        filters: [
+        filters: audioOnly ? [{ name: "Audio", extensions: ["mp3", "wav", "ogg", "flac", "m4a", "opus", "aac"] }] : [
           { name: "All files", extensions: ["*"] },
           { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"] },
           { name: "Videos", extensions: ["mp4", "webm", "mov", "mkv", "avi", "m4v"] },
@@ -738,6 +745,144 @@
   });
   type GalItem = { uri: string; mime: string; video: boolean; duration: number; thumb: string };
   let gallery = $state<{ state: "idle" | "ok" | "denied" | "none"; items: GalItem[] }>({ state: "idle", items: [] });
+  let attachSection = $state("media");
+  let attachmentFileQuery = $state("");
+  type AttachmentVolume = { id: string; label: string; primary: boolean };
+  let attachmentVolumes = $state<AttachmentVolume[]>([]);
+  let pickingStorage = $state(false);
+  const androidFiles = IS_MOBILE && /android/i.test(navigator.userAgent);
+
+  $effect(() => {
+    if (!androidFiles || !attachmentOpen || attachSection !== "file") return;
+    let live = true;
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<AttachmentVolume[]>("file_pick_volumes"))
+      .then((volumes) => { if (live) attachmentVolumes = volumes; })
+      .catch(() => { if (live) attachmentVolumes = []; });
+    return () => { live = false; };
+  });
+
+  async function browseAttachmentStorage(location = "", audio = false) {
+    const chat = $activeChat;
+    if (!chat?.live || pickingStorage) return;
+    if (!canSendKind(activeGroup, myUsername, "media")) {
+      showToast(tr("Admins don't allow media in this chat"));
+      return;
+    }
+    pickingStorage = true;
+    try {
+      let files: string[] = [];
+      if (androidFiles) {
+        try {
+          const { invoke } = await import("@tauri-apps/api/core");
+          files = await invoke<string[]>("file_pick_from", { location, audio });
+        } catch {
+          const picked = await openFileDialog({ multiple: true, filters: audio ? [{ name: "Audio", extensions: ["audio/*"] }] : [] });
+          files = Array.isArray(picked) ? picked : [];
+        }
+      } else {
+        const picked = await openFileDialog({
+          multiple: true,
+          filters: audio ? [{ name: "Audio", extensions: ["mp3", "flac", "ogg", "opus", "wav", "m4a", "aac"] }] : [],
+        });
+        files = Array.isArray(picked) ? picked : [];
+      }
+      if (files.length && attachMenuOpen && $activeChat?.id === chat.id) {
+        attachMenuOpen = false;
+        await sendFiles(chat.id, files, audio ? "media" : "file");
+      }
+    } catch (e) {
+      if (!/cancel(?:l?ed)?/i.test(String(e))) showToast(tr("Could not open file picker"));
+    } finally { pickingStorage = false; }
+  }
+  let documentDraft = $state({ title: "", body: "" });
+  let boardDraft = $state({ title: "", cards: "", columns: ["", "", ""] });
+  let attachmentSending = $state(false);
+  let attachmentMusicQuery = $state("");
+  let attachmentMusicSource = $state<Src | "">("");
+  let attachmentSongs = $state<Song[]>([]);
+  let attachmentMusicBusy = $state(false);
+  let attachmentMusicSearched = $state(false);
+  let attachmentMusicRequest = 0;
+
+  async function findAttachmentMusic() {
+    const query = attachmentMusicQuery.trim();
+    const source = attachmentMusicSource || $musicSources[0];
+    if (!query || !source || attachmentMusicBusy) return;
+    const request = ++attachmentMusicRequest;
+    attachmentMusicBusy = true;
+    attachmentMusicSearched = false;
+    attachmentSongs = [];
+    try {
+      const result = await searchMusic(source, query);
+      if (request === attachmentMusicRequest) {
+        attachmentSongs = result.songs;
+        attachmentMusicSearched = true;
+      }
+    } catch (e) {
+      if (request === attachmentMusicRequest) showToast(String(e));
+    } finally {
+      if (request === attachmentMusicRequest) attachmentMusicBusy = false;
+    }
+  }
+
+  async function sendAttachmentMusic(song: Song) {
+    const chat = $activeChat;
+    if (!chat?.live || attachmentSending) return;
+    attachmentSending = true;
+    try { await sendMusicCard(chat.id, song); closeSheet(); }
+    catch (e) { showToast(String(e)); }
+    finally { attachmentSending = false; }
+  }
+
+  async function sendWorkspaceAttachment(kind: "document" | "board") {
+    const chat = $activeChat;
+    if (!chat?.live || attachmentSending) return;
+    const draft = kind === "document" ? documentDraft : boardDraft;
+    const title = draft.title.trim();
+    if (!title) return;
+    const id = newWsId();
+    const payload = kind === "document"
+      ? "[doc:v1]" + JSON.stringify({ id, title, body: documentDraft.body.slice(0, 20000) })
+      : "[board:v1]" + JSON.stringify({
+          id, title,
+          cols: [tr("To do"), tr("Doing"), tr("Done")].map((fallback, i) => boardDraft.columns[i].trim() || fallback),
+          cards: boardDraft.cards.split("\n").map((text) => text.trim()).filter(Boolean).slice(0, 200)
+            .map((text, i) => ({ id: String(i + 1), t: text.slice(0, 500), c: 0 })),
+        });
+    attachmentSending = true;
+    try {
+      const error = await sendCurrent(payload, chat.id);
+      if (error) showToast(error); else closeSheet();
+    } catch (e) { showToast(String(e)); }
+    finally { attachmentSending = false; }
+  }
+  let galleryLimit = $state(24);
+  let galleryLoaded = $state(false);
+  let galleryBusy = $state(false);
+  let galleryRequest = 0;
+  const attachmentOpen = $derived(attachMenuOpen && phoneUI);
+  const attachmentMedia = $derived(attachmentOpen && attachSection === "media");
+  const recentAttachFiles = $derived.by(() => {
+    if (!attachmentOpen || attachSection !== "file") return [];
+    const files: { path: string; name: string }[] = [];
+    const seen = new Set<string>();
+    for (let i = rows.length - 1; i >= 0 && files.length < 12; i--) {
+      const kind = rows[i].kind;
+      if (kind.type !== "file") continue;
+      const { saved_at: path, name } = kind.content;
+      if (!path || seen.has(path) || renderKind(kind.content) !== "file") continue;
+      seen.add(path);
+      files.push({ path, name });
+    }
+    return files;
+  });
+  const filteredAttachFiles = $derived(recentAttachFiles.filter((file) => file.name.toLocaleLowerCase().includes(attachmentFileQuery.trim().toLocaleLowerCase())));
+  function pickRecentFile(path: string) {
+    const chat = $activeChat;
+    if (!chat?.live || !canSendKind(activeGroup, myUsername, "media")) return;
+    attachMenuOpen = false;
+    void sendFiles(chat.id, [path], "file");
+  }
   let gallerySel = $state<string[]>([]);
   // Albums (Camera, Screenshots, …) in a menu at the top, like the system picker.
   type GalAlbum = { id: string; name: string; count: number; cover: string };
@@ -750,11 +895,26 @@
     return albums.find((a) => a.id === id)?.name || tr("Album");
   };
   async function galleryLoad() {
+    if (!attachmentMedia) return;
+    const request = ++galleryRequest;
+    const bucket = album;
+    const limit = galleryLimit;
+    galleryBusy = true;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const r = await invoke<{ granted: boolean; items: GalItem[] }>("gallery_recent", { limit: 120, bucket: album });
-      gallery = { state: r.granted ? "ok" : "denied", items: r.items ?? [] };
-    } catch { gallery = { state: "none", items: [] }; }
+      const r = await invoke<{ granted: boolean; items: GalItem[] }>("gallery_recent", { limit, bucket });
+      if (request === galleryRequest && attachmentMedia) {
+        gallery = { state: r.granted ? "ok" : "denied", items: r.items ?? [] };
+        galleryLoaded = true;
+      }
+    } catch {
+      if (request === galleryRequest && attachmentMedia) {
+        gallery = { state: "none", items: [] };
+        galleryLoaded = true;
+      }
+    } finally {
+      if (request === galleryRequest) galleryBusy = false;
+    }
   }
   async function albumsLoad() {
     try {
@@ -762,15 +922,20 @@
       albums = (await invoke<{ albums: GalAlbum[] }>("gallery_albums")).albums ?? [];
     } catch { albums = []; }
   }
+  function toggleAlbums() {
+    albumMenu = !albumMenu;
+    if (albumMenu && !albums.length) void albumsLoad();
+  }
   function pickAlbum(id: string) {
     albumMenu = false;
     if (id === album) return;
     album = id;
+    galleryLoaded = false;
+    galleryLimit = 24;
     gallery = { ...gallery, items: [] };
     void galleryLoad();
   }
-  // ---- The sheet follows the finger: pull up to fill the screen, down to
-  // close. Only transforms move (no relayout), so it stays smooth. ----
+  // Pull the handle to resize the attachment sheet.
   let sheetFull = $state(false);
   /** Opened with text typed: low, above the message field (its height: `cmpH`). */
   let sheetAbove = $state(false);
@@ -786,8 +951,7 @@
   function sheetMove(e: PointerEvent) {
     if (!sheetDrag) return;
     const dy = e.clientY - sheetDrag.y0;
-    // Up past the full height only gives a little (rubber band).
-    sheetDy = dy < 0 && sheetFull ? dy / 5 : dy;
+    sheetDy = Math.max(sheetFull ? 0 : -innerHeight, dy);
   }
   function sheetUp(e: PointerEvent) {
     if (!sheetDrag) return;
@@ -795,18 +959,148 @@
     const v = dy / Math.max(1, performance.now() - sheetDrag.t0);
     sheetDrag = null;
     sheetDy = 0;
-    if (dy < -50 || v < -0.5) sheetFull = true;
-    else if (dy > 50 || v > 0.5) {
+    if (e.type === "pointercancel") return;
+    if (dy < -50 || (dy < -18 && v < -0.5)) sheetFull = true;
+    else if (dy > 50 || (dy > 18 && v > 0.5)) {
       if (sheetFull && dy < 320) sheetFull = false;
       else closeSheet();
     }
   }
-  function closeSheet() {
-    if (!phoneUI) { attachMenuOpen = false; return; }
+  let galleryEl = $state<HTMLDivElement>();
+  let galleryStart: { x: number; y: number } | null = null;
+  function gallerySwipeStart(e: TouchEvent) {
+    const touch = e.touches[0];
+    galleryStart = !sheetFull && e.touches.length === 1 && touch
+      ? { x: touch.clientX, y: touch.clientY } : null;
+  }
+  function gallerySwipeEnd(e: TouchEvent) {
+    const start = galleryStart;
+    galleryStart = null;
+    const touch = e.changedTouches[0];
+    if (!start || !touch || e.touches.length) return;
+    const up = start.y - touch.clientY;
+    if (up > 55 && up > Math.abs(touch.clientX - start.x) * 1.4) sheetFull = true;
+  }
+  function toggleAttachmentSheet() {
     if (sheetClosing) return;
-    sheetClosing = true;
+    clearTimeout(attachHoverTimer);
+    if (hoverAttachment && attachMenuOpen) { hoverAttachment = false; return; }
+    if (attachMenuOpen) { closeSheet(); return; }
+    if (phoneUI && document.activeElement instanceof HTMLElement && composerBox?.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    if (phoneUI) sheetFull = $attachFullscreen;
+    attachMenuOpen = true;
+  }
+  let attachHoverTimer: ReturnType<typeof setTimeout>;
+  let hoverAttachment = false;
+  function attachHover(open: boolean) {
+    if (!HOVER_UI || phoneUI) return;
+    clearTimeout(attachHoverTimer);
+    if (open && !attachMenuOpen) {
+      attachHoverTimer = setTimeout(() => { hoverAttachment = true; attachMenuOpen = true; }, 160);
+    } else if (!open && hoverAttachment) {
+      attachHoverTimer = setTimeout(() => { hoverAttachment = false; attachMenuOpen = false; }, 140);
+    }
+  }
+  $effect(() => { if (!attachMenuOpen) hoverAttachment = false; });
+  $effect(() => () => clearTimeout(attachHoverTimer));
+
+  function attachSectionLabel(section: string): string {
+    return $attachBots.find((b) => `bot:${b.bot}` === section)?.title
+      || $pluginButtons.find((pb) => `plugin:${pb.plugin}:${pb.id}` === section)?.label
+      || tr(ATTACH_ITEMS.find((item) => item.id === section)?.label ?? "Attach");
+  }
+  function openAttachSection(section: string) {
+    const bot = $attachBots.find((b) => `bot:${b.bot}` === section);
+    if (bot) {
+      attachMenuOpen = false;
+      openMiniApp({ bot: bot.bot, url: bot.url, from: "menu" });
+      return;
+    }
+    const plugin = $pluginButtons.find((pb) => `plugin:${pb.plugin}:${pb.id}` === section);
+    if (plugin && $activeChat) {
+      attachMenuOpen = false;
+      pressPluginButton(plugin, $activeChat.id);
+      return;
+    }
+    const item = ATTACH_ITEMS.find((it) => it.id === section);
+    if (item) runAttach(item.id);
+  }
+  function chooseAttachSection(section: string | undefined) {
+    if (!section || section === attachSection) return;
+    attachSection = section;
     albumMenu = false;
-    setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, 260);
+  }
+  function attachTab(e: MouseEvent, section: string) {
+    const button = e.currentTarget as HTMLButtonElement;
+    const track = button.parentElement;
+    if (!track) return;
+    chooseAttachSection(section);
+    track.scrollLeft = button.offsetLeft + (button.offsetWidth - track.clientWidth) / 2;
+  }
+  function attachCarousel(node: HTMLElement) {
+    if (!phoneUI) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let selected: HTMLElement | undefined;
+    let touching = false;
+    const center = (item: HTMLElement) => item.offsetLeft + (item.offsetWidth - node.clientWidth) / 2;
+    function markCenter(initial = false) {
+      const buttons = [...node.querySelectorAll<HTMLButtonElement>("button")];
+      const size = buttons.length / 3;
+      if (size < 1 || !Number.isInteger(size)) return;
+      let index = size;
+      if (initial) {
+        const primary = buttons.slice(size, size * 2).findIndex((button) => button.dataset.section === attachSection);
+        if (primary >= 0) index += primary;
+      } else {
+        let distance = Infinity;
+        for (const [i, button] of buttons.entries()) {
+          const gap = Math.abs(center(button) - node.scrollLeft);
+          if (gap < distance) { index = i; distance = gap; }
+        }
+      }
+      const middleIndex = index % size + size;
+      if (initial || middleIndex !== index) {
+        node.scrollLeft = center(buttons[middleIndex]);
+        index = middleIndex;
+      }
+      const nearest = buttons[index];
+      if (nearest === selected) return;
+      selected?.removeAttribute("data-centered");
+      selected = nearest;
+      selected?.setAttribute("data-centered", "");
+      chooseAttachSection(nearest.dataset.section);
+    }
+    const onScroll = () => {
+      clearTimeout(timer);
+      if (!touching) timer = setTimeout(markCenter, 85);
+    };
+    const startTouch = () => { touching = true; clearTimeout(timer); };
+    const endTouch = (e: TouchEvent) => { touching = e.touches.length > 0; onScroll(); };
+    const frame = requestAnimationFrame(() => markCenter(true));
+    node.addEventListener("scroll", onScroll, { passive: true });
+    node.addEventListener("touchstart", startTouch, { passive: true });
+    node.addEventListener("touchend", endTouch, { passive: true });
+    node.addEventListener("touchcancel", endTouch, { passive: true });
+    return {
+      destroy() {
+        cancelAnimationFrame(frame);
+        clearTimeout(timer);
+        node.removeEventListener("scroll", onScroll);
+        node.removeEventListener("touchstart", startTouch);
+        node.removeEventListener("touchend", endTouch);
+        node.removeEventListener("touchcancel", endTouch);
+      },
+    };
+  }
+  function closeSheet() {
+    if (sheetClosing) return;
+    albumMenu = false;
+    const duration = phoneUI ? (IS_MOBILE ? compositedMotionMs(120) : motionMs(260)) : 0;
+    if (!duration) { attachMenuOpen = false; return; }
+    sheetClosing = true;
+    setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, duration);
   }
   async function galleryAsk() {
     try { const { invoke } = await import("@tauri-apps/api/core"); await invoke("gallery_ask"); } catch { /* not here */ }
@@ -901,32 +1195,111 @@
     return { update(n: MediaStream) { v.srcObject = n; } };
   }
   $effect(() => {
-    if (!(attachMenuOpen && phoneUI)) return;
+    if (!attachmentMedia || pickedPreviewOpen) return;
     // Give the sheet its slide-in first: the camera opening is heavy.
-    const t = setTimeout(() => void startCamPeek(), 180);
+    const t = setTimeout(() => void startCamPeek(), 500);
     return () => { clearTimeout(t); stopCamPeek(); };
   });
   function fmtDur(ms: number) { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
   $effect(() => {
     if (attachMenuOpen && phoneUI) {
-      // Owner (20.11): as it was — the whole screen, the actions at the
-      // bottom. Only with text typed it opens low, above the field (which
-      // stays in view, like the comments panel), the actions floating on
-      // top; pulled up or scrolled it fills the screen.
+      // In compact mode, leave room for a draft beneath the attachment sheet.
       const typed = untrack(() => text.trim().length > 0);
       sheetAbove = typed;
-      cmpH = typed ? Math.round(document.querySelector(".main-pane .composer")?.getBoundingClientRect().height ?? 0) : 0;
-      gallerySel = []; galCap = ""; sheetFull = !typed; sheetDy = 0; albumMenu = false; album = "";
-      void galleryLoad(); void albumsLoad();
+      cmpH = typed ? Math.round(composerBox?.getBoundingClientRect().height ?? 0) : 0;
+      gallerySel = []; galCap = ""; sheetFull = untrack(() => $attachFullscreen); sheetDy = 0; albumMenu = false; album = "";
+      attachSection = "media";
+      attachmentFileQuery = "";
+      documentDraft = { title: "", body: "" };
+      boardDraft = { title: "", cards: "", columns: ["", "", ""] };
+      attachmentMusicRequest++;
+      attachmentMusicQuery = "";
+      attachmentMusicSource = "";
+      attachmentSongs = [];
+      attachmentMusicSearched = false;
+      attachmentMusicBusy = false;
+      galleryLimit = 24;
+      galleryLoaded = false;
+      gallery = { state: "idle", items: [] };
+      albums = [];
     }
   });
-  // Video messages, like Telegram: a silent loop until tapped; a tap plays
-  // it with sound from the start, the next tap pauses (before, a tap only
-  // toggled the sound and the circle never stopped), at the end it goes
-  // back to the silent loop. One circle sounds at a time.
+  $effect(() => {
+    if (!attachmentMedia) return;
+    const timer = setTimeout(() => {
+      if (!galleryLoaded) void galleryLoad();
+    }, 145);
+    return () => { clearTimeout(timer); galleryRequest++; galleryBusy = false; };
+  });
+  // Keep one decoder playing round videos at a time. History can contain
+  // dozens of mounted videos outside the scroll viewport.
+  const visibleCircles = new Set<HTMLVideoElement>();
+  let circleObserver: IntersectionObserver | undefined;
+  let autoCircle: HTMLVideoElement | undefined;
+  let manualCircle: HTMLVideoElement | undefined;
+  let circleAutoplay = false;
+
+  function updateCircleAutoplay() {
+    const visible = autoCircle && visibleCircles.has(autoCircle) ? autoCircle : visibleCircles.values().next().value;
+    const next = circleAutoplay && !manualCircle && !document.hidden
+      ? visible
+      : undefined;
+    if (next === autoCircle) return;
+    autoCircle?.pause();
+    autoCircle = next;
+    if (next?.hasAttribute("src")) void next.play().catch(() => {});
+  }
+
+  const galleryOpen = $derived(!!$viewerGallery);
+  $effect(() => {
+    circleAutoplay = $power.videos && !galleryOpen && !pickedPreviewOpen;
+    updateCircleAutoplay();
+  });
+  $effect(() => {
+    document.addEventListener("visibilitychange", updateCircleAutoplay);
+    return () => {
+      document.removeEventListener("visibilitychange", updateCircleAutoplay);
+      circleObserver?.disconnect();
+    };
+  });
+
+  function observeCircle(video: HTMLVideoElement, url: string) {
+    const source = streamSrc(video, url, () => {
+      if (autoCircle === video || (manualCircle === video && !video.paused)) {
+        void video.play().catch(() => {});
+      }
+    });
+    if (typeof IntersectionObserver !== "function") return source;
+    circleObserver ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const target = entry.target as HTMLVideoElement;
+        if (target.isConnected && entry.isIntersecting && entry.intersectionRatio >= 0.5) visibleCircles.add(target);
+        else visibleCircles.delete(target);
+      }
+      updateCircleAutoplay();
+    }, { threshold: 0.5 });
+    circleObserver.observe(video);
+    return {
+      update: source.update,
+      destroy() {
+        source.destroy();
+        circleObserver?.unobserve(video);
+        visibleCircles.delete(video);
+        if (manualCircle === video) {
+          video.pause();
+          manualCircle = undefined;
+        }
+        updateCircleAutoplay();
+      },
+    };
+  }
+
   function circleTap(v: HTMLVideoElement) {
     if (v.muted) {
-      for (const o of document.querySelectorAll<HTMLVideoElement>("video.circle-vid.live")) if (o !== v) circleDone(o);
+      const previous = manualCircle;
+      manualCircle = v;
+      if (previous) circleDone(previous);
+      updateCircleAutoplay();
       v.muted = false; v.loop = false; v.currentTime = 0;
       v.classList.add("live");
       void v.play().catch(() => {});
@@ -939,7 +1312,9 @@
   function circleDone(v: HTMLVideoElement) {
     v.classList.remove("live");
     v.muted = true; v.loop = true;
-    if ($power.videos) void v.play().catch(() => {}); else v.pause();
+    v.pause();
+    if (manualCircle === v) manualCircle = undefined;
+    updateCircleAutoplay();
   }
   let mediaMode = $state<"voice" | "circle">("voice");
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1337,8 +1712,10 @@
     if (!el || !id || id === lastShownChat) return;
     const first = !lastShownChat;
     lastShownChat = id;
-    if (first || matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.classList.contains("soft-render") || document.documentElement.classList.contains("wk-lowfx")) return;
-    el.animate([{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }], { duration: 240, easing: "cubic-bezier(.2,.8,.2,1)" });
+    const duration = IS_MOBILE ? compositedMotionMs(140) : motionMs(240);
+    if (first || !duration) return;
+    const change = el.animate([{ opacity: .68 }, { opacity: 1 }], { duration, easing: "cubic-bezier(.2,.8,.2,1)" });
+    return () => change.cancel();
   });
   let composerEl: RichComposer | undefined = $state();
   // Telegram's smiley: emoji, stickers and GIFs live behind it.
@@ -1367,6 +1744,7 @@
       text = $drafts[c.id] ?? "";
       prevId = c.id;
       scrolledUp = false;
+      followsLatest = true;
       queueMicrotask(() => autoresize());
       queueScrollBottom();
     }
@@ -1376,7 +1754,7 @@
   // person has scrolled up to read older ones — the ↓ button is there).
   $effect(() => {
     void $activeMessages.length;
-    if (!untrack(() => scrolledUp)) queueScrollBottom();
+    if (followsLatest) queueScrollBottom();
   });
 
   /** Stay pinned to the bottom for a moment: pictures, videos, link previews
@@ -1384,40 +1762,99 @@
    *  to open in the middle (or near the top). Any scrolling by the person
    *  lets go at once. */
   let stickUntil = 0;
+  let followsLatest = true;
+  const NEAR_BOTTOM = 40;
+  let pinFrame = 0;
+  let watchPin: (() => void) | undefined;
+  let stopPinWatch: (() => void) | undefined;
   function pinBottom() {
-    if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (pinFrame) return;
+    const pane = messagesEl;
+    pinFrame = requestAnimationFrame(() => {
+      pinFrame = 0;
+      if (pane && pane === messagesEl && performance.now() < stickUntil) pane.scrollTop = pane.scrollHeight;
+    });
   }
   function queueScrollBottom() {
     stickUntil = performance.now() + 3000;
+    watchPin?.();
     tick().then(pinBottom);
   }
-  const letGo = () => { stickUntil = 0; };
+  const letGo = () => { stickUntil = 0; stopPinWatch?.(); };
   $effect(() => {
     const el = messagesEl;
     if (!el) return;
-    const ro = new ResizeObserver(() => { if (performance.now() < stickUntil) pinBottom(); });
-    const watch = () => { for (const c of el.children) ro.observe(c); };
-    watch();
-    const mo = new MutationObserver(() => { watch(); if (performance.now() < stickUntil) pinBottom(); });
-    mo.observe(el, { childList: true });
+    let observing = false;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    const ro = new ResizeObserver(pinBottom);
+    const watch = (node: Node) => {
+      if (node instanceof Element && node.parentElement === el && !node.classList.contains("quick-react")) ro.observe(node);
+    };
+    const mo = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.removedNodes) if (node instanceof Element) ro.unobserve(node);
+        for (const node of record.addedNodes) watch(node);
+      }
+      pinBottom();
+    });
+    const stop = () => {
+      if (!observing) return;
+      observing = false;
+      clearTimeout(expiry);
+      ro.disconnect();
+      mo.disconnect();
+    };
+    const start = () => {
+      const remaining = stickUntil - performance.now();
+      if (remaining <= 0) return;
+      if (!observing) {
+        observing = true;
+        for (const child of el.children) watch(child);
+        mo.observe(el, { childList: true });
+      }
+      clearTimeout(expiry);
+      expiry = setTimeout(stop, remaining);
+    };
+    watchPin = start;
+    stopPinWatch = stop;
+    start();
+    const grabScrollbar = (event: PointerEvent) => { if (event.target === el || event.button === 1) letGo(); };
+    el.addEventListener("pointerdown", grabScrollbar);
     el.addEventListener("wheel", letGo, { passive: true });
     el.addEventListener("touchstart", letGo, { passive: true });
     el.addEventListener("keydown", letGo);
-    return () => { ro.disconnect(); mo.disconnect(); el.removeEventListener("wheel", letGo); el.removeEventListener("touchstart", letGo); el.removeEventListener("keydown", letGo); };
+    return () => {
+      stop();
+      watchPin = stopPinWatch = undefined;
+      cancelAnimationFrame(scrollFrame);
+      cancelAnimationFrame(pinFrame);
+      scrollFrame = pinFrame = 0;
+      el.removeEventListener("pointerdown", grabScrollbar);
+      el.removeEventListener("wheel", letGo);
+      el.removeEventListener("touchstart", letGo);
+      el.removeEventListener("keydown", letGo);
+    };
   });
 
   /** Scroll a long way up → show a floating "jump to bottom" button.
    *  Threshold is "more than one viewport away from the bottom". */
   let scrolledUp = $state(false);
+  let scrollFrame = 0;
   function onMessagesScroll() {
-    if (!messagesEl) return;
-    const dist = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-    scrolledUp = dist > messagesEl.clientHeight * 0.9;
-    clearTimeout(trimTimer);
-    if (dist <= 40 && shownCount > WINDOW_STEP + WINDOW_FIRST) trimTimer = setTimeout(() => void trimOlder(), 1500);
-    // Not while it's still settling at the bottom: the first paint starts at
-    // the top, and loading older messages there pulled the chat up.
-    if (performance.now() >= stickUntil && messagesEl.scrollTop < 600) void showOlder();
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      const el = messagesEl;
+      if (!el) return;
+      const top = el.scrollTop, height = el.clientHeight;
+      const dist = el.scrollHeight - top - height;
+      scrolledUp = dist > height * 0.9;
+      if (performance.now() < stickUntil) return;
+      followsLatest = dist <= NEAR_BOTTOM;
+      clearTimeout(trimTimer);
+      if (followsLatest && shownCount > WINDOW_STEP + WINDOW_FIRST) trimTimer = setTimeout(() => void trimOlder(), 1500);
+      if (!followsLatest && top < 600) void showOlder();
+    });
   }
   function jumpToBottom() {
     if (!messagesEl) return;
@@ -2535,13 +2972,10 @@
   let flowMessages = $derived(roomMessages.some(isComment) ? roomMessages.filter((m) => !isComment(m)) : roomMessages);
   let rows = $derived(computeRows(flowMessages, myUsername, $lang));
 
-  // ---- Windowed rendering: only the newest WINDOW_STEP rows are in the
-  // DOM; scrolling near the top reveals the next page (scroll position
-  // kept). Long chats stay as light as short ones.
-  // A chat opens with the newest WINDOW_FIRST rows (a few screens) — the
-  // first layout is the expensive part of opening a chat in WebKitGTK.
-  const WINDOW_FIRST = 40;
-  const WINDOW_STEP = 80;
+  // Keep history prepends small so a fast scroll doesn't mount a large batch
+  // of bubbles and media in a single frame.
+  const WINDOW_FIRST = IS_ANDROID ? 24 : 40;
+  const WINDOW_STEP = 32;
   let shownCount = $state(WINDOW_FIRST);
   // This chat's own look (chatTheme.ts): CSS variables on <main>.
   let themeFor = $state<string | null>(null);
@@ -2570,12 +3004,13 @@
   });
   let growing = false;
   async function showOlder() {
-    if (growing || !messagesEl || shownCount >= rows.length) return;
+    const el = messagesEl, peer = $activeChat?.id;
+    if (growing || !el || shownCount >= rows.length) return;
     growing = true;
-    const h0 = messagesEl.scrollHeight, top0 = messagesEl.scrollTop;
+    const h0 = el.scrollHeight;
     shownCount += WINDOW_STEP;
     await tick();
-    if (messagesEl) messagesEl.scrollTop = top0 + (messagesEl.scrollHeight - h0);
+    if (el === messagesEl && peer === $activeChat?.id) el.scrollTop += el.scrollHeight - h0;
     growing = false;
   }
   /** Rows pile up while reading back. Once the person rests at the bottom
@@ -2583,13 +3018,13 @@
    *  layout slow on phones. Not while searching or selecting. */
   let trimTimer: ReturnType<typeof setTimeout> | undefined;
   async function trimOlder() {
-    const el = messagesEl;
+    const el = messagesEl, peer = $activeChat?.id;
     if (growing || !el || searchOpen || selecting) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight > 40) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > NEAR_BOTTOM) return;
     growing = true;
-    shownCount = WINDOW_STEP;
+    shownCount = Math.max(WINDOW_FIRST, WINDOW_STEP);
     await tick();
-    el.scrollTop = el.scrollHeight;
+    if (el === messagesEl && peer === $activeChat?.id) el.scrollTop = el.scrollHeight;
     growing = false;
   }
   /** Make sure a row is rendered before scrolling to it. */
@@ -3717,58 +4152,75 @@
     return `${author}:${hashContent(reactionContent(m))}`;
   }
   let quickTarget = $state<{ row: Row; left: number; top: number } | null>(null);
-  let quickIndex = $state(0);
-  let quickWheelUntil = 0;
+  const QUICK_VISIBLE = 5;
+  const QUICK_CELL = 32;
   let quickHideTimer: ReturnType<typeof setTimeout> | undefined;
-  const nearReactions = $derived((allowedReactions ?? quickReactions($reactionPack.items)).slice(0, 10));
+  const nearReactions = $derived([...new Set(allowedReactions ?? quickReactions($reactionPack.items))].slice(0, 10));
+
+  function cancelQuickHide() {
+    clearTimeout(quickHideTimer);
+    quickHideTimer = undefined;
+  }
 
   function clearQuick() {
-    clearTimeout(quickHideTimer);
+    cancelQuickHide();
     quickTarget = null;
-    quickIndex = 0;
-    quickWheelUntil = 0;
   }
 
-  function moveQuick(direction: number) {
-    quickIndex = Math.max(0, Math.min(nearReactions.length - 3, quickIndex + direction));
+  function scrollQuick(node: HTMLElement) {
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || node.scrollWidth <= node.clientWidth) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!delta) return;
+      event.preventDefault();
+      event.stopPropagation();
+      node.scrollLeft += event.deltaMode ? Math.sign(delta) * QUICK_CELL : delta;
+    };
+    node.addEventListener("wheel", wheel, { passive: false });
+    return { destroy: () => node.removeEventListener("wheel", wheel) };
   }
 
-  function wheelQuick(event: WheelEvent) {
-    if (!event.deltaY || event.ctrlKey) return;
+  function focusQuick(event: KeyboardEvent) {
+    const button = event.currentTarget as HTMLButtonElement;
+    const next = event.key === "ArrowLeft" || event.key === "ArrowUp" ? button.previousElementSibling
+      : event.key === "ArrowRight" || event.key === "ArrowDown" ? button.nextElementSibling : null;
+    if (!(next instanceof HTMLButtonElement)) return;
     event.preventDefault();
-    event.stopPropagation();
-    if (performance.now() < quickWheelUntil) return;
-    quickWheelUntil = performance.now() + 85;
-    moveQuick(event.deltaY < 0 ? 1 : -1);
+    next.focus({ preventScroll: true });
+    next.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function hideQuick() {
-    clearTimeout(quickHideTimer);
+    if (!quickTarget || quickHideTimer !== undefined) return;
     quickHideTimer = setTimeout(clearQuick, 160);
   }
 
   function hoverMessage(e: PointerEvent) {
     if (e.pointerType !== "mouse" || IS_MOBILE || e.buttons || selecting || menu.open || !nearReactions.length) return;
+    if (document.documentElement.classList.contains("autoscrolling")) return;
     const target = e.target as Element;
+    if (target.closest(".quick-react")) return;
     const bubble = target.closest<HTMLElement>(".bubble, .circle-wrap, .sticker-wrap");
     const id = bubble?.closest<HTMLElement>("[data-msg-id]")?.dataset.msgId;
     if (!bubble || !id || !messagesEl || !messagesEl.contains(bubble)) {
       if (quickTarget) hideQuick();
       return;
     }
-    clearTimeout(quickHideTimer);
+    cancelQuickHide();
     if (quickTarget?.row.id === id) return;
     const row = shownRows.find((message) => message.id === id);
     if (!row || row.kind.type === "system" || row.kind.type === "date_separator") { clearQuick(); return; }
 
     const rect = bubble.getBoundingClientRect();
     const room = messagesEl.getBoundingClientRect();
-    const width = 8 + Math.min(3, nearReactions.length) * 32;
+    const width = 8 + Math.min(QUICK_VISIBLE, nearReactions.length) * QUICK_CELL;
     const left = Math.max(room.left + 4, Math.min(rect.right - width, room.right - width - 4));
     const top = rect.top - 37 >= room.top ? rect.top - 37 : rect.bottom - 4;
-    quickIndex = 0;
-    quickWheelUntil = 0;
-    quickTarget = { row, left, top: Math.min(top, room.bottom - 38) };
+    quickTarget = {
+      row,
+      left: left - room.left,
+      top: Math.min(top, room.bottom - 38) - room.top + messagesEl.scrollTop,
+    };
   }
   $effect(() => {
     void $activeChat?.id;
@@ -4271,7 +4723,7 @@
         // The whole bar opens the chat / channel / profile info, except
         // the action buttons on the right and other real controls.
         const t = e.target as HTMLElement;
-        if (t.closest(".chat-actions, .back-btn, .verified-btn, .e2ee-btn, a")) return;
+        if (t.closest(".chat-actions, .hm-drop, .back-btn, .verified-btn, .e2ee-btn, a")) return;
         openChatInfo();
       }}
       title={$activeChat.id === "__saved__" ? "" : isGroup ? "Info & settings" : "Profile & privacy"}
@@ -4435,6 +4887,17 @@
           <button class="icon-btn" title={$t("Shared media & files")} onclick={toggleSharedMedia}>{@html icons.info}</button>
         {/if}
       </div>
+      {#if phoneUI && (callMenu || toolsMenu || ttlMenu)}
+        <div class="ttl-wrap hm-drop" role="menu" tabindex="-1" data-motion transition:fade={{ duration: compositedMotionMs(120) }}>
+          {#if ttlMenu}
+            <div class="hm-drop-ttl">{@render ttlPanel($activeChat.id)}</div>
+          {:else}
+            {#each callMenu ? callChoices : toolItems as it (it.id)}
+              <button class="hm-item" class:on={it.on} role="menuitem" onclick={() => { callMenu = false; toolsMenu = false; it.run(); }}><span class="hm-ic">{@html it.icon}</span><span class="hm-tx"><b>{it.label}</b>{#if it.sub}<small>{it.sub}</small>{/if}</span></button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
     </header>
     {#if thread && !lockedNow}
       {@const th = thread}
@@ -4456,20 +4919,6 @@
         onAs={(gid) => { if ($activeChat) setSendAs($activeChat.id, gid); }}
       />
       {/key}
-    {/if}
-    {#if phoneUI && (callMenu || toolsMenu || ttlMenu)}
-      <!-- Phones: the header menus open under the header and push the room
-           tabs and the pinned message down (like the search bar), instead of
-           floating over them; they fold back up when closed. -->
-      <div class="ttl-wrap hm-drop" role="menu" tabindex="-1" transition:slide={{ duration: 170 }}>
-        {#if ttlMenu}
-          <div class="hm-drop-ttl">{@render ttlPanel($activeChat.id)}</div>
-        {:else}
-          {#each callMenu ? callChoices : toolItems as it (it.id)}
-            <button class="hm-item" class:on={it.on} role="menuitem" onclick={() => { callMenu = false; toolsMenu = false; it.run(); }}><span class="hm-ic">{@html it.icon}</span><span class="hm-tx"><b>{it.label}</b>{#if it.sub}<small>{it.sub}</small>{/if}</span></button>
-          {/each}
-        {/if}
-      </div>
     {/if}
     {#if phoneUI && rooms.length > 1 && activeGroup}
       <!-- Phones: every room of the server as tabs under the header (like
@@ -4665,7 +5114,7 @@
       class:selecting
       class:dragging
       bind:this={messagesEl}
-      onscroll={() => { onMessagesScroll(); if (quickTarget) clearQuick(); }}
+      onscroll={(event) => { if (event.target === event.currentTarget) { onMessagesScroll(); if (quickTarget) clearQuick(); } }}
       onpointerover={hoverMessage}
       onpointerleave={hideQuick}
       onpointermove={onMessagesPointerMove}
@@ -4884,7 +5333,7 @@
                   <div class="circle-wrap">
                     {#if url}
                       <!-- svelte-ignore a11y_media_has_caption -->
-                      <video class="circle-vid" use:streamSrc={url} loop playsinline autoplay={$power.videos} muted
+                      <video class="circle-vid" use:observeCircle={url} loop playsinline preload="metadata" muted
                         onclick={(e) => circleTap(e.currentTarget as HTMLVideoElement)}
                         onended={(e) => circleDone(e.currentTarget as HTMLVideoElement)}
                         title={$t("Tap: play with sound / pause")}></video>
@@ -5217,32 +5666,31 @@
           </div>
         {/if}
       {/each}
-    </div>
-    </div>
 
     {#if quickTarget && !menu.open && nearReactions.length}
       {@const target = quickTarget}
+      {@const playback = calm() ? "never" : "hover"}
       <div class="quick-react" role="group" aria-label={$t("Reactions")}
         style:left="{target.left}px" style:top="{target.top}px"
-        onwheel={wheelQuick}
-        onpointerenter={() => clearTimeout(quickHideTimer)} onpointerleave={hideQuick}
-        onfocusin={() => clearTimeout(quickHideTimer)} onfocusout={(event) => {
+        onpointerenter={cancelQuickHide} onpointerleave={hideQuick}
+        onfocusin={cancelQuickHide} onfocusout={(event) => {
           if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) hideQuick();
         }}>
-        {#each nearReactions.slice(quickIndex, quickIndex + 3) as reaction, index (index)}
-          {@const emoji = parseReaction(reaction).emoji}
-          <button aria-label={$t("React with {emoji}", { emoji })} title={emoji}
-            onkeydown={(event) => {
-              if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-              event.preventDefault();
-              moveQuick(event.key === "ArrowUp" ? 1 : -1);
-            }}
-            onclick={() => { reactTo(target.row, reaction); clearQuick(); }}>
-            {#key reaction}<EmojiArt token={reaction} play="hover" />{/key}
-          </button>
-        {/each}
+        {#key target.row.id}
+          <div class="quick-reaction-scroll" style:width="{Math.min(QUICK_VISIBLE, nearReactions.length) * QUICK_CELL}px" use:scrollQuick>
+            {#each nearReactions as reaction (reaction)}
+              {@const emoji = parseReaction(reaction).emoji}
+              <button aria-label={$t("React with {emoji}", { emoji })} title={emoji} onkeydown={focusQuick}
+                onclick={() => { reactTo(target.row, reaction); clearQuick(); }}>
+                <EmojiArt token={reaction} play={playback} />
+              </button>
+            {/each}
+          </div>
+        {/key}
       </div>
     {/if}
+    </div>
+    </div>
 
     {#if scrolledUp}
       <button class="jump-btn" style:bottom="{jumpBottom}px" onclick={jumpToBottom} title={$t("Jump to latest")} aria-label={$t("Scroll to bottom")}>
@@ -5290,7 +5738,7 @@
               onpointerdown={(e) => startReactionPreview(e, r)} onpointermove={moveReactionPreview}
               onpointerup={stopReactionPreview} onpointercancel={stopReactionPreview} onpointerleave={stopReactionPreview}
               title={`React ${parseReaction(r).emoji}`}>
-              {#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play={reactAll ? "hover" : "auto"} />{:else}{r}{/if}
+              {#if ru}<AnimatedMedia emoji lazy src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="hover" />{:else}{r}{/if}
             </button>
           {/each}
           </div>
@@ -5544,7 +5992,7 @@
       {/if}
       <!-- Attach popup (Media / Article / Poll) -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="attach-wrap" onmousedown={(e) => e.stopPropagation()}>
+      <div class="attach-wrap" onpointerenter={(e) => { if (e.pointerType === "mouse" && liveChat) attachHover(true); }} onpointerleave={() => attachHover(false)} onmousedown={(e) => e.stopPropagation()}>
         {#if attachMenuOpen}
           {#if phoneUI}
             <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
@@ -5562,11 +6010,15 @@
                   <button class="ap-close" onclick={closeSheet} aria-label={$t("Close")}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
                   </button>
-                  <button class="ap-album" class:open={albumMenu} disabled={albums.length < 2} onclick={() => (albumMenu = !albumMenu)}>
+                  {#if attachmentMedia}
+                  <button class="ap-album" class:open={albumMenu} disabled={gallery.state !== "ok"} onclick={toggleAlbums}>
                     <span>{albumName(album)}</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
                   </button>
                   {#if gallerySel.length}<span class="ap-count">{$t("{n} selected", { n: gallerySel.length })}</span>{/if}
+                  {:else}
+                    <span class="ap-section-title">{attachSectionLabel(attachSection)}</span>
+                  {/if}
                 </div>
               </div>
               {#if albumMenu}
@@ -5582,8 +6034,9 @@
                   {/each}
                 </div>
               {/if}
-              {#if !(IS_MOBILE && $attachDock)}<div class="ap-inline">{@render attachActions()}</div>{/if}
-              <div class="ap-gallery" onscroll={(e) => { if (!sheetFull && !sheetDrag && (e.currentTarget as HTMLElement).scrollTop > 24) sheetFull = true; }}>
+              {#if attachmentMedia}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="ap-gallery" bind:this={galleryEl} ontouchstart={gallerySwipeStart} ontouchend={gallerySwipeEnd} ontouchcancel={() => (galleryStart = null)}>
                 <button class="ap-tile ap-pick ap-cam" class:live={!!camPeek} onclick={() => void shoot()}>
                   {#if camPeek}<video class="ap-cam-live" muted playsinline use:camVideo={camPeek}></video>{/if}
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-3l-2-3H9L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/><circle cx="12" cy="13" r="3.6"/></svg>
@@ -5613,20 +6066,118 @@
                     </button>
                   </div>
                 {/each}
+                {#if gallery.state === "ok" && gallery.items.length === galleryLimit && galleryLimit < 120}
+                  <button class="ap-load" disabled={galleryBusy} onclick={() => { galleryLimit += 24; void galleryLoad(); }}>{$t("Load more")}</button>
+                {/if}
+              </div>
+              {:else if attachSection === "file"}
+                <div class="ap-section">
+                  {#if androidFiles}
+                    <button class="ap-section-action" disabled={pickingStorage} onclick={() => browseAttachmentStorage("primary")}>
+                      {@render attachIcon("file")}{$t("Internal storage")}
+                    </button>
+                    {#each attachmentVolumes.filter((volume) => !volume.primary) as volume (volume.id)}
+                      <button class="ap-file-row" disabled={pickingStorage} onclick={() => browseAttachmentStorage(volume.id)}>
+                        {@render attachIcon("file")}<span>{volume.label}</span>
+                      </button>
+                    {/each}
+                  {/if}
+                  <button class="ap-file-row" disabled={pickingStorage} onclick={() => browseAttachmentStorage()}>
+                    {@html icons.attach}{$t("Browse device files")}
+                  </button>
+                  {#if recentAttachFiles.length}
+                    <div class="ap-editor">
+                      <label>{$t("Files from this chat")}<input type="search" bind:value={attachmentFileQuery} placeholder={$t("Search")} /></label>
+                    </div>
+                    {#each filteredAttachFiles as file (file.path)}
+                      <button class="ap-file-row" onclick={() => pickRecentFile(file.path)}>{@render attachIcon("document")}<span>{file.name}</span></button>
+                    {:else}
+                      <p>{$t("Nothing found")}</p>
+                    {/each}
+                  {/if}
+                </div>
+              {:else if attachSection === "poll"}
+                <div class="ap-section ap-poll">
+                  {#if canSendKind(activeGroup, myUsername, "poll")}
+                    <PollComposer inline onclose={closeSheet} />
+                  {:else}
+                    <p>{$t("Only admins can create polls here")}</p>
+                  {/if}
+                </div>
+              {:else if (attachSection === "event" || attachSection === "checklist") && $activeChat}
+                <div class="ap-section ap-poll">
+                  {#key attachSection}
+                    <PlannerComposer embedded={{ kind: attachSection === "event" ? "event" : "tasks", chat: $activeChat.id }} onclose={closeSheet} />
+                  {/key}
+                </div>
+              {:else if attachSection === "sealed" && $activeChat}
+                <div class="ap-section ap-poll"><CapsuleComposer embeddedPeer={$activeChat.id} onclose={closeSheet} /></div>
+              {:else if attachSection === "article" && $activeChat}
+                <div class="ap-section ap-poll">
+                  {#await import("./ArticleComposer.svelte") then { default: ArticleEditor }}
+                    <ArticleEditor embedded={{ peerId: $activeChat.id }} onclose={closeSheet} />
+                  {:catch}
+                    <button class="ap-section-action" onclick={() => runAttach("article")}>{$t("Write an article")}</button>
+                  {/await}
+                </div>
+              {:else if attachSection === "document" || attachSection === "board"}
+                {@const kind = attachSection}
+                <div class="ap-section">
+                  <form class="ap-editor" onsubmit={(e) => { e.preventDefault(); void sendWorkspaceAttachment(kind); }}>
+                    {#if kind === "document"}
+                      <label>{$t("Title")}<input bind:value={documentDraft.title} required maxlength={120} /></label>
+                      <label>{$t("Document")}<textarea bind:value={documentDraft.body} rows={8} maxlength={20000}></textarea></label>
+                    {:else}
+                      <label>{$t("Title")}<input bind:value={boardDraft.title} required maxlength={120} /></label>
+                      {#each ["To do", "Doing", "Done"] as placeholder, i (i)}
+                        <label>{$t("Column {n}", { n: i + 1 })}<input bind:value={boardDraft.columns[i]} placeholder={$t(placeholder)} maxlength={60} /></label>
+                      {/each}
+                      <label>{$t("One card per line")}<textarea bind:value={boardDraft.cards} rows={4}></textarea></label>
+                    {/if}
+                    <button type="submit" class="ap-section-action" disabled={attachmentSending}>{$t("Send")}</button>
+                  </form>
+                </div>
+              {:else if attachSection === "music"}
+                <div class="ap-section">
+                  <button class="ap-section-action" disabled={pickingStorage} onclick={() => browseAttachmentStorage("", true)}>
+                    {@render attachIcon("music")}{$t("Audio files on this device")}
+                  </button>
+                  {#if $musicOn}
+                    <button class="ap-file-row" onclick={() => runAttach("music")}>{$t("Open music library")}</button>
+                    <form class="ap-editor" onsubmit={(e) => { e.preventDefault(); void findAttachmentMusic(); }}>
+                    <label>{$t("Search music")}<input type="search" bind:value={attachmentMusicQuery} required /></label>
+                    {#if $musicSources.length > 1}
+                      <label>{$t("Source")}<select bind:value={attachmentMusicSource}>
+                        {#each $musicSources as source (source)}<option value={source}>{$t(source === "own" ? "Your library" : "Server")}</option>{/each}
+                      </select></label>
+                    {/if}
+                    <button type="submit" class="ap-section-action" disabled={attachmentMusicBusy || !$musicSources.length}>{$t("Search")}</button>
+                  </form>
+                  {#if attachmentMusicSearched && !attachmentSongs.length}<p>{$t("Nothing found")}</p>{/if}
+                  {#each attachmentSongs as song (song.src + ":" + song.id + ":" + (song.nd ?? ""))}
+                    <button class="ap-file-row" disabled={attachmentSending} onclick={() => sendAttachmentMusic(song)}>
+                      {@render attachIcon("music")}<span>{song.title}{song.artist ? ` · ${song.artist}` : ""}</span>
+                    </button>
+                  {/each}
+                  {/if}
+                </div>
+              {:else}
+                <div class="ap-section">
+                  <button class="ap-section-action" onclick={() => openAttachSection(attachSection)}>{$t("Open")} · {attachSectionLabel(attachSection)}</button>
+                </div>
+              {/if}
+              <div class="ap-bottom">
+                {#if attachmentMedia && gallerySel.length}{@render galBar()}{/if}
+                <div class="ap-dock" class:floating={IS_MOBILE && $attachDock}>{@render attachActions()}</div>
               </div>
             {:else}
               {@render attachActions()}
             {/if}
           </div>
-          {#if phoneUI && IS_MOBILE && $attachDock}
-            <!-- Phones: the actions as a floating tab bar, the send button above it. -->
-            <div class="ap-dock" class:closing={sheetClosing} class:low={sheetAbove && !sheetFull} class:dragging={!!sheetDrag} style:--dy={`${sheetDy}px`} style:--cmp-h="{cmpH}px">{@render attachActions()}</div>
-          {/if}
-          {#if phoneUI && gallerySel.length}{@render galBar()}{/if}
         {/if}
         {#snippet galBar()}
           <!-- Picked in the gallery: a caption and the send button, like Telegram. -->
-          <div class="ap-capbar" class:closing={sheetClosing} class:docked={IS_MOBILE && $attachDock}>
+          <div class="ap-capbar">
             <input class="ap-cap" placeholder={$t("Add a caption…")} bind:value={galCap} onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void gallerySend(); } }} />
             <button class="ap-go" onclick={gallerySend} aria-label={$t("Send {n}", { n: gallerySel.length })} title={$t("Send {n}", { n: gallerySel.length })}>
               {@html icons.send}<span class="ap-go-n">{gallerySel.length}</span>
@@ -5654,29 +6205,31 @@
             {@const avail = ATTACH_ITEMS.filter((it) => attachAvailable(it.id) && !$attachHidden.includes(it.id))}
             {@const front = $attachFront.map((id) => avail.find((it) => it.id === id)).filter((it) => !!it)}
             {@const rest = avail.filter((it) => !$attachFront.includes(it.id))}
-            <div class="ap-items">
+            <div class="ap-items" data-hscroll={phoneUI ? "" : undefined} use:attachCarousel>
+            {#each (phoneUI ? [-1, 0, 1] : [0]) as copy (copy)}
             {#each (attachMore ? [...front, ...rest] : front) as it (it.id)}
-              <button class="ap-item" onclick={() => runAttach(it.id)}>{@render attachIcon(it.id)}<span>{$t(it.label)}</span></button>
+              <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item" data-section={it.id} style:--ap-color={phoneUI ? $settings.customColors?.[attachColorKey(it.id)] : undefined} onclick={(e) => phoneUI ? attachTab(e, it.id) : runAttach(it.id)}>{@render attachIcon(it.id)}<span>{$t(it.label)}</span></button>
             {/each}
             {#each $attachBots as b (b.bot)}
                 <!-- A bot's mini app (added from its chat), like Telegram's attachment-menu bots. -->
-                <button class="ap-item ap-bot" title={"@" + b.bot} onclick={() => { attachMenuOpen = false; openMiniApp({ bot: b.bot, url: b.url, from: "menu" }); }}>
+                <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item ap-bot" data-section={`bot:${b.bot}`} title={"@" + b.bot} onclick={(e) => phoneUI ? attachTab(e, `bot:${b.bot}`) : openAttachSection(`bot:${b.bot}`)}>
                   <span class="ap-bot-ava" style:background-image={$avatars[b.bot] ? `url("${$avatars[b.bot]}")` : undefined}>{$avatars[b.bot] ? "" : (b.title || b.bot).charAt(0).toUpperCase()}</span>
                   <span>{b.title || b.bot}</span>
                 </button>
             {/each}
             {#each $pluginButtons as pb (pb.plugin + ":" + pb.id)}
                 <!-- A plugin's own item (aqua.button, lib/plugins.ts). -->
-                <button class="ap-item" title={"🧩 " + pb.plugin} onclick={() => { attachMenuOpen = false; if ($activeChat) pressPluginButton(pb, $activeChat.id); }}>
+                <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item" data-section={`plugin:${pb.plugin}:${pb.id}`} title={"🧩 " + pb.plugin} onclick={(e) => phoneUI ? attachTab(e, `plugin:${pb.plugin}:${pb.id}`) : openAttachSection(`plugin:${pb.plugin}:${pb.id}`)}>
                   <span class="ap-emoji">{pb.icon}</span><span>{pb.label}</span>
                 </button>
             {/each}
             {#if rest.length && !attachMore}
-              <button class="ap-item more" onclick={() => (attachMore = true)}>
+              <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item more" onclick={() => (attachMore = true)}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
                 <span>{$t("More")} · {rest.length}</span>
               </button>
             {/if}
+            {/each}
             </div>
         {/snippet}
         <button
@@ -5685,7 +6238,7 @@
           class:disabled={!liveChat}
           class:open={attachMenuOpen}
           title={$t(liveChat ? "Attach — media, article, poll" : "Start a real chat first")}
-          onclick={() => liveChat && (attachMenuOpen = !attachMenuOpen)}
+          onclick={() => liveChat && toggleAttachmentSheet()}
         >{@html icons.attach}</button>
       </div>
       <div class="input-wrap">
@@ -6000,7 +6553,13 @@
   .bot-menu-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bot-menu-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
   .ttl-wrap { position: relative; display: inline-flex; }
-  .hm-drop { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--bg-list); flex-shrink: 0; overflow: hidden; }
+  .chat-header:has(.hm-drop) { z-index: 6; }
+  .ttl-wrap.hm-drop {
+    position: absolute; inset: calc(100% + 6px) 0 auto; display: flex; flex-direction: column; gap: 2px;
+    max-height: 55dvh; overflow-y: auto; padding: 6px 8px; border: 1px solid var(--border);
+    border-radius: calc(14px * var(--rk, 1));
+    background: linear-gradient(var(--bg-surface), var(--bg-surface)), var(--bg-shell);
+  }
   .hm-drop .hm-item { padding: 10px; }
   .hm-drop-ttl { padding: 6px 6px 4px; }
   .hm-pop { width: 270px; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
@@ -6264,6 +6823,7 @@
     z-index: 1;
     min-height: 0;
     overscroll-behavior: contain;
+    overflow-anchor: none; /* History prepends restore the position explicitly. */
   }
   /* isolate: the wallpaper / messages z-order stays inside this box, so the
      composer's popups (attach menu, mentions…) still draw above the messages. */
@@ -6282,8 +6842,8 @@
        hide them. */
     :global(html:is(:not(.glass), .wk-lowfx)) .active-chat.phone > :global(:is(.rec-bar, .room-tabs, .rkb, .channel-locked, .not-live-banner, .sb-reacts, .noshare-bar, .pin-bar, .mp)[data-gf]) { background-color: var(--bg-list); }
     :global(html.glass) .hm-drop {
-      margin: 0 8px 6px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent); border-radius: calc(18px * var(--rk, 1));
-      background: var(--bg-surface, #12151d); box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
+      border-color: color-mix(in srgb, var(--fg) 16%, transparent); border-radius: calc(18px * var(--rk, 1));
+      box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
     }
     :global(html.glass) .chat-header, :global(html.glass) .composer {
       margin: 6px 8px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
@@ -6308,10 +6868,6 @@
     :global(html.glass.panels-square) .chat-header, :global(html.glass.panels-square) .composer { border-radius: calc(8px * var(--rk, 1)); }
     :global(html.panels-square) .input-wrap { border-radius: calc(6px * var(--rk, 1)); }
     :global(html.panels-square) .send-btn { border-radius: calc(8px * var(--rk, 1)); }
-    :global(html.glass) .ap-dock .ap-items {
-      background: color-mix(in srgb, var(--bg-surface-2, #1a1e29) var(--glass-a, 62%), transparent);
-      backdrop-filter: blur(var(--glass-blur, 20px)) saturate(1.6); -webkit-backdrop-filter: blur(var(--glass-blur, 20px)) saturate(1.6);
-    }
   }
   .chat-wall {
     position: absolute; inset: 0; z-index: 0; pointer-events: none;
@@ -6662,7 +7218,7 @@
   }
   .msg.out .sticker-meta { color: var(--accent); opacity: 0.85; }
   .gif-still { position: relative; }
-  .react-tabs { flex: 1 0 100%; display: flex; gap: 4px; overflow-x: auto; padding: 0 0 6px; scrollbar-width: none; }
+  .react-tabs { flex: 1 1 0; min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
   .react-tabs button {
     flex: 0 0 auto; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--fg-muted);
@@ -6768,6 +7324,10 @@
     background-size: 200% 100%;
     animation: shimmer 1.4s linear infinite;
     display: grid; place-items: center;
+  }
+  :global(html.wk-lowfx) :is(.circle-placeholder, .sticker-placeholder, .media-placeholder) {
+    animation: none;
+    background: var(--bg-input);
   }
   .picked-preview { position: fixed; inset: 0; z-index: 280; display: flex; flex-direction: column; align-items: center; background: var(--bg-shell); padding: var(--sat, 0px) 0 var(--sab, 0px); }
   .picked-preview header { align-self: stretch; display: flex; justify-content: space-between; padding: 8px; }
@@ -6937,34 +7497,25 @@
   .ap-scrim.closing { opacity: 0; }
   /* Text typed: the field under the sheet stays usable. */
   .ap-scrim.above { bottom: var(--cmp-h, 0px); }
-  /* Low above the field: its own height (not the full sheet pushed down —
-     that would lie behind the field). */
-  .attach-pop.sheet.above { bottom: var(--cmp-h, 0px); height: var(--h-half); transform: translateY(var(--dy, 0px)); }
-  .attach-pop.sheet.above .ap-gallery { padding-bottom: 8px; }
   @keyframes ap-fade { from { opacity: 0; } }
-  /* The sheet is always full height; the half-open state is a transform, so
-     opening, dragging and closing never re-lay out the grid. */
   .attach-pop.sheet {
-    --h-full: calc(100dvh - 28px - var(--sat, env(safe-area-inset-top, 0px)));
-    /* Low: the grab bar and title + about 2.5 rows of photos. */
-    --h-half: min(calc(64px + (100vw - 12px) / 3 * 2.5), 60dvh);
-    --rest: calc(var(--h-full) - var(--h-half));
-    position: fixed; left: 0; right: 0; bottom: 0; top: auto; z-index: 71;
-    height: var(--h-full); min-width: 0; padding: 0;
+    --sheet-bottom: var(--kb, 0px);
+    --h-full: max(0px, calc(100dvh - 16px - var(--sat, env(safe-area-inset-top, 0px)) - var(--sheet-bottom)));
+    --h-half: min(clamp(220px, var(--kb-last, 38dvh), 54dvh), var(--h-full));
+    --sheet-height: var(--h-half);
+    position: fixed; left: 0; right: 0; bottom: var(--sheet-bottom); top: auto; z-index: 71;
+    height: clamp(min(120px, var(--h-full)), calc(var(--sheet-height) - var(--dy, 0px)), var(--h-full));
+    min-width: 0; padding: 0;
     border-radius: 26px 26px 0 0; border-left: none; border-right: none; border-bottom: none;
     display: flex; flex-direction: column; overflow: hidden;
-    /* Frosted glass always (see-through menus make it lighter still). */
-    background: color-mix(in srgb, var(--bg-shell) 84%, transparent);
-    backdrop-filter: blur(26px) saturate(1.5); -webkit-backdrop-filter: blur(26px) saturate(1.5);
-    transform: translateY(calc(var(--rest) + var(--dy, 0px)));
-    transition: transform .42s cubic-bezier(.22,1,.36,1);
-    animation: ap-up .42s cubic-bezier(.22,1,.36,1);
-    will-change: transform;
-    touch-action: pan-y;
+    background: var(--bg-shell);
+    transition: height var(--motion-screen) var(--ease-out), bottom var(--motion-screen) var(--ease-out), transform var(--motion-quick) var(--ease-out);
+    animation: ap-up var(--motion-screen) var(--ease-out);
   }
-  .attach-pop.sheet.full { transform: translateY(var(--dy, 0px)); }
+  .attach-pop.sheet.above { --sheet-bottom: calc(var(--cmp-h, 0px) + var(--kb, 0px)); }
+  .attach-pop.sheet.full { --sheet-height: var(--h-full); }
   .attach-pop.sheet.dragging { transition: none; }
-  .attach-pop.sheet.closing { transform: translateY(100%); transition: transform .26s cubic-bezier(.4,0,1,1); }
+  .attach-pop.sheet.closing { transform: translateY(calc(100% + var(--sheet-bottom))); }
   @keyframes ap-up { from { transform: translateY(100%); } }
   .ap-head { flex-shrink: 0; touch-action: none; cursor: grab; }
   .ap-grab { width: 40px; height: 4px; border-radius: 2px; background: var(--border-strong); margin: 8px auto 4px; }
@@ -6995,9 +7546,25 @@
   /* Square tiles. The rows are sized by the tiles (max-content): with "auto"
      rows a too-short container squeezed them into overlapping strips. */
   .ap-gallery { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); justify-items: stretch;
-    grid-auto-rows: max-content; gap: 3px; padding: 0 3px calc(92px + var(--sab, env(safe-area-inset-bottom, 0px)) + var(--rest)); align-content: start; }
-  .ap-dock.low ~ .ap-capbar { bottom: calc(10px + var(--sab, env(safe-area-inset-bottom, 0px))); }
-  .attach-pop.sheet.full .ap-gallery { padding-bottom: calc(92px + var(--sab, env(safe-area-inset-bottom, 0px))); }
+    grid-auto-rows: max-content; gap: 3px; padding: 0 3px 4px; align-content: start; touch-action: pan-y; }
+  .ap-section { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px 12px; overscroll-behavior: contain; }
+  .ap-editor { display: grid; gap: 12px; }
+  .ap-editor label { display: grid; gap: 4px; font-size: 13px; color: var(--fg-muted); }
+  .ap-editor :is(input, textarea, select) {
+    min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg-surface); color: var(--fg); font: inherit; font-size: 16px;
+  }
+  .ap-section.ap-poll { padding: 0; }
+  .ap-section-title { flex: 1; text-align: center; font-weight: 650; }
+  .ap-section-action, .ap-file-row, .ap-load {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px;
+    padding: 6px 10px; border: 0; border-radius: 9px; cursor: pointer;
+    background: var(--bg-surface); color: var(--fg); text-align: left; font: inherit;
+  }
+  .ap-section-action { color: var(--accent); }
+  .ap-file-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ap-section :global(svg) { width: 18px; height: 18px; flex-shrink: 0; }
+  .ap-load { grid-column: 1 / -1; justify-content: center; }
   .ap-tile { position: relative; aspect-ratio: 1 / 1; width: 100%; height: auto; min-height: 0; min-width: 0; box-sizing: border-box; display: block; border: none; padding: 0; overflow: hidden; background: var(--bg-surface-2); color: var(--fg-muted); border-radius: calc(4px * var(--rk, 1)); }
   .ap-tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .22s cubic-bezier(.22,1,.36,1), border-radius .22s ease; }
   .ap-tile.on img { transform: scale(.86); border-radius: calc(8px * var(--rk, 1)); }
@@ -7014,13 +7581,13 @@
     display: grid; place-items: center; font-size: 12.5px; font-weight: 800; color: #06070c; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
   .ap-tile.on .ap-check { background: var(--accent); border-color: var(--accent); }
   .ap-dur { position: absolute; left: 6px; bottom: 6px; font-size: 11px; font-weight: 700; color: #fff; background: rgba(0,0,0,.5); padding: 1px 6px; border-radius: calc(8px * var(--rk, 1)); }
-  .ap-capbar { position: fixed; left: 10px; right: 10px; bottom: calc(10px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 73; display: flex; align-items: center; gap: 8px;
-    padding: 5px 5px 5px 16px; border-radius: calc(24px * var(--rk, 1)); border: 1px solid var(--border-strong);
-    background: color-mix(in srgb, var(--bg-surface-2) 82%, transparent); backdrop-filter: blur(20px) saturate(1.6); -webkit-backdrop-filter: blur(20px) saturate(1.6);
-    box-shadow: 0 14px 34px -14px rgba(0,0,0,.8); animation: ap-cap-in .28s cubic-bezier(.22,1,.36,1); transition: opacity .2s ease, transform .2s ease; }
-  .ap-capbar.docked { bottom: calc(84px + var(--sab, env(safe-area-inset-bottom, 0px))); }
-  .ap-capbar.closing { opacity: 0; transform: translateY(20px); }
-  @keyframes ap-cap-in { from { opacity: 0; transform: translateY(16px) scale(.97); } }
+  .ap-bottom { flex: none; padding: 4px 0 var(--sab, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); }
+  .sheet.above .ap-bottom, :global(html.kb-open) .ap-bottom { padding-bottom: 4px; }
+  .ap-capbar {
+    display: flex; align-items: center; gap: 8px; margin: 0 10px 4px;
+    padding: 4px 5px 4px 14px; border-radius: calc(24px * var(--rk, 1));
+    border: 1px solid var(--border-strong); background: var(--bg-surface-2);
+  }
   .ap-cap { flex: 1; min-width: 0; height: 40px; border: none; outline: none; background: transparent; color: var(--fg); font: 15px var(--font-ui, inherit); }
   .ap-cap::placeholder { color: var(--fg-dim); }
   .ap-go { position: relative; width: 42px; height: 42px; flex-shrink: 0; border: none; border-radius: 50%; display: grid; place-items: center; color: #06070c;
@@ -7029,37 +7596,36 @@
   .ap-go :global(svg) { width: 20px; height: 20px; margin-left: 2px; }
   .ap-go-n { position: absolute; top: -5px; right: -5px; min-width: 19px; height: 19px; padding: 0 5px; box-sizing: border-box; border-radius: 10px;
     background: var(--bg-shell); color: var(--accent); border: 1.5px solid var(--accent); font: 800 11px/16px var(--font-ui, inherit); text-align: center; }
-  /* Floating bar switched off: the actions sit in the sheet, under the gallery. */
-  .ap-inline { border-bottom: 1px solid var(--border); padding: 4px 4px 8px; flex-shrink: 0; }
-  .ap-inline .ap-items { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-  .ap-inline .ap-item { flex-direction: column; justify-content: center; gap: 4px; padding: 8px 2px; min-width: 0; font-size: 11.5px; text-align: center; border-radius: calc(14px * var(--rk, 1)); }
-  .ap-inline .ap-item > span:last-child { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ap-inline .ap-item :global(svg) { width: 22px; height: 22px; }
-  .ap-bot-ava { width: 26px; height: 26px; border-radius: var(--ava-r, 50%); background: var(--accent-soft) center/cover; color: var(--accent);
+  .ap-bot-ava { width: 24px; height: 24px; border-radius: var(--ava-r, 50%); background: var(--accent-soft) center/cover; color: var(--accent);
     display: grid; place-items: center; font-weight: 800; font-size: 13px; }
-  .ap-dock { position: fixed; left: 12px; right: 12px; bottom: calc(12px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 72;
-    animation: ap-dock-in .42s cubic-bezier(.22,1,.36,1); transition: transform .26s cubic-bezier(.4,0,1,1), opacity .26s ease; }
-  /* Sheet low: the actions float right on top of it (Telegram); full: at the bottom. */
-  .ap-dock { --h-half: min(calc(64px + (100vw - 12px) / 3 * 2.5), 60dvh); transition: bottom .42s cubic-bezier(.22,1,.36,1), transform .26s cubic-bezier(.4,0,1,1), opacity .26s ease; }
-  .ap-dock.low { bottom: calc(var(--cmp-h, 0px) + var(--h-half) + 8px); transform: translateY(max(0px, var(--dy, 0px))); }
-  .ap-dock.low.dragging { transition: none; }
-  .ap-dock.closing { transform: translateY(140%); opacity: 0; }
-  .ap-dock.low.closing { transform: translateY(calc(var(--h-half) + 140%)); }
-  @keyframes ap-dock-in { from { transform: translateY(140%); } }
-  .ap-dock .ap-items {
-    display: flex; gap: 0; overflow-x: auto; scrollbar-width: none; padding: 5px; border-radius: calc(26px * var(--rk, 1));
-    background: color-mix(in srgb, var(--bg-surface-2) 62%, transparent); border: 1px solid var(--border-strong);
-    backdrop-filter: blur(20px) saturate(1.6); -webkit-backdrop-filter: blur(20px) saturate(1.6); box-shadow: 0 14px 34px -14px rgba(0,0,0,.8);
-    overscroll-behavior-x: contain;
+  :global(html.phone) .ap-scrim { animation: aq-fade var(--motion-quick) var(--ease-out); transition: opacity var(--motion-quick) var(--ease-out); }
+  :global(html.phone) .ap-albums { animation: aq-rise var(--motion-screen) var(--ease-out); }
+  .ap-dock { margin: 0 8px 4px; }
+  .ap-dock.floating {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface-2);
+    border-radius: calc(24px * var(--rk, 1));
   }
+  .ap-dock .ap-items {
+    --slot: clamp(72px, 23vw, 92px);
+    position: relative; display: flex; overflow: auto hidden; scrollbar-width: none;
+    overscroll-behavior-x: contain; scroll-snap-type: x mandatory;
+    touch-action: pan-x; padding-block: 3px; border-radius: inherit;
+  }
+  .ap-dock .ap-items::before, .ap-dock .ap-items::after { content: ""; flex: 0 0 calc((100% - var(--slot)) / 2); }
   .ap-dock .ap-items::-webkit-scrollbar { display: none; }
-  /* Evenly across the bar (they were packed to the left, names cut). */
-  .ap-dock .ap-items { justify-content: space-between; }
-  .ap-dock .ap-item { flex: 1 0 62px; width: auto; min-width: 62px; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 2px; border-radius: calc(20px * var(--rk, 1)); font-size: 10.5px; text-align: center; }
+  .ap-dock .ap-item {
+    flex: 0 0 var(--slot); min-width: 0; min-height: 44px; width: auto;
+    flex-direction: column; justify-content: center; gap: 2px; padding: 5px 2px;
+    border-radius: calc(19px * var(--rk, 1)); font-size: 10.5px; text-align: center;
+    scroll-snap-align: center; color: var(--ap-color, var(--fg));
+  }
   .ap-dock .ap-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   .ap-dock .ap-item :global(svg) { width: 21px; height: 21px; }
-  .ap-dock .ap-item:hover { background: transparent; color: inherit; }
-  .ap-dock .ap-item:active { background: var(--accent-soft); color: var(--accent); }
+  .ap-dock .ap-item:global([data-centered]), .ap-dock .ap-item:active {
+    color: var(--ap-color, var(--accent));
+    background: color-mix(in srgb, currentColor 14%, transparent);
+  }
   .ap-item {
     display: flex; align-items: center; gap: 10px; width: 100%;
     padding: 9px 12px; border: none; background: transparent;
@@ -7262,25 +7828,28 @@
   .ctx-menu {
     position: fixed;
     z-index: 120;
-    width: 236px;
+    width: min(254px, calc(100vw - 24px));
     display: flex; flex-direction: column; gap: 8px;
     animation: ctx-in 0.1s ease-out;
   }
   .ctx-menu.touch { width: min(320px, calc(100vw - 24px)); }
   .quick-react {
-    position: fixed; z-index: 25; display: flex; padding: 3px;
+    position: absolute; z-index: 25; display: flex; padding: 3px;
     background: var(--bg-surface-2); border: 1px solid var(--border-strong);
     border-radius: 999px; box-shadow: 0 4px 14px #0004;
     animation: quick-in 160ms var(--ease-out);
   }
+  .quick-reaction-scroll { display: flex; overflow: auto hidden; overscroll-behavior: contain; scrollbar-width: none; }
+  .quick-reaction-scroll::-webkit-scrollbar { display: none; }
   .quick-react button {
-    display: grid; place-items: center; width: 32px; height: 30px; padding: 4px;
+    display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 30px; padding: 4px;
     border: 0; background: transparent; color: var(--fg); border-radius: 50%;
     cursor: pointer; font-size: 19px; transition: background-color 150ms ease, transform 170ms var(--ease-out);
   }
   .quick-react button:hover, .quick-react button:focus-visible { background: var(--bg-hover); transform: scale(1.08); }
   .quick-react button > :global(span) { animation: quick-in 140ms var(--ease-out); }
   :global(html.wk-lowfx) .quick-react, :global(html.wk-lowfx) .quick-react button > :global(span) { animation: none; }
+  :global(html.phone.wk-lowfx) .quick-react { animation: aq-rise var(--motion-quick) var(--ease-out); }
   @keyframes quick-in { from { opacity: 0; transform: translateY(3px); } }
   .ctx-card, .ctx-reactions {
     background: color-mix(in srgb, var(--bg-surface-2) 94%, transparent);
@@ -7307,12 +7876,11 @@
   .ctx-menu.touch :global(.ctx-item) { min-height: 50px; font-size: 16px; }
   /* Compact: one small plate — the reaction strip on top as wide as it, a
      hairline, then short text lines (no icons). */
-  .ctx-menu.compact { width: 212px; gap: 0; }
+  .ctx-menu.compact { width: min(244px, calc(100vw - 24px)); gap: 0; }
   .ctx-menu.compact.touch { width: min(320px, calc(100vw - 24px)); }
   .ctx-menu.compact .ctx-reactions { border-radius: calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)) 0 0; border-bottom: none; box-shadow: none; padding: 4px 6px; }
   .ctx-menu.compact .ctx-reactions.expanded { border-radius: calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)) 0 0; }
   .ctx-menu.compact .ctx-card { border-radius: 0 0 calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)); padding: 3px 0 5px; }
-  .ctx-menu.compact .ctx-emoji { width: 38px; height: 38px; font-size: 26px; }
   .ctx-menu.compact :global(.ci-ic) { display: none; }
   .ctx-menu.compact :global(.ctx-item) { min-height: 31px; padding: 0 14px; gap: 0; font-size: 13.5px; font-weight: 600; }
   .ctx-menu.compact.touch :global(.ctx-item) { min-height: 40px; font-size: 15px; }
@@ -7363,17 +7931,23 @@
     display: flex; gap: 2px; padding: 6px 8px; align-items: center;
     min-width: 0; border-radius: calc(26px * var(--rk, 1));
   }
-  .ctx-reaction-scroll { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; }
+  .ctx-reaction-scroll { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; scroll-snap-type: x proximity; }
   .ctx-reaction-scroll::-webkit-scrollbar { display: none; }
   .ctx-emoji {
-    flex-shrink: 0; width: 42px; height: 42px; border: none; background: transparent;
-    border-radius: 50%; font-size: 30px; cursor: pointer; line-height: 1;
+    flex-shrink: 0; width: 32px; height: 32px; border: none; background: transparent;
+    border-radius: 8px; font-size: 22px; cursor: pointer; line-height: 1; padding: 0; display: grid; place-items: center;
+    transition: background-color var(--motion-quick) var(--ease-out);
   }
-  .ctx-emoji:hover { background: var(--bg-hover); transform: scale(1.15); }
-  .ctx-emoji.pack { padding: 2px; }
+  .ctx-emoji:hover { background: var(--bg-hover); }
+  .ctx-emoji.pack > :global(.am) { width: 24px; height: 24px; max-width: 100%; }
+  .ctx-reaction-scroll > .ctx-emoji { flex-basis: calc((100% - 8px) / 5); width: auto; min-width: 0; scroll-snap-align: start; }
   .ctx-emoji.more { font-size: 18px; color: var(--fg-muted); font-weight: 700; }
   .ctx-reactions.expanded { flex-wrap: wrap; border-radius: calc(16px * var(--rk, 1)); }
-  .ctx-reaction-scroll.expanded { flex-wrap: wrap; max-height: min(32vh, 260px); overflow-y: auto; overflow-x: hidden; align-content: flex-start; }
+  .ctx-reactions.expanded > .more { order: 1; }
+  .ctx-reaction-scroll.expanded {
+    order: 2; flex: 1 0 100%; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); grid-auto-rows: 32px;
+    max-height: min(26vh, 134px); overflow-y: auto; overflow-x: hidden; align-content: start; scroll-snap-type: none;
+  }
   .reaction-preview { position: fixed; z-index: 150; width: 96px; height: 96px; display: grid; place-items: center; pointer-events: none; background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: calc(20px * var(--rk, 1)); box-shadow: 0 8px 24px #0006; font-size: 68px; }
   .reaction-preview :global(.am) { width: 80px; height: 80px; }
   .rc-media { width: 18px; height: 18px; display: inline-block; vertical-align: middle; }
@@ -7915,6 +8489,7 @@
   }
   .send-btn:hover { background: var(--bg-hover); }
   .send-btn.ready { color: var(--accent); animation: send-pop .22s cubic-bezier(.2,.9,.3,1.4); }
+  :global(html.phone) .send-btn.ready { animation: aq-reveal var(--motion-quick) var(--ease-out); }
   .send-btn.ready:hover { background: var(--accent-soft); transform: translateX(1px); }
   @keyframes send-pop { from { transform: scale(.5) rotate(-25deg); opacity: 0; } }
   .send-btn :global(svg) { width: 22px; height: 22px; }

@@ -6,8 +6,9 @@
  * on a field, or with a chat open are left alone.
  */
 import { get } from "svelte/store";
-import { activeTab, activeId, type NavTab } from "./stores";
+import { activeTab, type NavTab } from "./stores";
 import { folders, activeFolder } from "./folders";
+import { settings } from "./theme";
 
 const TABS: NavTab[] = ["chats", "files", "contacts"];
 
@@ -17,11 +18,15 @@ export const fromEdge = (x: number) => x < 24 || x > window.innerWidth - 24;
 
 export function startTabSwipe(): () => void {
   if (!/android|iphone|ipad/i.test(navigator.userAgent) && !matchMedia("(pointer: coarse)").matches) return () => {};
+  const desktop = matchMedia("(min-width: 721px)");
   let start: { x: number; y: number; t: number } | null = null;
-  const skip = (el: Element | null) =>
-    !!el?.closest("input, textarea, [contenteditable], .folder-strip, [data-hscroll], [role=dialog], .main-pane, .rail, .settings-open");
+  const skip = (el: Element | null) => {
+    const strip = el?.closest<HTMLElement>(".folder-strip");
+    if (strip && strip.scrollWidth > strip.clientWidth + 1) return true;
+    return !!el?.closest("input, textarea, [contenteditable], .search-tabs, [data-hscroll], [role=dialog], .main-pane, .rail, .settings-open");
+  };
   const down = (e: TouchEvent) => {
-    if (e.touches.length !== 1 || get(activeId) || matchMedia("(min-width: 721px)").matches) { start = null; return; }
+    if (e.touches.length !== 1 || document.body.classList.contains("chat-open") || desktop.matches) { start = null; return; }
     const tg = e.target as Element | null;
     if (fromEdge(e.touches[0].clientX) || skip(tg) || document.body.classList.contains("settings-open")) { start = null; return; }
     start = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: performance.now() };
@@ -29,17 +34,20 @@ export function startTabSwipe(): () => void {
   const up = (e: TouchEvent) => {
     if (!start) return;
     const p = e.changedTouches[0];
+    if (!p || e.touches.length) { start = null; return; }
     const dx = p.clientX - start.x, dy = p.clientY - start.y, dt = performance.now() - start.t;
     start = null;
-    if (Math.abs(dx) < 70 || Math.abs(dx) < Math.abs(dy) * 1.8 || dt > 700) return;
+    if (Math.abs(dx) < 48 || Math.abs(dx) < Math.abs(dy) * 1.35 || dt > 900) return;
     const dir = dx < 0 ? 1 : -1;
     const tab = get(activeTab);
     const fl = get(folders);
     if (tab === "chats" && fl.length) {
-      const ids = ["all", ...fl.map((f) => f.id)];
+      const ids = fl.map((f) => f.id);
+      if (!get(settings).hideAllTab) ids.unshift("all");
       const i = ids.indexOf(get(activeFolder));
-      const j = i + dir;
-      if (j >= 0 && j < ids.length) { activeFolder.set(ids[j]); return; }
+      const j = Math.max(0, i) + dir;
+      if (j >= 0 && j < ids.length) activeFolder.set(ids[j]);
+      return;
     }
     const t = TABS.indexOf(tab === "calls" ? "contacts" : tab);
     const k = t + dir;

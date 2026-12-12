@@ -24,6 +24,8 @@
   import { onMount } from "svelte";
   import { IS_MOBILE } from "../platform";
   import { flip } from "svelte/animate";
+  import { cubicIn } from "svelte/easing";
+  import { compositedMotionMs } from "../motion";
   import { profile, updateProfile, type Profile } from "../profile";
   import { contacts, saveContact, getContact } from "../contacts";
   import { info, chats, selectChat } from "../stores";
@@ -139,7 +141,7 @@
   function makeFavourite(g: string) { if (draft) draft = { ...draft, games: [g, ...(draft.games ?? []).filter((x) => x !== g)] }; }
   let showAllGames = $state(false);
   // Each opening starts with the top 8 again (owner).
-  $effect(() => { void activeUsername; void $profileState; showAllGames = false; });
+  $effect(() => { void activeUsername; showAllGames = false; });
   // ---- Favourite games: hold a poster and drag it to change the order (the
   // first one is the favourite). Mouse: drag at once; touch: hold first, so
   // scrolling the editor still works. ----
@@ -340,7 +342,18 @@
   // Draft state for the editor.
   let draft = $state<Profile | null>(null);
   let editing = $state(false);
-  let activeUsername = $derived($profileState ?? "");
+  let displayedUsername = $state("");
+  $effect.pre(() => { if ($profileState) displayedUsername = $profileState; });
+  let activeUsername = $derived($profileState ?? displayedUsername);
+  function profileExit(_node: HTMLElement) {
+    const duration = matchMedia("(max-width: 720px)").matches ? compositedMotionMs(160) : 0;
+    return {
+      duration,
+      easing: cubicIn,
+      css: (visible: number, closed: number) =>
+        `transform: translateX(${closed * 30}px); opacity: ${visible}`,
+    };
+  }
   let isMe = $derived(activeUsername === "__me__");
   // My star: given or taken while I'm connected — show it now.
   $effect(() => { if (isMe) void refreshMyStar(); });
@@ -620,8 +633,9 @@
   // Refresh the peer's public card whenever their profile opens.
   $effect(() => {
     const u = $profileState;
+    if (!u) return;
     privPage = false;
-    if (u && u !== "__me__") void refreshPeer(u, true);
+    if (u !== "__me__") void refreshPeer(u, true);
   });
 
   // ---- Privacy for this one person (Telegram X) ----
@@ -740,6 +754,8 @@
 {#if $profileState && view}
   <div
     class="backdrop"
+    out:profileExit
+    onoutroend={() => { if (!$profileState) displayedUsername = ""; }}
     role="button"
     tabindex="-1"
     aria-label={$t("Close profile")}
@@ -1569,7 +1585,7 @@
   /* Phones: the profile is a page of its own — the whole screen, no ×
      (Back closes it), like Telegram. */
   @media (max-width: 720px) {
-    .backdrop { padding: 0 !important; place-items: stretch; }
+    .backdrop { padding: 0 !important; place-items: stretch; background: transparent; backdrop-filter: none; }
     .sheet, .sheet.wide, .sheet.ed { width: 100% !important; max-width: none !important; height: 100% !important; max-height: none !important;
       border-radius: 0; border: none; padding-top: var(--sat, env(safe-area-inset-top, 0px)); padding-bottom: var(--sab, env(safe-area-inset-bottom, 0px)); }
     .close { display: none; }

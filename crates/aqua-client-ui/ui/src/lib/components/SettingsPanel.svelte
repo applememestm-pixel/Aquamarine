@@ -31,7 +31,7 @@
   import { setStoriesOff } from "../storyFeed";
   import { plugins, pluginsOn, installPlugin, removePlugin, togglePlugin, EXAMPLE_PLUGIN, PLUGIN_CATS, pluginCategory, type PluginCat } from "../plugins";
   import { musicStatus, refreshMusic, openMusic } from "../music";
-  import { ATTACH_ITEMS, attachFront, attachHidden, attachDock, attachBots, toggleAttachFront, toggleAttachHidden, moveAttach, toggleAttachBot, resetAttachMenu } from "../attachMenu";
+  import { ATTACH_ITEMS, attachColorKey, attachFront, attachHidden, attachDock, attachFullscreen, attachBots, toggleAttachFront, toggleAttachHidden, moveAttach, toggleAttachBot, resetAttachMenu } from "../attachMenu";
   import { chatLocks } from "../chatLocks";
   import { askSetLock, askRemoveLock, askChangeLock } from "../chatLockUi";
   /** The appearance preview opened full screen (every kind of message). */
@@ -152,7 +152,19 @@
   // Computer-only sections never show on a phone (and nothing phone-only on a PC).
   const shown = (x: Item) => !((x.id === "shortcuts" || x.id === "window") && IS_MOBILE);
   // Plugins: their own panel at the very bottom, under everything else.
-  const BASIC_GROUPS = GROUPS.map((g) => g.filter((x) => !ADVANCED.has(x.id) && !HIDDEN.has(x.id))).filter((g) => g.length);
+  const SETTINGS_GROUPS = [
+    { label: "Profile and privacy", ids: ["devices", "privacy", "backups"] },
+    { label: "Chats and calls", ids: ["notifications", "behaviour", "stickers", "voice", "storage"] },
+    { label: "Appearance and language", ids: ["appearance", "language"] },
+    { label: "Account and services", ids: ["account", "updates", "nearby", "about"] },
+  ].map((group) => ({
+    label: group.label,
+    items: group.ids.flatMap((id) => GROUPS.flat().filter((item) => item.id === id)),
+  }));
+  const BASIC_GROUPS = GROUPS.map((items, i) => ({
+    label: ["Profile and privacy", "App preferences", "Account and services"][i],
+    items: items.filter((item) => !ADVANCED.has(item.id) && !HIDDEN.has(item.id)),
+  }));
   const PLUGINS_ITEM = GROUPS.flat().find((x) => x.id === "plugins")!;
   const ADVANCED_ITEMS = GROUPS.flat().filter((x) => ADVANCED.has(x.id) && x.id !== "plugins");
   const SECTIONS = GROUPS.flat().filter((x) => x.id !== "profile" && x.id !== "shortcuts") as (Item & { id: Sec })[];
@@ -424,6 +436,13 @@
   function clearColors() {
     settings.update((s) => ({ ...s, customColors: {} }));
     showToast(tr("Custom colours cleared"));
+  }
+  function resetColor(key: string) {
+    settings.update((s) => {
+      const customColors = { ...s.customColors };
+      delete customColors[key];
+      return { ...s, customColors };
+    });
   }
   const COLOR_GROUPS = ["Accent", "Surfaces", "Text"] as const;
 
@@ -1189,14 +1208,23 @@
             <span class="me-ava" style:background={`linear-gradient(135deg, ${$profile.banner_a}, ${$profile.banner_b})`}>
               {#if $profile.avatar_url}<img src={$profile.avatar_url} alt="" />{:else}{($profile.display_name !== "You" ? $profile.display_name : $info?.username ?? "?").charAt(0).toUpperCase()}{/if}
             </span>
-            <!-- Phones: a camera on the avatar, like Telegram (opens the profile to change it). -->
-            <span class="me-cam phone-only" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></span>
             <span class="me-text">
               <span class="me-name">{$profile.display_name !== "You" ? $profile.display_name : ($info?.username ?? "")}</span>
-              <span class="me-sub">{$profile.phone && !$settings.hidePhone ? `${$profile.phone} • ` : ""}@{$info?.username ?? "—"}</span>
+              <span class="me-sub">{!IS_MOBILE && $profile.phone && !$settings.hidePhone ? `${$profile.phone} • ` : ""}@{$info?.username ?? "—"}</span>
               <span class="me-online" class:off={!$info?.connected}>{$info?.connected ? ($myOnline === "invisible" ? "invisible" : $myOnline === "dnd" ? "do not disturb" : $myOnline) : "offline"}</span>
             </span>
           </button>
+          {#if IS_MOBILE && !navQuery.trim()}
+            <div class="profile-details">
+              {#if $profile.phone && !$settings.hidePhone}
+                <button onclick={() => closeThen(() => openProfile())}><small>{$t("Phone number")}</small><span>{$profile.phone}</span></button>
+              {/if}
+              {#if $profile.birthday}
+                <button onclick={() => closeThen(() => openProfile())}><small>{$t("Birthday")}</small><span>{$profile.birthday}</span></button>
+              {/if}
+              <button onclick={() => closeThen(() => openProfile())}><small>{$t("Bio")}</small><span>{$profile.about || $t("Edit profile")}</span></button>
+            </div>
+          {/if}
           <label class="nav-search" class:open={phoneSearch || !!navQuery}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
             <input placeholder={$t("Search settings")} bind:value={navQuery} bind:this={navSearchEl} />
@@ -1223,9 +1251,12 @@
               {#if !navHits.length && !deepHits.length}<div class="nav-none">{$t("Nothing found")}</div>{/if}
             </div>
           {:else}
-          {#each BASIC_GROUPS as g, gi (gi)}
-            <div class="nav-group">
-              {#each g.filter(shown) as it (it.id)}{@render navItem(it)}{/each}
+          {#each (IS_MOBILE ? SETTINGS_GROUPS : BASIC_GROUPS) as g (g.label)}
+            <div class="nav-section">
+              <h3 class="nav-caption">{$t(g.label)}</h3>
+              <div class="nav-group">
+                {#each g.items.filter(shown) as it (it.id)}{@render navItem(it)}{/each}
+              </div>
             </div>
           {/each}
           <div class="nav-group">
@@ -1516,6 +1547,10 @@
       <div class="ap-split">
       <div class="ap-controls" use:accordion>
       <section class="group">
+        <div class="label">ACE</div>
+        <button class="mini-btn" onclick={openTheme}>{$t("Open a theme file…")}</button>
+      </section>
+      <section class="group">
         <div class="label">{$t("Themes")}</div>
         <div class="themes">
           <button class="theme-card" class:active={!$settings.themePreset} onclick={() => pickTheme("")}>
@@ -1764,6 +1799,22 @@
         </div>
         <div class="foot-note">{$t("Shown in the title bar, the sidebar and the taskbar. On Wayland the taskbar uses the installed icon.")}</div>
       </section>
+      <div class="ap-div" id="ap-dock"><span>{$t("Attachment bar colours")}</span></div>
+      <section class="group">
+        <div class="label">{$t("Attachment bar colours")}</div>
+        <div class="te-colors">
+          {#each ATTACH_ITEMS as { id, label } (id)}
+            {@const key = attachColorKey(id)}
+            <div class="te-color">
+              <ColorInput value={colorValue(key, "#00E5C7", "#008575")} oninput={(v) => setColor(key, v)} size={28} title={$t(label)} />
+              <span class="te-name">{$t(label)}</span>
+              {#if $settings.customColors?.[key]}
+                <button class="mini-btn" onclick={() => resetColor(key)} aria-label={`${$t("Reset")} · ${$t(label)}`}>{$t("Reset")}</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </section>
       <div class="ap-div" id="ap-theme"><span>{$t("Theme editor")}</span></div>
       <section class="group">
         <div class="label">{$t("Theme editor")}</div>
@@ -1986,16 +2037,20 @@
               <button class="am-btn" disabled={i === 0} onclick={() => moveAttach(it.id, -1)} aria-label={$t("Move up")}>↑</button>
               <button class="am-btn" disabled={i === $attachFront.length - 1} onclick={() => moveAttach(it.id, 1)} aria-label={$t("Move down")}>↓</button>
             {/if}
-            <button class="am-btn" onclick={() => toggleAttachHidden(it.id)} title={$t(hid ? "Show" : "Hide")} aria-label={$t(hid ? "Show" : "Hide")}>
+            <button class="am-btn" onclick={() => toggleAttachHidden(it.id)} title={$t(hid ? "Show" : "Hide")} aria-pressed={!hid} aria-label={`${$t(hid ? "Show" : "Hide")} · ${$t(it.label)}`}>
               {#if hid}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A9.8 9.8 0 0 1 12 5c5 0 9 4.5 10 7-.4 1-1.2 2.3-2.4 3.5M6.2 6.2C4.3 7.5 2.9 9.4 2 12c1 2.5 5 7 10 7 1.7 0 3.3-.5 4.6-1.3"/></svg>
               {:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12c1-2.5 5-7 10-7s9 4.5 10 7c-1 2.5-5 7-10 7S3 14.5 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>{/if}
             </button>
-            <button class="switch-btn" onclick={() => toggleAttachFront(it.id)} aria-label={$t("Right away")}><span class="switch" class:on={front}></span></button>
+            <button class="switch-btn" onclick={() => toggleAttachFront(it.id)} disabled={hid} aria-pressed={front} aria-label={$t("Right away")}><span class="switch" class:on={front}></span></button>
           </div>
         {/each}
         {#if IS_MOBILE}
+          <button class="toggle-row" aria-pressed={$attachFullscreen} onclick={() => attachFullscreen.update((v) => !v)}>
+            <div class="tr-text"><div class="tr-title">{$t("Open attachments full screen")}</div></div>
+            <span class="switch" class:on={$attachFullscreen}></span>
+          </button>
           <button class="toggle-row" onclick={() => attachDock.update((v) => !v)}>
-            <div class="tr-text"><div class="tr-title">{$t("Floating action bar")}</div><div class="tr-sub">{$t("On phones the actions float at the bottom; off — they sit in the sheet under the gallery")}</div></div>
+            <div class="tr-text"><div class="tr-title">{$t("Floating action bar")}</div><div class="tr-sub">{$t("Show the attachment shortcuts in a rounded bar")}</div></div>
             <span class="switch" class:on={$attachDock}></span>
           </button>
         {/if}
@@ -3071,6 +3126,8 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     overflow: hidden;
     animation: slide-up 0.22s ease-out;
   }
+  :global(html.phone.wk-lowfx) .backdrop { animation: aq-fade var(--motion-quick) var(--ease-out); }
+  :global(html.phone.wk-lowfx) .sheet { animation: aq-reveal var(--motion-screen) var(--ease-out); }
   .layout { flex: 1; display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
   /* Telegram-mobile look: a profile card, then grouped rounded lists of
      rows with coloured icon tiles and chevrons. */
@@ -3140,21 +3197,20 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .tg-pill button svg { width: 21px; height: 21px; }
   .tg-pill button[aria-pressed="true"] { color: var(--accent); }
   :global(html.phone) .nav-search:not(.open) { display: none; }
-  :global(html.phone) .me-card { position: relative; flex-direction: column; align-items: center; text-align: center; gap: 6px; padding: 4px 12px 14px;
-    background: transparent; margin-top: -40px; overflow: visible; }
-  :global(html.phone) .me-card:hover, :global(html.phone) .me-card:active { background: transparent; }
-  .me-banner { position: absolute; inset: -60px -12px 30% -12px; z-index: 0; background-size: cover; background-position: center; opacity: .35; pointer-events: none;
-    -webkit-mask-image: linear-gradient(180deg, #000 30%, transparent); mask-image: linear-gradient(180deg, #000 30%, transparent); }
+  :global(html.phone) .me-card { position: relative; gap: 12px; padding: 14px 16px; overflow: hidden; text-align: left; }
+  .me-banner { position: absolute; inset: 0; background-size: cover; background-position: center; opacity: .2; pointer-events: none; }
   :global(html:not(.phone)) .me-banner { display: none; }
-  :global(html.phone) .me-card > :not(.me-banner) { position: relative; z-index: 1; }
-  :global(html.phone) .me-card .me-ava { width: 108px; height: 108px; font-size: 40px; box-shadow: 0 12px 34px -14px rgba(0,0,0,.8); }
-  .me-cam { position: absolute !important; top: 78px; left: calc(50% + 24px); width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; align-items: center; justify-content: center;
-    background: var(--accent); color: #06070c; border: 3px solid var(--bg-shell); }
-  .me-cam svg { width: 17px; height: 17px; }
-  :global(html.phone) .me-card .me-text { align-items: center; margin-top: 4px; }
-  :global(html.phone) .me-card .me-name { font-size: 26px; font-weight: 700; }
-  :global(html.phone) .me-card .me-sub { font-size: 14.5px; color: var(--fg-dim); }
-  :global(html.phone) .me-card .me-online { display: none; }
+  :global(html.phone) .me-card > :not(.me-banner) { position: relative; }
+  :global(html.phone) .me-card .me-ava { width: 60px; height: 60px; font-size: 24px; }
+  :global(html.phone) .me-card .me-name { font-size: 19px; font-weight: 700; }
+  .profile-details { background: var(--bg-surface); overflow: hidden; border-radius: calc(12px * var(--rk, 1)); }
+  .profile-details button { display: grid; gap: 3px; padding: 10px 16px; width: 100%; color: var(--fg); background: transparent; border: 0; text-align: left; font: inherit; }
+  .profile-details button + button { border-top: 1px solid var(--border); }
+  .profile-details small { color: var(--fg-muted); font-size: 12px; }
+  .profile-details span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  :global(html.phone) .nav-item { min-height: 50px; }
+  :global(html.phone) .nav-item + .nav-item { border-top: 1px solid var(--border); }
+  :global(html.phone) .nav-item .tile { color: var(--accent); background: var(--accent-soft) !important; }
   :global(html.phone) .nav-sub { display: block; }
   :global(html.phone) .nav-lbl { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .me-ava {
@@ -3169,6 +3225,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .me-online.off { color: var(--fg-dim); }
   .warn-note { color: #ffb454; }
   .pass-code { display: block; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; word-break: break-all; user-select: all; margin-bottom: 6px; }
+  .nav-caption { margin: 4px 10px 6px; color: var(--fg-muted); font-size: 12px; font-weight: 650; }
   .nav-group { background: var(--bg-surface); border-radius: calc(14px * var(--rk, 1)); overflow: hidden; }
   .adv-toggle .nav-lbl { display: flex; flex-direction: column; gap: 1px; }
   .adv-sub { font-size: 11.5px; color: var(--fg-dim); font-weight: 400; }
@@ -3268,6 +3325,9 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     .phone-only { display: flex; }
     .sheet:not(.detail) .content { display: none; }
     .sheet.detail .nav { display: none; }
+    :global(html.phone.wk-lowfx) :is(.sheet.detail .content, .sheet:not(.detail) .nav) {
+      animation: aq-reveal var(--motion-quick) var(--ease-out);
+    }
     .sheet .foot { display: none; }
     .head { padding: 10px 12px; gap: 6px; }
     .head h2 { font-size: 17px; }
@@ -3373,8 +3433,8 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .pv-note { text-align: center; font-size: 11.5px; color: var(--fg-dim); }
   @media (max-width: 1080px) {
     .ap-split { grid-template-columns: 1fr; padding-right: 0; }
-    .ap-preview { order: -1; top: 56px; z-index: 1; margin: 10px 16px 0; padding-bottom: 6px; background: var(--bg-shell); }
-    .pv-card { height: min(380px, 52dvh); }
+    .ap-preview { order: -1; position: static; margin: 10px 16px 0; padding-bottom: 6px; }
+    .pv-card { height: min(260px, 39dvh); }
     .pv-note { display: none; }
   }
   .ap-controls :global(.acc.open > :nth-child(2)) { animation: sec-in 160ms var(--ease-out); }
