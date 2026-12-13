@@ -150,14 +150,18 @@ export function fmtSize(n: number | null | undefined): string {
  * local video / audio file is swapped for its loopback streaming URL first.
  * A `#t=…` fragment is kept.
  */
-export function streamSrc(node: HTMLMediaElement, url: string) {
+export function streamSrc(node: HTMLMediaElement, url: string, onSource?: () => void) {
   let cur = "";
   const apply = (u: string) => {
     cur = u;
     const hash = u.indexOf("#");
     const base = hash >= 0 ? u.slice(0, hash) : u;
     const frag = hash >= 0 ? u.slice(hash) : "";
-    void streamable(base).then((s) => { if (cur === u) node.src = s + frag; }).catch((e) => console.warn("[aqua-media]", String(e)));
+    void streamable(base).then((s) => {
+      if (cur !== u) return;
+      node.src = s + frag;
+      onSource?.();
+    }).catch((e) => console.warn("[aqua-media]", String(e)));
   };
   apply(url);
   return { update: apply, destroy() { cur = ""; } };

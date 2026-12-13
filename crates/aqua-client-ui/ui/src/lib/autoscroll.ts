@@ -5,61 +5,74 @@
  * ends on release; a click toggles it on until the next click or Esc.
  * WebKitGTK has none of its own, and WebView2's was blocked by us.
  */
-function scrollableAt(el: Element | null): HTMLElement | null {
+function scrollableAt(el: Element | null) {
   for (let n = el as HTMLElement | null; n && n !== document.body; n = n.parentElement) {
     const cs = getComputedStyle(n);
-    if (/(auto|scroll)/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 2) return n;
+    const x = /^(auto|scroll)$/.test(cs.overflowX) && n.scrollWidth > n.clientWidth + 2;
+    const y = /^(auto|scroll)$/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 2;
+    if (x || y) return { element: n, x, y };
   }
   return null;
 }
 
-export function startAutoscroll(): () => void {
-  let target: HTMLElement | null = null;
-  let ax = 0, ay = 0, mx = 0, my = 0, t0 = 0, raf = 0, moved = false;
-  let marker: HTMLDivElement | null = null;
-  let lastDir = "";
+const DEAD_ZONE = 12;
+const MAX_SPEED = 5200;
+function speed(distance: number): number {
+  const travel = Math.max(0, Math.abs(distance) - DEAD_ZONE);
+  return Math.sign(distance) * Math.min(MAX_SPEED, Math.pow(travel, 1.25) * 24);
+}
 
-  const stop = () => {
-    target = null;
+export function startAutoscroll(): () => void {
+  let target: ReturnType<typeof scrollableAt> = null;
+  let ax = 0, ay = 0, t0 = 0, moved = false;
+  let raf = 0, lastFrame = 0, vx = 0, vy = 0;
+  let direction = 0;
+  const root = document.documentElement.classList;
+
+  const cancelFrame = () => {
     cancelAnimationFrame(raf);
-    marker?.remove(); marker = null;
-    document.documentElement.classList.remove("autoscrolling", "as-up", "as-down");
-    lastDir = "";
+    raf = lastFrame = 0;
   };
-  const frame = () => {
+  const stop = () => {
     if (!target) return;
-    const dy = my - ay, dx = mx - ax;
-    const f = (d: number) => (Math.abs(d) < 12 ? 0 : Math.sign(d) * Math.pow(Math.abs(d) - 12, 1.25) / 6);
-    target.scrollTop += f(dy);
-    if (target.scrollWidth > target.clientWidth) target.scrollLeft += f(dx);
-    const dir = Math.abs(dy) < 12 ? "" : dy > 0 ? "down" : "up";
-    if (dir !== lastDir) {
-      lastDir = dir;
-      const r = document.documentElement.classList;
-      r.toggle("as-up", dir === "up");
-      r.toggle("as-down", dir === "down");
-    }
+    target = null;
+    cancelFrame();
+    vx = vy = direction = 0;
+    root.remove("autoscrolling", "as-up", "as-down");
+  };
+  const frame = (now: number) => {
+    if (!target?.element.isConnected) { stop(); return; }
+    // Don't jump to catch up after a slow frame or while history is being laid out.
+    const seconds = (lastFrame ? Math.min(20, now - lastFrame) : 1000 / 60) / 1000;
+    lastFrame = now;
+    target.element.scrollBy({ left: vx * seconds, top: vy * seconds, behavior: "instant" });
     raf = requestAnimationFrame(frame);
   };
   const down = (e: MouseEvent) => {
-    if (target) { e.preventDefault(); stop(); return; }
+    if (target) { e.preventDefault(); e.stopPropagation(); stop(); return; }
     if (e.button !== 1) return;
-    const t = e.target as HTMLElement;
-    if (t.closest("input, textarea, [contenteditable], a, video, audio")) return;
+    const t = e.target instanceof Element ? e.target : null;
+    if (!t || t.closest("input, textarea, [contenteditable], a, video, audio")) return;
+    e.preventDefault();
     const sc = scrollableAt(t);
     if (!sc) return;
-    e.preventDefault();
-    target = sc; ax = mx = e.clientX; ay = my = e.clientY; t0 = performance.now(); moved = false;
-    marker = document.createElement("div");
-    marker.className = "aq-autoscroll";
-    marker.style.left = `${ax}px`; marker.style.top = `${ay}px`;
-    document.body.appendChild(marker);
-    document.documentElement.classList.add("autoscrolling");
-    raf = requestAnimationFrame(frame);
+    target = sc; ax = e.clientX; ay = e.clientY; t0 = performance.now(); moved = false;
+    root.add("autoscrolling");
   };
   const move = (e: MouseEvent) => {
-    mx = e.clientX; my = e.clientY;
-    if (target && Math.hypot(mx - ax, my - ay) > 14) moved = true;
+    if (!target) return;
+    const dx = e.clientX - ax, dy = e.clientY - ay;
+    vx = target.x ? speed(dx) : 0;
+    vy = target.y ? speed(dy) : 0;
+    if (vx || vy) moved = true;
+    const next = Math.sign(vy);
+    if (direction !== next) {
+      direction = next;
+      root.toggle("as-up", direction < 0);
+      root.toggle("as-down", direction > 0);
+    }
+    if (!vx && !vy) cancelFrame();
+    else if (!raf) raf = requestAnimationFrame(frame);
   };
   const up = (e: MouseEvent) => {
     // Held and dragged → release ends it; a quick click keeps it on.
@@ -75,6 +88,7 @@ export function startAutoscroll(): () => void {
   document.addEventListener("keydown", key, true);
   document.addEventListener("wheel", wheel, { passive: true, capture: true });
   document.addEventListener("auxclick", aux);
+  window.addEventListener("blur", stop);
   return () => {
     stop();
     document.removeEventListener("mousedown", down, true);
@@ -83,5 +97,6 @@ export function startAutoscroll(): () => void {
     document.removeEventListener("keydown", key, true);
     document.removeEventListener("wheel", wheel, true);
     document.removeEventListener("auxclick", aux);
+    window.removeEventListener("blur", stop);
   };
 }

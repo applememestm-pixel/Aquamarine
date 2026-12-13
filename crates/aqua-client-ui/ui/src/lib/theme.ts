@@ -522,9 +522,9 @@ function apply(s: Settings) {
 
   // --- Custom colour overrides (theme editor) win over everything. ---
   const custom = s.customColors ?? {};
-  for (const { key } of EDITABLE_COLORS) {
-    const v = custom[key];
-    if (v) root.style.setProperty(key, v);
+  for (const key of [...EDITABLE_COLORS.map(({ key }) => key), "--bg-surface", "--bg-surface-2", "--border", "--border-strong", "--bg-active"]) {
+    const value = custom[key];
+    if (value) root.style.setProperty(key, value);
   }
   // If the accent was customised, keep the soft/glow halos in step so
   // hovers and shadows match the new colour instead of the old teal.

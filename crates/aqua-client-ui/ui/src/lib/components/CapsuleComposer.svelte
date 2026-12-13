@@ -13,6 +13,9 @@
   import { showToast } from "./Toast.svelte";
   import MonthGrid from "./MonthGrid.svelte";
 
+  let { embeddedPeer, onclose }: { embeddedPeer?: string; onclose?: () => void } = $props();
+  const recipient = $derived(embeddedPeer ?? $capsuleComposer);
+
   let text = $state("");
   let hint = $state("");
   let kind = $state<"date" | "inactive">("date");
@@ -23,11 +26,11 @@
   let grace = $state(48);
   let busy = $state(false);
 
-  $effect(() => { if ($capsuleComposer) { text = ""; hint = ""; kind = "date"; date = new Date(Date.now() + 365 * 86_400_000); days = 30; grace = 48; } });
-  const close = () => capsuleComposer.set(null);
+  $effect(() => { if (recipient) { text = ""; hint = ""; kind = "date"; date = new Date(Date.now() + 365 * 86_400_000); days = 30; grace = 48; } });
+  const close = () => { if (embeddedPeer) onclose?.(); else capsuleComposer.set(null); };
 
   async function send() {
-    const peer = $capsuleComposer;
+    const peer = recipient;
     if (!peer || busy) return;
     if (!text.trim()) { showToast(tr("Write the message first")); return; }
     const at = new Date(date.getFullYear(), date.getMonth(), date.getDate(), hh, mi).getTime();
@@ -46,11 +49,19 @@
   }
 </script>
 
-{#if $capsuleComposer}
+{#if embeddedPeer}
+  <div class="cc-inline">{@render fields()}</div>
+{:else if $capsuleComposer}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="cc-veil" onclick={(e) => { if (e.target === e.currentTarget) close(); }}>
     <div class="cc" role="dialog" aria-modal="true" aria-label={$t("Sealed message")}>
       <header class="cc-head"><b>✉️ {$t("Sealed message")}</b><button data-x class="cc-x" onclick={close} aria-label={$t("Close")}>✕</button></header>
+      {@render fields()}
+    </div>
+  </div>
+{/if}
+
+{#snippet fields()}
       <div class="cc-body">
         <p class="cc-note">{$t("It reaches them now but stays sealed until the condition is met. The text is encrypted here; the server keeps only the key and gives it to them when the time comes — neither can read it alone before.")}</p>
         <textarea rows="5" placeholder={$t("Your message…")} bind:value={text} maxlength="20000"></textarea>
@@ -83,11 +94,10 @@
         <button class="cc-btn ghost" onclick={close}>{$t("Cancel")}</button>
         <button class="cc-btn" onclick={send} disabled={busy}>{busy ? "…" : $t("Seal and send")}</button>
       </footer>
-    </div>
-  </div>
-{/if}
+{/snippet}
 
 <style>
+  .cc-inline .cc-body { overflow: visible; }
   .cc-veil { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; background: rgba(4, 6, 12, 0.5); }
   .cc { width: min(520px, calc(100vw - 20px)); max-height: calc(100dvh - 24px); display: flex; flex-direction: column; background: var(--bg-shell); border: 1px solid var(--border-strong); border-radius: calc(18px * var(--rk, 1)); overflow: hidden; animation: cc-pop 0.18s cubic-bezier(.2,.9,.3,1.12); }
   @keyframes cc-pop { from { opacity: 0; transform: translateY(12px) scale(0.97); } }

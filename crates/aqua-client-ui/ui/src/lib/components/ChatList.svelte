@@ -22,8 +22,8 @@
   import { chatStatus, presenceNow } from "../presence";
   import { unsupportedKind } from "../compat";
   import { t, tr, lang } from "../i18n";
-  import { scale as scaleIn } from "svelte/transition";
-  import { calm, motionMs } from "../motion";
+  import { fade, fly, scale as scaleIn } from "svelte/transition";
+  import { calm, compositedMotionMs, motionMs } from "../motion";
   import { cubicOut } from "svelte/easing";
   import { avatars, peerCards, clans } from "../people";
   import ClanTag from "./ClanTag.svelte";
@@ -54,6 +54,11 @@
   $effect(() => { if (plusMenuOpen) return onBack(() => (plusMenuOpen = false)); });
   /** Phones: the pencil at the bottom (Telegram) unfolds into what to make. */
   let fabOpen = $state(false);
+  let fabLow = $state(false);
+  function toggleFab() {
+    if (!fabOpen) fabLow = document.documentElement.classList.contains("dock-hidden");
+    fabOpen = !fabOpen;
+  }
   /** "My story" tapped with none up: camera or gallery. */
   let storyAdd = $state(false);
   /** A tap on the story ring itself: it's a shadow outside the avatar, which
@@ -339,6 +344,12 @@
     }
     return out;
   });
+  const pinBoundary = $derived.by(() => {
+    if ($search.trim() || showArchive || showRequests || !$pinnedChats.length) return -1;
+    const pins = new Set($pinnedChats);
+    const firstUnpinned = entries.findIndex(({ c }) => !pins.has(c.id));
+    return firstUnpinned > 0 ? firstUnpinned : -1;
+  });
   const groupUnread = (e: Entry) => (e.members ?? []).reduce((n, m) => n + (m.id === $activeId ? 0 : m.unread), 0);
   /** "CeZeOs news" inside group "CeZeOs" → "news": the group name is already on the row. */
   function memberLabel(group: string, chat: string): string {
@@ -451,9 +462,49 @@
   const showStack = $derived(storiesHere && stProgress < 0.98);
   $effect(() => { if (!storiesHere) { storiesOpen = false; pull = 0; } });
   let chatsEl = $state<HTMLDivElement | null>(null);
+  let folderStrip = $state<HTMLDivElement>();
+  let previousFolder: string | undefined;
+  let folderAnimation: Animation | undefined;
+  $effect(() => {
+    const current = $activeFolder;
+    const previous = previousFolder;
+    previousFolder = current;
+    const strip = folderStrip;
+    if (current === previous && !strip) return;
+    const changed = previous !== undefined && current !== previous;
+    const order = ["all", ...$folders.map((folder) => folder.id)];
+    const dx = order.indexOf(current) > order.indexOf(previous ?? current) ? 16 : -16;
+    const duration = compositedMotionMs(155);
+    folderAnimation?.cancel();
+    if (changed && chatsEl && duration && matchMedia("(max-width: 720px)").matches) {
+      folderAnimation = chatsEl.animate(
+        [{ transform: `translateX(${dx}px)`, opacity: 0.84 }, { transform: "none", opacity: 1 }],
+        { duration, easing: "cubic-bezier(.2,.7,.25,1)" },
+      );
+    }
+    const tab = folderStrip?.querySelector<HTMLElement>(".folder-tab.active");
+    if (tab && folderStrip) {
+      const item = tab.getBoundingClientRect();
+      const strip = folderStrip.getBoundingClientRect();
+      const delta = item.left < strip.left ? item.left - strip.left - 8
+        : item.right > strip.right ? item.right - strip.right + 8 : 0;
+      if (delta) folderStrip.scrollBy({ left: delta, behavior: duration ? "smooth" : "instant" });
+    }
+    return () => folderAnimation?.cancel();
+  });
   let storiesEl = $state<HTMLDivElement | null>(null);
   let wheelAcc = 0, wheelT: ReturnType<typeof setTimeout> | null = null;
+  function watchStoriesWheel(node: HTMLElement) {
+    node.addEventListener("wheel", storiesWheel, { passive: true });
+    return { destroy() {
+      node.removeEventListener("wheel", storiesWheel);
+      if (wheelT) clearTimeout(wheelT);
+      wheelT = null;
+      wheelAcc = 0;
+    } };
+  }
   function storiesWheel(e: WheelEvent) {
+    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
     const archHid = archCan && $archiveHidden && !archPeek;
     if ((!storiesHere && !archHid) || !chatsEl || chatsEl.scrollTop > 0) { wheelAcc = 0; return; }
     wheelAcc += e.deltaY;
@@ -1063,7 +1114,8 @@
       </button>
       {#if plusMenuOpen}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="plus-pop" class:drawer={IS_MOBILE} role="menu" tabindex="-1">
+        <div class="plus-pop" class:drawer={IS_MOBILE} role="menu" tabindex="-1" data-motion
+          transition:fly={{ x: -16, duration: IS_MOBILE ? compositedMotionMs(170) : 0, easing: cubicOut }}>
           {#if IS_MOBILE}
             <div class="drawer-head">
               <button data-x onclick={() => (plusMenuOpen = false)} aria-label={$t("Close")}>×</button>
@@ -1096,7 +1148,8 @@
           {/if}
           {#if $chats.some((c) => c.unread > 0)}<button onclick={() => { plusMenuOpen = false; markAllRead(); }}>{$t("Mark all as read")}</button>{/if}
         </div>
-        <button class="plus-scrim" aria-label={$t("Close")} onclick={() => (plusMenuOpen = false)}></button>
+        <button class="plus-scrim" aria-label={$t("Close")} onclick={() => (plusMenuOpen = false)}
+          transition:fade={{ duration: IS_MOBILE ? compositedMotionMs(120) : 0 }}></button>
       {/if}
     </div>
 {/snippet}
@@ -1233,7 +1286,7 @@
       {/each}
     </div>
   {:else if $folders.length > 0}
-    <div class="folder-strip" class:fs-pills={$themeSettings.folderTabStyle === "pills"} class:fs-text={$themeSettings.folderTabStyle === "text"} class:fs-dragging={!!dragFid} use:scrollX use:noScrollWhileDragging onpointermove={tabMove}>
+    <div class="folder-strip" bind:this={folderStrip} class:fs-pills={$themeSettings.folderTabStyle === "pills"} class:fs-text={$themeSettings.folderTabStyle === "text"} class:fs-dragging={!!dragFid} use:scrollX use:noScrollWhileDragging onpointermove={tabMove}>
       {#if !$themeSettings.hideAllTab}<button class="folder-tab" class:active={$activeFolder === "all"} onclick={() => tabClick("all")} onpointerdown={(e) => tabDown(e, "all")} onpointerup={tabUp} onpointercancel={tabUp} onpointerleave={tabUp} oncontextmenu={(e) => openFolderMenu(e, "all")}>{$t("All")}</button>{/if}
       {#each $folders as f (f.id)}
         {@const unread = $visibleChats.filter((c) => (c.unread > 0) && !$mutedChats.has(c.id) && folderHas(f, factsOf(c))).length}
@@ -1261,7 +1314,7 @@
     </div>
   {/if}
 
-  <div class="chats" class:home={searchHome} bind:this={chatsEl} onscroll={storiesScroll} onwheel={storiesWheel}
+  <div class="chats" class:home={searchHome} bind:this={chatsEl} onscroll={storiesScroll} use:watchStoriesWheel
     ontouchstart={storiesTouchStart} ontouchmove={storiesTouchMove} ontouchend={storiesTouchEnd} ontouchcancel={storiesTouchEnd}>
     {#if storyMenu}
       {@const sm = storyMenu}
@@ -1424,6 +1477,7 @@
       {@const st = g ? null : chatStatus(c, $peerPresence, $presenceNow)}
       {@const lk = !g && !!$chatLocks[c.id] && !$unlocked[c.id]}
       {@const inGroup = g ? undefined : groupByChat.get(c.id)}
+      {#if ci === pinBoundary}<div class="pinned-divider" role="separator"></div>{/if}
       <button
         class="chat-item"
         class:grp={!!g}
@@ -1544,9 +1598,9 @@
   {#if IS_MOBILE && !searchMode && !sel.length}
     {#if fabOpen}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      <div class="fab-veil" onclick={() => (fabOpen = false)}></div>
+      <div class="fab-veil" onclick={() => (fabOpen = false)} transition:fade={{ duration: compositedMotionMs(120) }}></div>
     {/if}
-    <div class="fab-wrap" class:open={fabOpen}>
+    <div class="fab-wrap" class:open={fabOpen} class:low={fabOpen && fabLow} style:--fab-menu-height={`${FAB_ITEMS.length * FAB_CELL + 12}px`}>
       {#if !$storiesOff}
         <!-- Telegram: a small camera above the pencil — a new story; with the
              menu open it rides up above it, still its own circle. -->
@@ -1557,20 +1611,19 @@
           </button>
         </div>
       {/if}
-      <div class="fab-slot" class:open={fabOpen}><div class="fab-slot-in">
       {#if fabOpen}
-        <div class="fab-panel">
+        <div class="fab-panel" transition:fly={{ y: 6, duration: compositedMotionMs(120), easing: cubicOut }}>
           <!-- Every item says what it is (icons alone were guesswork); the one
                under the finger is lit. -->
           {#each FAB_ITEMS as [k, label], i (k)}
             <!-- The name is a button too (a thumb lands on the words as often as on the icon). -->
-            <button class="fab-label" class:sel={fabSel === i} style:top="{5 + i * FAB_CELL + FAB_CELL / 2}px" style:--i={FAB_ITEMS.length - 1 - i} onclick={() => fabPick(k)}>{$t(label)}</button>
+            <button class="fab-label" class:sel={fabSel === i} style:top="{5 + i * FAB_CELL + FAB_CELL / 2}px" onclick={() => fabPick(k)}>{$t(label)}</button>
           {/each}
-          <div class="fab-items" role="menu" tabindex="-1" onpointerdown={fabDown} onpointermove={fabMove} onpointerup={fabUp} onpointercancel={() => (fabDrag = null)}>
+          <div class="fab-items" role="menu" tabindex="-1" data-motion onpointerdown={fabDown} onpointermove={fabMove} onpointerup={fabUp} onpointercancel={() => (fabDrag = null)}>
             <span class="fab-thumb" class:on={fabSel != null} style:transform="translateY({(fabSel ?? 0) * FAB_CELL}px)"></span>
             {#each FAB_ITEMS as [k, label], i (k)}
               <!-- Touch is handled by the panel; a click with detail 0 is the keyboard. -->
-              <button class="fab-item" class:sel={fabSel === i} role="menuitem" aria-label={$t(label)} style:--i={FAB_ITEMS.length - 1 - i}
+              <button class="fab-item" class:sel={fabSel === i} role="menuitem" aria-label={$t(label)}
                 onclick={(e) => { if (e.detail === 0) fabPick(k); }}>
                 {#if k === "chat"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>{:else if k === "group"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M16 5.2a3 3 0 0 1 0 5.6M18 14.2c1.6.6 2.7 2.2 3 4.8"/></svg>{:else if k === "supergroup"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9h8M8 13h5M3 8h0"/></svg>{:else if k === "community"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="7" r="3"/><circle cx="5" cy="17" r="2.5"/><circle cx="19" cy="17" r="2.5"/><path d="M10 9.5 6.5 15M14 9.5l3.5 5.5M7.5 17h9"/></svg>{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4a1 1 0 0 0 1 1h3l6 4V5L7 9H4a1 1 0 0 0-1 1z"/><path d="M17 8.5a5 5 0 0 1 0 7"/></svg>{/if}
               </button>
@@ -1578,8 +1631,7 @@
           </div>
         </div>
       {/if}
-      </div></div>
-      <button class="fab" onclick={() => (fabOpen = !fabOpen)} aria-label={$t("New chat, group or channel")} aria-expanded={fabOpen}>
+      <button class="fab" onclick={toggleFab} aria-label={$t("New chat, group or channel")} aria-expanded={fabOpen}>
         {#if fabOpen}
           <svg class="fab-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
         {:else}
@@ -1850,6 +1902,7 @@
   .list.resizing { user-select: none; }
   .pin-ic { width: 14px; height: 14px; color: var(--fg-dim); flex-shrink: 0; transform: rotate(45deg); }
   .pin-ic svg { width: 100%; height: 100%; }
+  .pinned-divider { flex: none; height: 1px; margin: 4px 12px; background: color-mix(in srgb, var(--fg) 19%, transparent); }
   .chat-item.pinned { background: color-mix(in srgb, var(--bg-hover) 50%, transparent); }
   .chat-item.dragging { opacity: .6; transform: scale(.98); cursor: grabbing; }
   .chat-item.drop-before { box-shadow: inset 0 3px 0 var(--accent); }
@@ -2090,15 +2143,13 @@
   .drawer + .plus-scrim { background: #0006; }
   .plus-pop.drawer { position: fixed; inset: 0 auto 0 0; z-index: 200; width: min(310px, 86vw); min-width: 0; box-sizing: border-box; overflow-y: auto;
     padding: calc(8px + var(--sat, env(safe-area-inset-top, 0px))) 10px calc(12px + var(--sab, env(safe-area-inset-bottom, 0px)));
-    border-radius: 0 calc(18px * var(--rk, 1)) calc(18px * var(--rk, 1)) 0; animation: drawer-in .18s ease-out; }
+    border-radius: 0 calc(18px * var(--rk, 1)) calc(18px * var(--rk, 1)) 0; }
   .plus-pop.drawer > button { min-height: 44px; }
   .drawer-head { display: flex; flex-direction: column; align-items: stretch; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
   .drawer-head > button:first-child { align-self: flex-end; font-size: 22px; }
   .drawer-head .drawer-profile { display: flex; flex-direction: column; gap: 4px; font-size: 18px; font-weight: 700; }
   .drawer-profile small { color: var(--fg-muted); font-size: 13px; font-weight: 400; }
   .drawer + .plus-scrim { z-index: 199; background: color-mix(in srgb, var(--bg-shell) 55%, transparent); }
-  @keyframes drawer-in { from { transform: translateX(-100%); } }
-  @media (prefers-reduced-motion: reduce) { .plus-pop.drawer { animation: none; } }
   .plus-btn {
     width: 34px; height: 34px;
     display: grid; place-items: center;
@@ -2194,9 +2245,9 @@
 
   /* Folder strip (Telegram-style) */
   .folder-strip {
-    display: flex; align-items: center; gap: 4px;
+    box-sizing: border-box; display: flex; align-items: center; gap: 4px;
     padding: 0 10px 8px;
-    overflow-x: auto;
+    min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; touch-action: pan-x; overscroll-behavior-x: contain;
     border-bottom: 1px solid var(--border);
   }
   .folder-strip.empty-strip { padding-bottom: 8px; }
@@ -2300,43 +2351,35 @@
   /* Open: the pencil turns, the line it writes on stays put. */
   .fab .fab-pen { transform-box: fill-box; transform-origin: center; transition: transform .25s cubic-bezier(.3,1.3,.5,1); }
   /* Open: the pencil turns into × (a turned pencil read as an "L"). */
-  .fab .fab-x, .fab .fab-p { animation: fab-turn .22s cubic-bezier(.3,1.3,.5,1); }
-  @keyframes fab-turn { from { transform: rotate(-90deg) scale(.6); opacity: 0; } }
+  .fab .fab-x, .fab .fab-p { animation: fab-turn var(--motion-quick) var(--ease-out); }
+  @keyframes fab-turn { from { transform: rotate(-24deg) scale(.9); opacity: .6; } }
   /* The tab bar slid away while scrolling: the buttons take its place. */
-  .fab-wrap { transition: transform .38s cubic-bezier(.22,1,.36,1); }
-  :global(html.dock-hidden) .fab-wrap:not(.open) { transform: translateY(64px); }
-  /* Dark and blurred enough that the list under the open menu (and the
-     camera circle riding over it) doesn't read as overlapping text. */
-  .fab-veil { position: fixed; inset: 0; z-index: 59; background: rgba(0,0,0,.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: fab-veil .2s ease; }
-  @keyframes fab-veil { from { opacity: 0; } }
-  /* One panel with a slider, like the tab bar's (see fabDown). */
-  /* The menu's room grows smoothly, so the camera above glides up instead of jumping. */
-  .fab-slot { display: grid; grid-template-rows: 0fr; margin-top: -12px; transition: grid-template-rows .28s cubic-bezier(.2,.9,.25,1), margin-top .28s cubic-bezier(.2,.9,.25,1); }
-  .fab-slot.open { grid-template-rows: 1fr; margin-top: 0; }
-  .fab-slot-in { min-height: 0; overflow: visible; display: flex; justify-content: center; }
-  .fab-panel { position: relative; animation: fab-in .26s cubic-bezier(.22,1.2,.36,1) both; transform-origin: bottom center; }
+  .fab-wrap { transition: transform var(--motion-screen) var(--ease-out); }
+  :global(html.dock-hidden) .fab-wrap:not(.open), .fab-wrap.low { transform: translateY(64px); }
+  .fab-veil { position: fixed; inset: 0; z-index: 59; background: rgba(0,0,0,.55); }
+  /* The menu floats above the compose button without changing its layout. */
+  .fab-panel { position: absolute; bottom: 68px; inset-inline: 0; width: max-content; margin-inline: auto; }
   .fab-items { position: relative; display: flex; flex-direction: column; padding: 5px; border-radius: calc(26px * var(--rk, 1));
     /* Solid, whatever the theme's transparency: the list must not show through. */
-    background: linear-gradient(var(--bg-surface), var(--bg-surface)), linear-gradient(var(--bg-shell), var(--bg-shell)), #0d0f16; -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+    background: linear-gradient(var(--bg-surface), var(--bg-surface)), linear-gradient(var(--bg-shell), var(--bg-shell)), #0d0f16;
     border: 1px solid var(--border-strong); box-shadow: 0 14px 34px -14px rgba(0,0,0,.75); touch-action: none; user-select: none; -webkit-user-select: none; }
   .fab-thumb { position: absolute; left: 5px; top: 5px; width: 46px; height: 46px; border-radius: calc(21px * var(--rk, 1));
     background: color-mix(in srgb, var(--accent) 18%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
     opacity: 0; transition: transform .24s cubic-bezier(.3,1.3,.5,1), opacity .15s ease; pointer-events: none; }
   .fab-thumb.on { opacity: 1; }
   .fab-item { position: relative; width: 46px; height: 46px; display: grid; place-items: center; border: none; background: transparent; padding: 0; color: var(--fg-muted);
-    transition: color .15s ease, transform .15s ease; animation: fab-in .26s cubic-bezier(.22,1.2,.36,1) both; animation-delay: calc(var(--i) * 30ms); }
+    transition: color .12s ease, transform .12s ease; }
   .fab-item svg { width: 22px; height: 22px; }
   .fab-item.sel { color: var(--accent); transform: scale(1.08); }
   .fab-label { position: absolute; right: calc(100% + 10px); transform: translateY(-50%); white-space: nowrap; padding: 7px 12px;
     border-radius: calc(12px * var(--rk, 1)); background: var(--bg-surface); border: 1px solid var(--border-strong); box-shadow: 0 8px 20px -10px rgba(0,0,0,.7);
-    color: var(--fg-muted); font: 600 14.5px var(--font-ui, inherit); cursor: pointer; animation: fab-label .22s ease both; animation-delay: calc(var(--i, 0) * 30ms);
+    color: var(--fg-muted); font: 600 14.5px var(--font-ui, inherit); cursor: pointer;
     transition: color .15s ease, border-color .15s ease; }
   .fab-label:active { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
-  .fab-cam-wrap { position: relative; }
-  .fab-label.cam-label { top: 50%; }
+  .fab-cam-wrap { position: relative; transition: transform var(--motion-screen) var(--ease-out); }
+  .fab-wrap.open .fab-cam-wrap { transform: translateY(calc(-1 * (var(--fab-menu-height) + 12px))); }
+  .fab-label.cam-label { top: 50%; animation: aq-fade var(--motion-quick) var(--ease-out); }
   .fab-label.sel { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
-  @keyframes fab-label { from { opacity: 0; transform: translate(8px, -50%); } }
-  @keyframes fab-in { from { opacity: 0; transform: translateY(14px) scale(.85); } }
   .bot-open { flex-shrink: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 11px; border-radius: calc(12px * var(--rk, 1));
     background: var(--accent); color: #06070c; font-size: 12px; font-weight: 700; cursor: pointer; transition: transform .12s ease, filter .12s ease; }
   .bot-open:hover { filter: brightness(1.08); }

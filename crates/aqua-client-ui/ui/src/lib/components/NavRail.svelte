@@ -245,16 +245,13 @@
       gap: 0;
       border: 1px solid var(--border-strong);
       border-radius: calc(24px * var(--rk, 1));
-      /* Frosted glass: the list shows through, softly. */
-      background: color-mix(in srgb, var(--bg-surface, #12151d) var(--glass-a, 58%), transparent);
-      backdrop-filter: blur(var(--glass-blur, 22px)) saturate(1.6);
-      -webkit-backdrop-filter: blur(var(--glass-blur, 22px)) saturate(1.6);
-      box-shadow: 0 18px 40px -18px rgba(0,0,0,.8), 0 1px 0 rgba(255,255,255,.05) inset;
+      background: var(--bg-surface);
+      box-shadow: 0 8px 24px -16px #0009;
       z-index: 60;
       touch-action: pan-y;
       user-select: none;
       -webkit-user-select: none;
-      transition: transform .38s cubic-bezier(.22,1,.36,1), opacity .3s ease;
+      transition: transform var(--motion-quick) var(--ease-out), opacity var(--motion-quick) ease;
     }
     .rail.hidden:not(.dragging) { transform: translateX(-50%) translateY(calc(100% + 24px)); opacity: 0; pointer-events: none; }
     .rail.settings-rail { display: flex; position: absolute; }
@@ -279,16 +276,16 @@
     .pill {
       display: block; position: absolute; top: 4px; bottom: 4px;
       width: calc((100% - 8px) / var(--n));
-      left: calc(4px + var(--i) * (100% - 8px) / var(--n));
+      left: 4px; transform: translateX(calc(var(--i) * 100%));
       border-radius: calc(20px * var(--rk, 1));
       background: var(--accent-soft);
       box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent) inset;
-      transition: left .42s cubic-bezier(.22,1,.36,1), transform .25s cubic-bezier(.22,1,.36,1), width .2s ease;
+      transition: transform var(--motion-quick) var(--ease-out);
     }
     /* …and follows the finger while held. */
     .rail.dragging .pill {
       left: calc(var(--drag-x) - (100% - 8px) / var(--n) / 2);
-      transition: transform .25s cubic-bezier(.22,1,.36,1);
+      transition: none;
       transform: scale(1.08, 1.12);
       background: color-mix(in srgb, var(--accent) 24%, transparent);
       box-shadow: 0 8px 24px -8px var(--accent-glow), 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent) inset;

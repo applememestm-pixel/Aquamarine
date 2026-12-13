@@ -69,7 +69,7 @@ pub fn run() -> Result<()> {
     let builder = tauri::Builder::default();
     // Android: the Bluetooth sockets of nearby delivery live in Kotlin.
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(mesh::android_plugin()).plugin(relay_host::android::plugin()).plugin(gallery::android::plugin()).plugin(updates::android::plugin());
+    let builder = builder.plugin(mesh::android_plugin()).plugin(relay_host::android::plugin()).plugin(gallery::android::plugin()).plugin(gallery::android::files_plugin()).plugin(updates::android::plugin());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init());
     #[cfg(desktop)]
@@ -294,6 +294,8 @@ pub fn run() -> Result<()> {
             gallery::gallery_recent,
             gallery::gallery_ask,
             gallery::gallery_albums,
+            gallery::file_pick_volumes,
+            gallery::file_pick_from,
             servers::server_ping,
             servers::public_servers,
             accounts::accounts_list,
