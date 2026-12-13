@@ -13,7 +13,12 @@
   /** Back-compat alias for single-item callers. */
   export type LightboxItem = GalleryItem;
 
-  interface GalleryState { items: GalleryItem[]; index: number; presentation?: "profile" }
+  interface GalleryState {
+    items: GalleryItem[];
+    index: number;
+    presentation?: "profile";
+    origin?: DOMRectReadOnly;
+  }
 
   export const gallery = writable<GalleryState | null>(null);
   /** Currently shown item (or null when closed). */
@@ -21,10 +26,10 @@
 
   let enteredFullscreen = false;
 
-  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile"): void {
+  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile", origin?: DOMRectReadOnly): void {
     if (!items || items.length === 0) return;
     const i = Math.max(0, Math.min(items.length - 1, Math.floor(index) || 0));
-    gallery.set({ items: [...items], index: i, presentation });
+    gallery.set({ items: [...items], index: i, presentation, origin });
   }
 
   export function openLightbox(item: GalleryItem): void {
@@ -76,6 +81,8 @@
     return () => document.documentElement.classList.remove("lb-open");
   });
   const isImage = $derived(cur?.kind === "image");
+  const isProfile = $derived($gallery?.presentation === "profile");
+  const fitPad = $derived(isProfile ? 0 : FIT_PAD);
 
   // ── Per-item view state ─────────────────────────────────────
   let loading = $state(true);
@@ -149,7 +156,7 @@
   const rotH = $derived(sideways ? natW : natH);
   const fitZoom = $derived(
     natW && natH && stageW && stageH
-      ? Math.min(1, Math.max(0.01, (stageW - FIT_PAD) / rotW), Math.max(0.01, (stageH - FIT_PAD) / rotH))
+      ? Math.min(1, Math.max(0.01, (stageW - fitPad) / rotW), Math.max(0.01, (stageH - fitPad) / rotH))
       : 1,
   );
   const minZoom = $derived(Math.min(MIN_ZOOM, fitZoom));
@@ -208,11 +215,34 @@
     if (img !== imageEl) return;
     natW = img.naturalWidth || 1;
     natH = img.naturalHeight || 1;
+    if (isProfile && stageEl) {
+      const bounds = stageEl.getBoundingClientRect();
+      stageW = bounds.width;
+      stageH = bounds.height;
+      animateProfilePhoto(img, bounds);
+    }
     loading = false;
     failed = false;
     fitFrame = requestAnimationFrame(() => {
       fitFrame = requestAnimationFrame(() => { if (imageEl === img) settled = true; });
     });
+  }
+  function animateProfilePhoto(img: HTMLImageElement, bounds: DOMRectReadOnly) {
+    const duration = compositedMotionMs(220);
+    if (!duration || !img.animate || !stageW || !stageH) return;
+    const origin = $gallery?.origin;
+    if (!origin?.width || !origin.height) {
+      img.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 140, easing: "ease-out" });
+      return;
+    }
+
+    const x = origin.x + origin.width / 2 - (bounds.x + bounds.width / 2);
+    const y = origin.y + origin.height / 2 - (bounds.y + bounds.height / 2);
+    const initialScale = Math.min(fitZoom, origin.width / natW, origin.height / natH) / layoutK;
+    img.animate([
+      { opacity: 0, transform: `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${initialScale})` },
+      { opacity: 1, transform: `translate(-50%, -50%) translate(0px, 0px) scale(${fitZoom / layoutK})` },
+    ], { duration, easing: "cubic-bezier(.2,.7,.2,1)" });
   }
   function onImgError() { loading = false; failed = true; }
 
@@ -222,12 +252,12 @@
     if (!g || g.items.length < 2) return;
     const n = g.items.length;
     lastDirection = Math.sign(delta);
-    gallery.set({ ...g, index: (g.index + delta + n) % n });
+    gallery.set({ ...g, index: (g.index + delta + n) % n, origin: undefined });
   }
   function jump(i: number) {
     const g = $gallery;
     if (!g || i === g.index) return;
-    gallery.set({ ...g, index: i });
+    gallery.set({ ...g, index: i, origin: undefined });
   }
 
   // ── Zoom / pan ──────────────────────────────────────────────
@@ -552,7 +582,10 @@
 {/snippet}
 
 {#if $gallery && cur}
-  <div class="lb fullscreen-layer" class:profile-view={$gallery.presentation === "profile"} role="dialog" aria-modal="true" aria-label={fileName(cur)}>
+  <div class="lb fullscreen-layer" class:profile-view={isProfile} role="dialog" aria-modal="true" aria-label={fileName(cur)}>
+    {#if isProfile}
+      <div class="profile-shade" aria-hidden="true" style:animation-duration={`${compositedMotionMs(200)}ms`}></div>
+    {/if}
     <!-- Top bar -->
     <header class="lb-top">
       <div class="lb-info">
@@ -562,7 +595,7 @@
         {/if}
         <span class="lb-name" title={fileName(cur)}>{fileName(cur)}</span>
         {#if humanSize(cur.size)}<span class="dot">·</span><span class="meta">{humanSize(cur.size)}</span>{/if}
-        {#if cur.from}<span class="dot">·</span><span class="meta from">{cur.from}</span>{/if}
+        {#if cur.from && !isProfile}<span class="dot">·</span><span class="meta from">{cur.from}</span>{/if}
         {#if cur.time}<span class="dot">·</span><span class="meta">{cur.time}</span>{/if}
       </div>
       <div class="lb-actions">
@@ -838,10 +871,29 @@
     -webkit-user-drag: none;
   }
   :global(html.phone) .lb-img { box-shadow: none; }
-  .lb.profile-view { background: #020306; backdrop-filter: none; -webkit-backdrop-filter: none; animation: none; }
-  @media (prefers-reduced-motion: no-preference) {
-    .profile-view .lb-img:not(.hidden) { animation: lb-fade 120ms ease-out; }
+  .lb.profile-view {
+    background: transparent !important;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    animation: none;
   }
+  .profile-shade {
+    position: absolute;
+    inset: 0;
+    background: #020306;
+    animation: lb-fade ease-out both;
+    pointer-events: none;
+  }
+  .profile-view .lb-img { border-radius: 0; box-shadow: none; }
+  .profile-view :is(.gbtn, .phb) {
+    border: 0;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .profile-view .gbtn:hover:not(:disabled) { box-shadow: none; }
+  :global(html.phone) .profile-view .lb-top { flex-wrap: nowrap; }
+  :global(html.phone) .profile-view .lb-info { flex: 1 1 auto; order: 0; }
   .lb-img.hidden { opacity: 0; pointer-events: none; }
   .lb-center {
     position: absolute; inset: 0;
