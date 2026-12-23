@@ -246,6 +246,8 @@ pub enum MessageKind {
         /// Text under the photo / video / file (FileEnvelope.caption).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caption: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_seconds: Option<u8>,
         /// Sealed in pieces of this size (FileEnvelope.chunk): plays while
         /// downloading (`stream_file`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1825,6 +1827,7 @@ pub fn classify_kind(text: &str) -> MessageKind {
             pack: env.pack,
             saved_at: None,
             caption: env.caption,
+            view_seconds: env.view_seconds,
             chunk: env.chunk,
         },
         Err(_) => MessageKind::Text { text: text.into() },

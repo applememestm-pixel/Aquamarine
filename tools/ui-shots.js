@@ -33,6 +33,7 @@ window.__TAURI_INTERNALS__ = {
     if (cmd === "capsules_mine") return [];
     // Navidrome add-on (lib/music.ts): a relay with music, a few albums.
     if (cmd === "account_boot") return { slot: "a", store: null };
+    if (cmd === "accounts_list") return [];
     if (cmd === "music_status") return { server: { enabled: true, tag: "t1", bot: "music" }, own: null };
     if (cmd === "music_url") return "";
     if (cmd === "music_api") {
@@ -170,7 +171,9 @@ window.__TAURI_INTERNALS__ = {
     // used to stop them 16px short and shift them by the backdrop's 8px).
     await ph.keyboard.press('Escape'); await ph.evaluate(() => window.__aquaBack && window.__aquaBack()); await ph.waitForTimeout(600);
     await ph.evaluate(() => window.__aquaBack && window.__aquaBack()); await ph.waitForTimeout(600);
-    await ph.locator('.rail button').last().click().catch(() => {}); await ph.waitForTimeout(900);
+    await ph.locator('.drawer-trigger:visible').click();
+    await ph.locator('.mobile-drawer').getByRole('button', { name: /^(Настройки|Settings)$/ }).click();
+    await ph.waitForTimeout(900);
     const fit = await ph.evaluate(() => [...document.querySelectorAll('[role=dialog][aria-modal=true][data-phone-full]')].map((e) => {
       const r = e.getBoundingClientRect(); return { c: e.className.split(' ')[0], ok: r.left <= 0.5 && r.top <= 0.5 && Math.abs(r.right - innerWidth) <= 0.5 && Math.abs(r.bottom - innerHeight) <= 0.5, r: [r.left, r.top, r.right, r.bottom] }; }));
     console.log('phoneFull', JSON.stringify(fit));

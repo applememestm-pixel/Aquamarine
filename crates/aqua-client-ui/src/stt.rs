@@ -1,5 +1,5 @@
 //! Voice-to-text (aqua-stt) for the app: the one-time download of the model
-//! and ONNX Runtime, and transcripts of voice messages, circles and audio.
+//! and offline transcripts of voice messages, circles and audio.
 //!
 //! Everything happens on this device — the server never gets the sound.
 //! The files are the device's, not an account's: `<shared root>/stt/<tag>/`.
@@ -17,7 +17,8 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;
 
-const REPO: &str = "applememestm-pixel/Aquamarine";
+#[cfg(not(target_os = "ios"))]
+use aqua_stt::whisper;
 /// Written after every file passed its SHA-256: the files are ready.
 const MARKER: &str = "verified";
 
@@ -26,38 +27,42 @@ fn stt_root(state: &State<'_, StdMutex<AppState>>) -> PathBuf {
     crate::accounts::shared_root(&dir).join("stt")
 }
 
-fn files_dir(root: &Path) -> PathBuf {
-    root.join(aqua_stt::RELEASE_TAG)
-}
-
-fn ready(dir: &Path) -> bool {
-    !aqua_stt::needed().is_empty()
-        && dir.join(MARKER).is_file()
-        && aqua_stt::needed().iter().all(|f| std::fs::metadata(dir.join(f.name)).map(|m| m.len() == f.size).unwrap_or(false))
+fn ready(dir: &Path, files: &[&aqua_stt::FileSpec]) -> bool {
+    !files.is_empty() && dir.join(MARKER).is_file()
+        && files.iter().all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.size))
 }
 
 #[derive(Serialize)]
 pub struct SttStatus {
-    /// Voice-to-text can run on this platform.
     supported: bool,
-    /// Downloaded and checked: transcripts work (offline too).
     ready: bool,
-    /// Bytes to download in all (shown before asking).
+    legacy: bool,
     size: u64,
-    /// A download is running.
     downloading: bool,
 }
 
 static DOWNLOADING: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
-pub fn stt_status(state: State<'_, StdMutex<AppState>>) -> SttStatus {
-    let dir = files_dir(&stt_root(&state));
-    let supported = aqua_stt::supported() && !aqua_stt::needed().is_empty();
+pub fn stt_status(state: State<'_, StdMutex<AppState>>, model: Option<String>) -> SttStatus {
+    #[cfg(target_os = "ios")]
+    let (supported, installed, legacy, size) = (false, false, false, 0);
+    #[cfg(not(target_os = "ios"))]
+    let (supported, installed, legacy, size) = {
+        let root = stt_root(&state);
+        let installed = ready(&root.join(whisper::TAG), &[&whisper::FILE]);
+        let legacy = ready(&root.join(aqua_stt::RELEASE_TAG), &aqua_stt::needed());
+        match model.as_deref() {
+            Some("gigaam") => (aqua_stt::supported(), false, legacy, aqua_stt::needed().iter().map(|f| f.size).sum()),
+            Some("whisper") => (true, installed, false, whisper::FILE.size),
+            _ => (true, installed, !installed && legacy, whisper::FILE.size),
+        }
+    };
     SttStatus {
         supported,
-        ready: supported && ready(&dir),
-        size: aqua_stt::needed().iter().map(|f| f.size).sum(),
+        ready: installed || legacy,
+        legacy,
+        size,
         downloading: DOWNLOADING.load(Ordering::Relaxed),
     }
 }
@@ -71,10 +76,18 @@ struct Progress {
 /// Downloads what's missing (resuming a cut-off file), checks every file's
 /// SHA-256 against the one built into the app. Progress: `aqua://stt-progress`.
 #[tauri::command]
-pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>) -> Result<(), String> {
-    if !aqua_stt::supported() || aqua_stt::needed().is_empty() {
-        return Err("voice-to-text isn't available on this device".into());
+pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>, model: Option<String>) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (app, state);
+        Err("voice-to-text isn't available on this device".into())
     }
+    #[cfg(not(target_os = "ios"))]
+    download_model(app, &state, model.as_deref() == Some("gigaam")).await
+}
+
+#[cfg(not(target_os = "ios"))]
+async fn download_model(app: AppHandle, state: &State<'_, StdMutex<AppState>>, giga: bool) -> Result<(), String> {
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Err("already downloading".into());
     }
@@ -85,27 +98,21 @@ pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>) 
         }
     }
     let _done = Done;
-    let root = stt_root(&state);
-    let dir = files_dir(&root);
+    if giga && !aqua_stt::supported() { return Err("GigaAM unavailable".into()); }
+    let tag = if giga { aqua_stt::RELEASE_TAG } else { whisper::TAG };
+    let dir = stt_root(state).join(tag);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // Files of an older model (another tag) go.
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        for e in rd.flatten() {
-            if e.path() != dir {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
-    }
     let _ = std::fs::remove_file(dir.join(MARKER));
-    let needed = aqua_stt::needed();
+    let needed = if giga { aqua_stt::needed() } else { vec![&whisper::FILE] };
     let total: u64 = needed.iter().map(|f| f.size).sum();
-    let have = |f: &aqua_stt::FileSpec| std::fs::metadata(dir.join(f.name)).map(|m| m.len() == f.size).unwrap_or(false);
-    let mut done: u64 = needed.iter().filter(|f| have(f)).map(|f| f.size).sum();
+    let have = |f: &aqua_stt::FileSpec| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.size);
+    let mut done = 0;
     let _ = app.emit("aqua://stt-progress", Progress { done, total });
     let http = aqua_client_core::transport::http_client().map_err(|e| e.to_string())?;
     for f in &needed {
         let path = dir.join(f.name);
         if have(f) && file_sha256(&path).as_deref() == Some(f.sha256) {
+            done += f.size;
             continue;
         }
         let _ = std::fs::remove_file(&path);
@@ -115,8 +122,9 @@ pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>) 
             let _ = std::fs::remove_file(&part);
             got = 0;
         }
-        let url = format!("https://github.com/{REPO}/releases/download/{}/{}", aqua_stt::RELEASE_TAG, f.name);
-        let mut req = http.get(&url);
+        let mut req = if giga {
+            http.get(format!("{}{}/{}", aqua_core::release::DOWNLOAD_PREFIX, tag, f.name))
+        } else { http.get(whisper::URL) };
         if got > 0 {
             req = req.header("Range", format!("bytes={got}-"));
         }
@@ -146,7 +154,7 @@ pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>) 
         out.flush().map_err(|e| e.to_string())?;
         drop(out);
         let sum = file_sha256(&part);
-        if sum.as_deref() != Some(f.sha256) {
+        if got != f.size || sum.as_deref() != Some(f.sha256) {
             let _ = std::fs::remove_file(&part);
             return Err("the download is damaged — try again".into());
         }
@@ -154,21 +162,28 @@ pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>) 
         done = base + f.size;
         let _ = app.emit("aqua://stt-progress", Progress { done, total });
     }
-    std::fs::write(dir.join(MARKER), aqua_stt::RELEASE_TAG).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(MARKER), tag).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// Deletes the model and ONNX Runtime (Settings → Storage).
 #[tauri::command]
-pub fn stt_delete(state: State<'_, StdMutex<AppState>>) -> Result<(), String> {
+pub fn stt_delete(state: State<'_, StdMutex<AppState>>, model: Option<String>) -> Result<(), String> {
     if DOWNLOADING.load(Ordering::SeqCst) {
         return Err("a download is running".into());
     }
     #[cfg(not(target_os = "ios"))]
     {
         *RECOGNIZER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *WHISPER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     let root = stt_root(&state);
+    #[cfg(not(target_os = "ios"))]
+    let root = match model.as_deref() {
+        Some("gigaam") => root.join(aqua_stt::RELEASE_TAG),
+        Some("whisper") => root.join(whisper::TAG),
+        _ => root,
+    };
     match std::fs::remove_dir_all(&root) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -179,32 +194,45 @@ pub fn stt_delete(state: State<'_, StdMutex<AppState>>) -> Result<(), String> {
 #[cfg(not(target_os = "ios"))]
 static RECOGNIZER: StdMutex<Option<aqua_stt::Recognizer>> = StdMutex::new(None);
 
+#[cfg(not(target_os = "ios"))]
+static WHISPER: StdMutex<Option<whisper::Recognizer>> = StdMutex::new(None);
+
 /// Text of a recording: 16 kHz mono s16le samples.
 #[tauri::command]
-pub async fn stt_transcribe(state: State<'_, StdMutex<AppState>>, pcm: Vec<u8>) -> Result<String, String> {
+pub async fn stt_transcribe(state: State<'_, StdMutex<AppState>>, pcm: Vec<u8>, language: Option<String>, model: Option<String>) -> Result<String, String> {
     if pcm.len() % 2 != 0 {
         return Err("invalid recording length".into());
     }
     let pcm: Vec<f32> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-    let dir = files_dir(&stt_root(&state));
-    if !ready(&dir) {
-        return Err("not downloaded".into());
-    }
+    let root = stt_root(&state);
     #[cfg(target_os = "ios")]
     {
-        let _ = pcm;
+        let _ = (pcm, root, language);
         Err("voice-to-text isn't available on this device".into())
     }
     #[cfg(not(target_os = "ios"))]
     tokio::task::spawn_blocking(move || {
-        let mut g = RECOGNIZER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.is_none() {
-            // Leave a core or two for the interface (and the phone's heat).
-            let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-            let threads = if cfg!(target_os = "android") { cores.clamp(1, 4) / 2 + 1 } else { (cores / 2).clamp(1, 6) };
-            *g = Some(aqua_stt::Recognizer::load(&dir, threads)?);
+        // Reserve cores for the rest of the app while recognition runs.
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        let threads = if cfg!(target_os = "android") { cores.clamp(1, 4) / 2 + 1 } else { (cores / 2).clamp(1, 6) };
+        let whisper_dir = root.join(whisper::TAG);
+        if model.as_deref() != Some("gigaam") && ready(&whisper_dir, &[&whisper::FILE]) {
+            let mut model = WHISPER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if model.is_none() {
+                *model = Some(whisper::Recognizer::load(&whisper_dir, threads)?);
+            }
+            let language = language.as_deref().filter(|code| matches!(*code, "ru" | "en"));
+            return model.as_mut().ok_or("not loaded")?.transcribe(&pcm, language);
         }
-        g.as_mut().map(|r| r.transcribe(&pcm)).unwrap_or_else(|| Err("not loaded".into()))
+        let legacy_dir = root.join(aqua_stt::RELEASE_TAG);
+        if model.as_deref() == Some("whisper") || !ready(&legacy_dir, &aqua_stt::needed()) {
+            return Err("not downloaded".into());
+        }
+        let mut model = RECOGNIZER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if model.is_none() {
+            *model = Some(aqua_stt::Recognizer::load(&legacy_dir, threads)?);
+        }
+        model.as_mut().ok_or("not loaded")?.transcribe(&pcm)
     })
     .await
     .map_err(|e| e.to_string())?

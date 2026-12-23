@@ -11,6 +11,9 @@ APP="$PROJ/app"
 
 # 1. Permissions for calls (mic, camera), notifications, legacy Downloads write.
 M="$APP/src/main/AndroidManifest.xml"
+if ! grep -q 'android:enableOnBackInvokedCallback' "$M"; then
+  sed -i '0,/<application/s//<application android:enableOnBackInvokedCallback="true"/' "$M"
+fi
 if ! grep -q RECORD_AUDIO "$M"; then
   AQ_PERMS='<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -52,6 +55,7 @@ fi
 # 1c''. Server on this device (crates/aqua-client-ui/src/relay_host.rs).
 if [ -n "$MA" ]; then
   cp -f "$HERE/AquaRelay.kt" "$(dirname "$MA")/AquaRelay.kt"
+  cp -f "$HERE/AquaFilesPlugin.java" "$(dirname "$MA")/AquaFilesPlugin.java"
   mkdir -p "$APP/src/main/res/drawable"
   cp -f "$HERE/res/drawable/ic_stat_aquamarine.xml" "$APP/src/main/res/drawable/ic_stat_aquamarine.xml"
   echo '[patch] AquaRelay.kt (server on this device)'

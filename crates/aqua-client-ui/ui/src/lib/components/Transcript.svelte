@@ -1,6 +1,7 @@
 <script lang="ts">
   /** "To text" under a voice message, a circle or an audio file: the
    *  transcript appears below it (made on this device — lib/stt.ts). */
+  import { settings } from "../theme";
   import { t, tr } from "../i18n";
   import { transcribe, cachedTranscript, sttProgress } from "../stt";
   import { processing, refreshProcessing, consentToProcessing, processSpeech } from "../paid";
@@ -14,6 +15,11 @@
   let busy = $state(false);
 
   void refreshProcessing();
+  $effect(() => {
+    void $settings.sttModel; void $settings.sttLanguage;
+    text = cachedTranscript(id);
+    open = false;
+  });
 
   async function server() {
     if (!(await consentToProcessing())) return;
@@ -50,7 +56,7 @@
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7V5h11v2M9.5 5v14M7 19h5M14 13v-1.5h7V13M17.5 11.5V19M16 19h3"/></svg>
     {/if}
   </button>
-  {#if $processing.speech}
+  {#if $processing.speech && $settings.sttModel !== "server"}
     <button type="button" class="tr-btn" onclick={server} disabled={busy}>{$t("Transcribe on server")}</button>
   {/if}
   {#if open && text != null}
@@ -59,7 +65,7 @@
 </div>
 
 <style>
-  .tr { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+  .tr { width: 100%; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
   .tr-btn {
     display: inline-flex; align-items: center; gap: 5px; height: 26px; min-width: 26px; padding: 0 6px;
     border: none; border-radius: calc(8px * var(--rk, 1)); cursor: pointer;
@@ -70,7 +76,7 @@
   .pct { font-size: 11px; font-variant-numeric: tabular-nums; }
   .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: sp 0.8s linear infinite; }
   @keyframes sp { to { transform: rotate(1turn); } }
-  .tr-text { font-size: 14px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; user-select: text; color: var(--fg); max-width: 100%; }
+  .tr-text { width: 100%; overflow-wrap: anywhere; font-size: 14px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; user-select: text; color: var(--fg); max-width: 100%; }
   .tr-text.empty { color: var(--fg-muted); font-style: italic; }
   .compact .tr-text { font-size: 13px; }
 </style>

@@ -1,0 +1,2 @@
+# Aquamarine UI
+All platforms must use Aquamarine components and theme tokens for every app-controlled button, selector, menu and dialog. Never expose browser or OS default controls. Only required OS permissions, file pickers and system navigation gestures are exempt. Keep semantic HTML, focus and keyboard navigation. Give immediate visual feedback, animate transforms or opacity, honour reduced motion and defer expensive work. Follow docs/UI-checklist.md before handoff.

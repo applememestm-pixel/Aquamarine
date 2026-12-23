@@ -10,7 +10,7 @@
    * toolbar (and the same shortcuts as Telegram), photo carousels, live
    * preview, and a per-chat draft that survives closing the window.
    */
-  import { onMount, tick } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { api, bytesToDataUrl } from "../tauri";
   import type { ArticleMedia } from "../types";
   import { loadActiveMessages, chats } from "../stores";
@@ -46,6 +46,15 @@
     ref?: ArticleMedia;
   }
 
+  let { embedded, onclose }: { embedded?: ComposerState; onclose?: () => void } = $props();
+  const composer = $derived(embedded ?? $articleState);
+  function close() {
+    if (composer) saveDraft(composer.peerId, draftSnapshot());
+    clearPendingSave();
+    if (embedded) onclose?.();
+    else closeArticleComposer();
+  }
+
   let title = $state("");
   let subtitle = $state("");
   let body = $state("");
@@ -63,7 +72,7 @@
   let prevPeer = "";
   let lastBodyState: unknown = null;
   $effect(() => {
-    const s = $articleState;
+    const s = composer;
     if (s && s.peerId !== prevPeer) {
       prevPeer = s.peerId;
       preview = false; sending = false;
@@ -80,33 +89,44 @@
       // From the message field's "expand": its text goes on after the draft's.
       lastBodyState = s;
       if (s.body) body = body.trim() ? `${body.trimEnd()}\n\n${s.body}` : s.body;
-      void tick().then(() => ta?.focus());
+      if (!embedded) void tick().then(() => ta?.focus());
     } else if (s?.body && s !== lastBodyState) {
       // "Expand" while the editor is already open for this chat: the text goes on at the end.
       lastBodyState = s;
       body = body.trim() ? `${body.trimEnd()}\n\n${s.body}` : s.body;
-      void tick().then(() => ta?.focus());
+      if (!embedded) void tick().then(() => ta?.focus());
     } else if (!s) {
       prevPeer = "";
     }
   });
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  const draftSnapshot = () => ({ title, subtitle, body, cover: coverDataUrl, images, media });
+  let saveDraftNow: (() => void) | undefined;
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function clearPendingSave() {
+    clearTimeout(saveTimer);
+    saveTimer = undefined;
+    saveDraftNow = undefined;
+  }
+  function saveDraft(peer: string, snap: ReturnType<typeof draftSnapshot>) {
+    const empty = !snap.title && !snap.subtitle && !snap.body && !snap.cover && !snap.images.length && !snap.media.length;
+    try {
+      if (empty) localStorage.removeItem(draftKey(peer));
+      else localStorage.setItem(draftKey(peer), JSON.stringify(snap));
+    } catch {
+      // Keep the text if embedded images exceed the storage quota.
+      try { localStorage.setItem(draftKey(peer), JSON.stringify({ ...snap, images: [], cover: null })); } catch { /* ignore */ }
+    }
+  }
   $effect(() => {
-    const s = $articleState;
-    const snap = { title, subtitle, body, cover: coverDataUrl, images, media };
-    if (!s) return;
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      const empty = !snap.title && !snap.subtitle && !snap.body && !snap.cover && !snap.images.length && !snap.media.length;
-      try {
-        if (empty) localStorage.removeItem(draftKey(s.peerId));
-        else localStorage.setItem(draftKey(s.peerId), JSON.stringify(snap));
-      } catch {
-        // Photos can exceed the storage quota: keep the text at least.
-        try { localStorage.setItem(draftKey(s.peerId), JSON.stringify({ ...snap, images: [], cover: null })); } catch { /* ignore */ }
-      }
-    }, 500);
+    const peer = composer?.peerId;
+    if (!peer) return;
+    const snap = draftSnapshot();
+    clearPendingSave();
+    saveDraftNow = () => { saveDraft(peer, snap); clearPendingSave(); };
+    saveTimer = setTimeout(saveDraftNow, 500);
   });
+  onDestroy(() => { saveDraftNow?.(); clearPendingSave(); });
   function dropDraft(peer: string) { try { localStorage.removeItem(draftKey(peer)); } catch { /* ignore */ } }
 
   // ---------------------------------------------------------------- editing
@@ -316,7 +336,9 @@
       const paths = Array.isArray(res) ? res : res ? [res] : [];
       if (!paths.length) return;
       const refs: GalleryRef[] = [];
-      for (const p of paths) {
+      for (const picked of paths) {
+        // Android's picker can return a content URI without a filename.
+        const p = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
         if (VIDEO_EXT.includes(extOf(p))) {
           for (const i of await addMediaFiles([p], "video")) refs.push({ kind: "video", i });
         } else {
@@ -422,7 +444,7 @@
   function mb(n: number) { return `${(n / 1024 / 1024).toFixed(1)} MB`; }
 
   async function send() {
-    const s = $articleState;
+    const s = composer;
     if (!s || sending) return;
     // A title is optional (like a Telegraph post without one).
     if (!body.trim() && images.length === 0) { showToast(tr("Write something first")); return; }
@@ -472,11 +494,13 @@
     try {
       if (s.peerId.startsWith("grp_")) await api.groupSend(s.peerId, envelope);
       else await api.sendMessage(s.peerId, envelope);
+      if (saveTimer) clearTimeout(saveTimer);
+      saveDraftNow = undefined;
       dropDraft(s.peerId);
       title = ""; subtitle = ""; body = ""; coverDataUrl = null; images = []; media = [];
       await loadActiveMessages();
       chats.set(await api.listChats());
-      closeArticleComposer();
+      close();
       showToast(tr("Article published"));
     } catch (e) {
       showToast(tr("Could not publish: {e}", { e: String(e) }), 6000);
@@ -488,32 +512,45 @@
   onMount(() => {
     // Capture phase: decide before a nested dialog closes itself on the same Esc.
     const h = (e: KeyboardEvent) => {
-      if (!$articleState || e.key !== "Escape") return;
+      if (embedded || !composer || e.key !== "Escape") return;
       if (getStore(promptOpen) || getStore(gallery) || document.querySelector('div.backdrop[role="presentation"]')) return;
-      closeArticleComposer();
+      close();
     };
+    const saveOnExit = () => { if (composer) saveDraft(composer.peerId, draftSnapshot()); };
     window.addEventListener("keydown", h, true);
-    return () => window.removeEventListener("keydown", h, true);
+    window.addEventListener("pagehide", saveOnExit);
+    return () => {
+      window.removeEventListener("keydown", h, true);
+      window.removeEventListener("pagehide", saveOnExit);
+    };
   });
 </script>
 
-{#if $articleState}
+{#if embedded}
+  <div class="article-inline">{@render fields()}</div>
+{:else if $articleState}
   <div
     class="backdrop"
     role="button"
     tabindex="-1"
     aria-label={$t("Close composer")}
-    onclick={(e) => { if ((e.target as HTMLElement).classList.contains("backdrop")) closeArticleComposer(); }}
+    onclick={(e) => { if ((e.target as HTMLElement).classList.contains("backdrop")) close(); }}
     onkeydown={() => {}}
   >
     <div class="sheet" role="dialog" aria-modal="true" tabindex="-1">
+      {@render fields()}
+    </div>
+  </div>
+{/if}
+
+{#snippet fields()}
       <div class="head">
         <h2>{$t("Write an article")}</h2>
         <div class="segmented">
           <button class:active={!preview} onclick={() => (preview = false)}>{$t("Edit")}</button>
           <button class:active={preview}  onclick={() => (preview = true)}>{$t("Preview")}</button>
         </div>
-        <button data-x class="close" onclick={closeArticleComposer} title={$t("Close (Esc) — the draft is kept")}>×</button>
+        <button data-x class="close" onclick={close} title={$t("Close (Esc) — the draft is kept")}>×</button>
       </div>
 
       {#if !preview}
@@ -618,17 +655,20 @@
           <span class="kb">· Ctrl+Enter — {$t("publish")}</span>
         </span>
         <div>
-          <button class="btn-ghost" onclick={closeArticleComposer} disabled={sending}>{$t("Cancel")}</button>
+          <button class="btn-ghost" onclick={close} disabled={sending}>{$t("Cancel")}</button>
           <button class="btn-primary" onclick={send} disabled={sending || adding > 0}>
             {sending ? $t("Publishing…") : $t("Publish")}
           </button>
         </div>
       </div>
-    </div>
-  </div>
-{/if}
+{/snippet}
 
 <style>
+  .article-inline { min-width: 0; display: flex; flex-direction: column; min-height: 100%; }
+  .article-inline .head .close { display: none; }
+  .article-inline .foot { flex-wrap: wrap; }
+  .article-inline .body { overflow: visible; }
+
   .backdrop {
     position: fixed; inset: 0;
     background: rgba(6, 7, 12, 0.7);

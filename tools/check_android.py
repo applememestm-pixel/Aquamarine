@@ -26,8 +26,17 @@ def annotations(lines, i):
     """Annotations directly above line i (comments and blank lines allowed)."""
     found = []
     i -= 1
+    depth = 0
     while i >= 0:
-        line = lines[i].strip()
+        # Kotlin permission annotations span multiple lines and contain
+        # nested Permission(...) calls. Ignore parentheses in strings.
+        line = re.sub(r'"(?:\\.|[^"\\])*"', '""', lines[i]).split("//", 1)[0].strip()
+        depth += line.count(")") - line.count("(")
+        if depth > 0:
+            i -= 1
+            continue
+        if depth < 0:
+            break
         if line.startswith("@"):
             found.append(line.split("(")[0])
         elif line and not line.startswith(("//", "/*", "*")):

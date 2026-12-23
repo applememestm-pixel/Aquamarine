@@ -1,8 +1,9 @@
 <script module lang="ts">
   import { writable } from "svelte/store";
   export type SendMode = "media" | "compressed" | "file";
-  export interface SendChoice { mode: SendMode; caption: string; edit: boolean; /** The files, with any added in the sheet ("+"). */ paths: string[]; /** Send as a live photo (1.2.0-4). */ live?: import("../liveMotion").LiveStyle; /** View once (no saving, no forwarding, gone after one look). */ once?: boolean }
-  interface Ask { paths: string[]; preset?: SendMode; caption?: string; resolve: (v: SendChoice | null) => void }
+  export interface SendChoice { mode: SendMode; caption: string; edit: boolean; editVideo?: boolean; /** The files, with any added in the sheet ("+"). */ paths: string[]; /** Send as a live photo (1.2.0-4). */ live?: import("../liveMotion").LiveStyle; /** View once (no saving, no forwarding, gone after one look). */ once?: boolean }
+  type Previews = Record<string, { thumb: string; video: boolean }>;
+  interface Ask { previews?: Previews; paths: string[]; preset?: SendMode; caption?: string; resolve: (v: SendChoice | null) => void }
   const pending = writable<Ask | null>(null);
   const LAST = "aqua.sendMode.v1";
   /**
@@ -12,8 +13,8 @@
    * already typed in the chat comes along as the caption. Resolves null
    * when cancelled.
    */
-  export function askSend(paths: string[], preset?: SendMode, caption?: string): Promise<SendChoice | null> {
-    return new Promise((resolve) => pending.set({ paths, preset, caption, resolve }));
+  export function askSend(paths: string[], preset?: SendMode, caption?: string, previews?: Previews): Promise<SendChoice | null> {
+    return new Promise((resolve) => pending.set({ paths, preset, caption, previews, resolve }));
   }
   export const IMAGE_RE = /\.(png|jpe?g|webp|bmp|gif|avif|heic)$/i;
   export const VIDEO_RE = /\.(mp4|m4v|webm|mov|mkv|avi|ogv)$/i;
@@ -46,15 +47,25 @@
   let removed = $state<string[]>([]);
   let paths = $derived([...($pending?.paths ?? []), ...extra].filter((p) => !removed.includes(p)));
   $effect(() => { void $pending; extra = []; removed = []; });
-  async function addMore() {
+  let more = $state(false);
+  async function addMore(replace = false) {
+    const request = $pending;
     try {
       const { openFileDialog } = await import("../dialog");
-      const r = await openFileDialog({ multiple: true });
+      const r = await openFileDialog({ multiple: !replace });
+      if (!request || request !== $pending) return;
       const list = (Array.isArray(r) ? r : r ? [r] : []).map(String).filter((p) => !paths.includes(p));
-      if (list.length) { removed = removed.filter((p) => !list.includes(p)); extra = [...extra, ...list.filter((p) => !extra.includes(p))]; }
+      if (replace && list.length) {
+        removed = request.paths.filter(p => p !== list[0]);
+        extra = request.paths.includes(list[0]) ? [] : [list[0]];
+        once = false; live = null; more = false;
+        return;
+      }
+      if (list.length) { once = false; live = null; removed = removed.filter((p) => !list.includes(p)); extra = [...extra, ...list.filter((p) => !extra.includes(p) && !request.paths.includes(p))]; }
     } catch { /* cancelled */ }
   }
   function drop(p: string) {
+    once = false; live = null;
     removed = [...removed, p];
     if (!paths.length) done(false);
   }
@@ -79,6 +90,7 @@
       if (last) { mode = last.mode === "file" ? "file" : "media"; compressVideo = last.compressVideo !== false; }
     } catch { /* defaults */ }
     if (a.preset) mode = a.preset === "file" ? "file" : "media";
+    more = false;
     caption = a.caption ?? "";
     once = false;
     live = null;
@@ -96,16 +108,25 @@
   });
   function load(list: string[]) {
     canLive = false;
+    const request = $pending;
+    const current = () => request === $pending && paths.length === 1 && paths[0] === list[0];
     if (list.length === 1 && VIDEO_RE.test(list[0])) {
-      void api.probeMediaFile(list[0], "video").then((r) => { canLive = (r?.duration ?? 0) <= 15; }).catch(() => {});
+      void api.probeMediaFile(list[0], "video").then((r) => { if (current()) canLive = !!r?.duration && r.duration <= 15; }).catch(() => {});
     } else if (list.length === 1 && /\.(jpe?g|heic)$/i.test(list[0])) {
-      void api.hasMotionClip(list[0]).then((y) => { canLive = y; }).catch(() => {});
+      void api.hasMotionClip(list[0]).then((y) => { if (current()) canLive = y; }).catch(() => {});
     }
     for (const p of list) {
       if (p in sizes || p in kinds || p in thumbs) continue;
+      const preview = request?.previews?.[p];
+      if (preview?.thumb) {
+        kinds = { ...kinds, [p]: preview.video ? "video" : "image" };
+        thumbs = { ...thumbs, [p]: preview.thumb };
+        continue;
+      }
       if (/^(content|file):\/\//.test(p)) {
         kinds = { ...kinds, [p]: "" };
         void api.pickedPreview(p).then((r) => {
+          if ($pending !== request) return;
           kinds = { ...kinds, [p]: r.kind };
           if (r.url) thumbs = { ...thumbs, [p]: r.url };
         }).catch(() => {});
@@ -142,12 +163,13 @@
     pending.set(null);
     if (!send || !list.length) { a.resolve(null); return; }
     try { localStorage.setItem(LAST, JSON.stringify({ mode, compressVideo })); } catch { /* ignore */ }
-    a.resolve({ mode: m, caption: caption.trim(), edit: edit && !one, paths: list, live: lv, once: one || undefined });
+    a.resolve({ mode: m, caption: caption.trim(), edit: edit && !one, editVideo: edit && isVid(list[0]), paths: list, live: lv, once: one || undefined });
   }
   function key(e: KeyboardEvent) {
     if (!$pending) return;
+    if (e.key === "Escape" && more) { e.preventDefault(); e.stopPropagation(); more = false; return; }
     if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(false); }
-    else if (e.key === "Enter" && !e.shiftKey && !e.isComposing && !IS_MOBILE) { e.preventDefault(); e.stopPropagation(); done(true); }
+    else if (e.target === capEl && e.key === "Enter" && !e.shiftKey && !e.isComposing && !IS_MOBILE) { e.preventDefault(); e.stopPropagation(); done(true); }
   }
   const asMedia = () => $t(hasVideos && !hasImages ? "As video" : hasImages && !hasVideos ? "As photo" : "As photo / video");
 </script>
@@ -165,9 +187,12 @@
         </button>
         <h3>{paths.length === 1 ? $t(mode !== "file" && isImg(paths[0]) ? "Send a photo" : mode !== "file" && isVid(paths[0]) ? "Send a video" : "Send a file") : tr("Send {n} files", { n: paths.length })}</h3>
         {#if total}<span class="sub">{fmtSize(total)}</span>{/if}
+        {#if hasImages || hasVideos}
+          <button class="x options" class:active={more || once || !!live} aria-label={$t("More")} aria-expanded={more} onclick={() => more = !more}>⋮</button>
+        {/if}
       </header>
 
-      {#if mode !== "file" && allMedia}
+      {#if allMedia}
         <div class="grid" class:one={paths.length === 1} class:two={paths.length === 2 || paths.length === 4}>
           {#each paths as p (p)}
             <div class="it">
@@ -178,7 +203,7 @@
               {/if}
               {#if isVid(p)}<span class="vmark"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5z"/></svg></span>{/if}
               <div class="tools">
-                {#if paths.length === 1 && IMAGE_RE.test(p)}
+                {#if paths.length === 1 && mode !== "file" && !once && !live && ((isImg(p) && !/\.gif$/i.test(p)) || isVid(p))}
                   <button onclick={() => done(true, true)} title={$t("Edit")} aria-label={$t("Edit")}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
                   </button>
@@ -212,11 +237,19 @@
 
       {#if hasImages || hasVideos}
         <div class="opts">
-          <label class="sw">
-            <input type="checkbox" checked={mode !== "file"} onchange={(e) => (mode = (e.currentTarget as HTMLInputElement).checked ? "media" : "file")} />
-            <span class="knob"></span>
-            <span class="lbl"><b>{asMedia()}</b><small>{$t(mode === "file" ? "Off — as files, original quality, no preview" : "Shown in the chat, plays inline")}</small></span>
+          <label class="file-mode">
+            <input type="checkbox" checked={mode === "file"} onchange={e => { mode = e.currentTarget.checked ? "file" : "media"; once = false; live = null; }} />
+            {$t("As file")}
           </label>
+          {#if !more && mode !== "file"}
+            <button class="mode-info" onclick={() => more = true}>{once ? $t("View once") : live ? $t("Live photo") : hasVideos && compressVideo ? $t("Compress video") : asMedia()}</button>
+          {/if}
+        </div>
+        {#if more}
+        <div class="advanced">
+          {#if paths.length === 1}
+            <button class="replace" onclick={() => addMore(true)}>{$t("Choose files")}</button>
+          {/if}
           {#if canOnce}
             <label class="sw">
               <input type="checkbox" bind:checked={once} />
@@ -231,9 +264,6 @@
               <span class="lbl"><b>{$t("Compress video")}</b><small>{$t("720p, much smaller; needs ffmpeg")}</small></span>
             </label>
           {/if}
-        </div>
-      {/if}
-
       {#if canLive && mode !== "file" && !once}
         <div class="live-row">
           <span class="live-lbl">◎ {$t("Live photo")}</span>
@@ -244,8 +274,11 @@
         </div>
       {/if}
 
+        </div>
+        {/if}
+      {/if}
       <div class="capbar">
-        <button class="add" onclick={addMore} title={$t("Add files")} aria-label={$t("Add files")}>
+        <button class="add" onclick={() => addMore()} title={$t("Add files")} aria-label={$t("Add files")}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
         </button>
         <!-- Enter sends right from the caption too: the window-level handler
@@ -353,4 +386,22 @@
   .go :global(svg) { width: 20px; height: 20px; margin-left: 2px; }
   .cnt { position: absolute; top: -4px; right: -4px; min-width: 18px; height: 18px; padding: 0 5px; box-sizing: border-box; border-radius: 9px;
     background: var(--bg-shell); color: var(--accent); border: 1.5px solid var(--accent); font: 800 11px/15px var(--font-ui, inherit); text-align: center; }
+
+  .sd { box-sizing: border-box; width: min(414px,94vw); padding: 14px 18px; gap: 9px; overflow-y: auto; overscroll-behavior: contain; }
+  header .x:first-child { order: 3; }
+  .options { font-size: 23px; }
+  .options.active, .replace, .mode-info { color: var(--accent); }
+  .opts { flex-direction: row; align-items: center; justify-content: space-between; gap: 8px; }
+  .file-mode, .mode-info, .replace { display: flex; align-items: center; gap: 9px; min-height: 38px; font: 500 14px var(--font-ui, sans-serif); cursor: pointer; }
+  .file-mode input { accent-color: var(--accent); width: 18px; height: 18px; margin: 0; }
+  .mode-info, .replace { background: transparent; border: none; padding: 0 4px; }
+  .advanced { padding: 6px 8px; background: var(--bg-input); border-radius: 12px; }
+  .grid.one .it, .grid.one .it img { max-height: 44dvh; min-height: 0; }
+  .grid.one .it { min-height: min(130px,25dvh); display: grid; place-items: center; }
+  .grid { flex: none; max-height: 44dvh; }
+  .tools button { width: 40px; height: 40px; }
+  .capbar { align-items: center; position: sticky; bottom: 0; background: var(--bg-shell); }
+  .cap, .cap:focus { border: none; border-radius: 0; border-bottom: 1px solid var(--border-strong); background: transparent; box-shadow: none; }
+  .cap:focus { border-color: var(--accent); }
+  @media (prefers-reduced-motion:reduce) { .sd, .sd-back, :global(html.phone) .sd { animation: none; } }
 </style>

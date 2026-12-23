@@ -238,7 +238,7 @@ export const api = {
   setProfileImageBytes: (kind: "avatar" | "banner" | `avatar${2 | 3 | 4 | 5}` | `banner${2 | 3}`, mime: string, bytes: number[]): Promise<{ ver: number; path: string }> => invoke("set_profile_image_bytes", { kind, mime, bytes }),
   clearProfileImage:    (kind: "avatar" | "banner"): Promise<void> => invoke("clear_profile_image", { kind }),
   clearProfileMedia:    (kind: "avatar" | "banner" | "music" | `avatar${2 | 3 | 4 | 5}` | `banner${2 | 3}`): Promise<void> => invoke("clear_profile_image", { kind }),
-  setProfileMediaFile:  (kind: "avatar" | "banner" | "music" | `banner${2 | 3}`, path: string): Promise<{ ver: number; path: string }> => invoke("set_profile_media_file", { kind, path }),
+  setProfileMediaFile:  (kind: string, path: string): Promise<{ ver: number; path: string }> => invoke("set_profile_media_file", { kind, path }),
   profileMediaPath:     (username: string, kind: string, ver: number): Promise<string | null> => invoke("profile_media_path", { username, kind, ver }),
 
   // Media library management
@@ -273,11 +273,11 @@ export const api = {
   saveTempFile:       (name: string, bytes: number[]): Promise<string>                  => invoke("save_temp_file", { name, bytes }),
   /** Raw bytes onto a file in tmp/ (a recording, piece by piece): `name` starts one, `path` appends. */
   /** Voice-to-text (stt.rs): the model is downloaded once, then works offline. */
-  sttStatus:          (): Promise<{ supported: boolean; ready: boolean; size: number; downloading: boolean }> => invoke("stt_status"),
-  sttDownload:        (): Promise<void>                                 => invoke("stt_download"),
-  sttDelete:          (): Promise<void>                                 => invoke("stt_delete"),
+  sttStatus:          (model?: string): Promise<{ supported: boolean; ready: boolean; legacy: boolean; size: number; downloading: boolean }> => invoke("stt_status", { model }),
+  sttDownload:        (model?: string): Promise<void>                                 => invoke("stt_download", { model }),
+  sttDelete:          (model?: string): Promise<void>                                 => invoke("stt_delete", { model }),
   /** 16 kHz mono s16le samples as the raw body. */
-  sttTranscribe:      (pcm: Uint8Array): Promise<string>                => invoke("stt_transcribe", { pcm: Array.from(pcm) }),
+  sttTranscribe:      (pcm: Uint8Array, language: string | null = null, model?: string): Promise<string> => invoke("stt_transcribe", { pcm: Array.from(pcm), language, model }),
   onSttProgress:      (fn: (p: { done: number; total: number }) => void) => listen<{ done: number; total: number }>("aqua://stt-progress", (e) => fn(e.payload)),
   tempAppend:         (bytes: Uint8Array, at: { name?: string; path?: string }): Promise<string> =>
     invoke("temp_append", bytes, { headers: { "x-name": at.name ?? "", "x-path": at.path ?? "" } }),
@@ -321,7 +321,9 @@ export const api = {
   /** Re-send a file with a "Forwarded from" header (JSON). */
   forwardFile:        (peer_id: string, file_path: string, header: string | null, category?: string | null): Promise<AttachResult> => invoke("forward_file", { peerId: peer_id, filePath: file_path, header, category: category ?? null }),
   attachFileAs:       (peerId: string, filePath: string, mode: "file" | "media" | "compressed" | "live" | "live-loop" | "live-bounce" | "once", caption?: string): Promise<AttachResult> => invoke("attach_file_as", { peerId, filePath, mode, caption: caption || null }),
-  attachBytes:        (peerId: string, name: string, mime: string, bytes: number[], caption?: string): Promise<AttachResult> => invoke("attach_bytes", { peerId, name, mime, bytes, caption: caption || null }),
+  sendEditedVideo: (peerId: string, filePath: string, startMs: number, endMs: number | null, mute: boolean, rotation: number, caption?: string): Promise<AttachResult> =>
+    invoke("send_edited_video", { peerId, filePath, startMs, endMs, mute, rotation, caption: caption ?? null }),
+  attachBytes:        (peerId: string, name: string, mime: string, bytes: number[], caption?: string, viewSeconds: number | null = null): Promise<AttachResult> => invoke("attach_bytes", { peerId, name, mime, bytes, caption: caption || null, viewSeconds }),
   downloadFile:       (peer_id: string, message_id: string): Promise<DownloadResult> => invoke("download_file", { peerId: peer_id, messageId: message_id }),
   /** A video sealed in pieces: a URL that plays while it downloads (saved when done). */
   streamFile:         (peerId: string, messageId: string): Promise<string> => invoke("stream_file", { peerId, messageId }),
@@ -363,7 +365,7 @@ export const api = {
   /** The on-device detector's look at a local picture (src/nsfw.rs); null: not a picture it reads. */
   nsfwCheck:          (path: string): Promise<{ explicit: boolean; level: number } | null> => invoke("nsfw_check", { path }),
   restoreStoryFile:   (media: ArticleMedia, local?: string): Promise<boolean>      => invoke("restore_story_file", { media, local: local ?? null }),
-  prepareBannerVideo: (path: string): Promise<string>                                  => invoke("prepare_banner_video", { path }),
+  prepareBannerVideo: (path: string, square = false): Promise<string>                  => invoke("prepare_banner_video", { path, square }),
   gpuStatus:          (): Promise<GpuStatus> => invoke("gpu_status"),
   setDmabuf:          (on: boolean): Promise<void> => invoke("set_dmabuf", { on }),
   confirmDmabuf:      (): Promise<void> => invoke("confirm_dmabuf"),
@@ -388,6 +390,7 @@ export const api = {
   listSounds:         (): Promise<{ id: string; name: string; path: string }[]>    => invoke("list_sounds"),
   saveSound:          (name: string, bytes: number[]): Promise<{ id: string; name: string; path: string }> => invoke("save_sound", { name, bytes }),
   deleteSound:        (id: string): Promise<void>                                  => invoke("delete_sound", { id }),
+  writeAceFile:       (path: string, bytes: number[]): Promise<void>                => invoke("write_theme_file", { path, bytes }),
   writeThemeFile:     (path: string, text: string): Promise<void>                   => invoke("write_theme_file", { path, text }),
   readThemeFile:      (path: string): Promise<ArrayBuffer>                               => invoke("read_theme_file", { path }),
   prepareBluetooth: (): Promise<void> => invoke("mesh_prepare_bluetooth"),

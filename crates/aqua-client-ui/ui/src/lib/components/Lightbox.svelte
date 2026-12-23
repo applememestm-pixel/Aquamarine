@@ -4,6 +4,7 @@
   export interface GalleryItem {
     url: string;
     kind: "image" | "video";
+    avatar?: boolean;
     name?: string;
     path?: string | null;
     size?: number;
@@ -13,7 +14,12 @@
   /** Back-compat alias for single-item callers. */
   export type LightboxItem = GalleryItem;
 
-  interface GalleryState { items: GalleryItem[]; index: number }
+  interface GalleryState {
+    items: GalleryItem[];
+    index: number;
+    presentation?: "profile";
+    origin?: DOMRectReadOnly;
+  }
 
   export const gallery = writable<GalleryState | null>(null);
   /** Currently shown item (or null when closed). */
@@ -21,10 +27,10 @@
 
   let enteredFullscreen = false;
 
-  export function openGallery(items: GalleryItem[], index: number): void {
+  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile", origin?: DOMRectReadOnly): void {
     if (!items || items.length === 0) return;
     const i = Math.max(0, Math.min(items.length - 1, Math.floor(index) || 0));
-    gallery.set({ items: [...items], index: i });
+    gallery.set({ items: [...items], index: i, presentation, origin });
   }
 
   export function openLightbox(item: GalleryItem): void {
@@ -43,7 +49,9 @@
 </script>
 
 <script lang="ts">
+  import { avatarDisplay } from "../avatarDisplay";
   import { onMount, tick } from "svelte";
+  import { compositedMotionMs } from "../motion";
   import { save } from "@tauri-apps/plugin-dialog";
   import MediaPlayer from "./MediaPlayer.svelte";
   import { probeMedia } from "../imageTools";
@@ -75,6 +83,8 @@
     return () => document.documentElement.classList.remove("lb-open");
   });
   const isImage = $derived(cur?.kind === "image");
+  const isProfile = $derived($gallery?.presentation === "profile");
+  const fitPad = $derived(isProfile ? 0 : FIT_PAD);
 
   // ── Per-item view state ─────────────────────────────────────
   let loading = $state(true);
@@ -82,6 +92,10 @@
   let settled = $state(false);       // enables transform transitions after first layout
   let natW = $state(0);
   let natH = $state(0);
+  let pendingRotation = $state<number | null>(null);
+  let rotationFrame = 0;
+  let fitFrame = 0;
+  let imageEl = $state<HTMLImageElement>();
   let rot = $state(0);               // cumulative degrees (multiples of 90)
   let fitMode = $state(true);
   let zoomState = $state(1);
@@ -93,26 +107,58 @@
 
   let stageEl = $state<HTMLDivElement | null>(null);
   let stripEl = $state<HTMLDivElement | null>(null);
-  // Video thumbnails of the strip: a frame of each (was a bare ▶ square).
+  let stripReady = $state(false);
   let posters = $state<Record<string, string>>({});
-  const probing = new Set<string>();
+  const triedPosters = new Set<string>();
+  let probing = false;
+  let lastDirection = 1;
+
   $effect(() => {
-    for (const it of items) {
-      if (it.kind !== "video" || posters[it.url] || probing.has(it.url)) continue;
-      probing.add(it.url);
-      void streamable(it.url).then((u) => probeMedia(u, "video", 6000)).then((r) => { if (r.poster) posters = { ...posters, [it.url]: r.poster }; }).catch(() => {});
-    }
+    void items;
+    stripReady = false;
+    posters = {};
+    triedPosters.clear();
   });
+
+  $effect(() => {
+    const list = items;
+    const item = cur;
+    const i = index;
+    if (!item || loading || pendingRotation !== null) return;
+    const timer = setTimeout(() => {
+      stripReady = true;
+      if (IS_MOBILE || item.kind !== "image" || probing || list.length < 2) return;
+      const next = list[(i + lastDirection + list.length) % list.length];
+      if (next.kind !== "video" || triedPosters.has(next.url)) return;
+      triedPosters.add(next.url);
+      probing = true;
+      void streamable(next.url).then((url) => probeMedia(url, "video", 1800)).then((result) => {
+        if (result.poster && $gallery?.items === list) posters = { ...posters, [next.url]: result.poster };
+      }).catch(() => {}).finally(() => { probing = false; });
+    }, 180);
+    return () => clearTimeout(timer);
+  });
+
+  function visibleThumb(node: HTMLImageElement, url: string) {
+    if (typeof IntersectionObserver === "undefined") { node.src = url; return; }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry?.isIntersecting) return;
+      node.src = url;
+      observer.disconnect();
+    }, { root: node.closest(".lb-strip") });
+    observer.observe(node);
+    return { destroy: () => observer.disconnect() };
+  }
   let stageW = $state(0);
   let stageH = $state(0);
 
-  const quarter = $derived((((rot / 90) % 4) + 4) % 4);
+  const quarter = $derived(((((pendingRotation ?? rot) / 90) % 4) + 4) % 4);
   const sideways = $derived(quarter % 2 === 1);
   const rotW = $derived(sideways ? natH : natW);
   const rotH = $derived(sideways ? natW : natH);
   const fitZoom = $derived(
     natW && natH && stageW && stageH
-      ? Math.min(1, Math.max(0.01, (stageW - FIT_PAD) / rotW), Math.max(0.01, (stageH - FIT_PAD) / rotH))
+      ? Math.min(1, Math.max(0.01, (stageW - fitPad) / rotW), Math.max(0.01, (stageH - fitPad) / rotH))
       : 1,
   );
   const minZoom = $derived(Math.min(MIN_ZOOM, fitZoom));
@@ -129,6 +175,9 @@
   // Reset whenever the gallery (re)opens or the index changes — every store set is a new object.
   $effect(() => {
     const g = $gallery;
+    cancelAnimationFrame(rotationFrame);
+    cancelAnimationFrame(fitFrame);
+    pendingRotation = null;
     loading = true;
     failed = false;
     settled = false;
@@ -142,23 +191,15 @@
     if (g && g.items[g.index]?.kind === "video") loading = false;
   });
 
-  // Preload neighbours.
-  $effect(() => {
-    if (!$gallery || total < 2) return;
-    for (const d of [-1, 1]) {
-      const it = items[(index + d + total) % total];
-      if (it && it.kind === "image") { const im = new Image(); im.decoding = "async"; im.src = it.url; }
-    }
-  });
-
   // Keep the active thumbnail in view.
   $effect(() => {
     const i = index;
     const strip = stripEl;
     if (!strip) return;
     tick().then(() => {
+      if (index !== i || stripEl !== strip) return;
       const el = strip.children[i] as HTMLElement | undefined;
-      el?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+      if (el) strip.scrollLeft = el.offsetLeft + (el.offsetWidth - strip.clientWidth) / 2;
     });
   });
 
@@ -173,11 +214,37 @@
 
   function onImgLoad(e: Event) {
     const img = e.currentTarget as HTMLImageElement;
+    if (img !== imageEl) return;
     natW = img.naturalWidth || 1;
     natH = img.naturalHeight || 1;
+    if (isProfile && stageEl) {
+      const bounds = stageEl.getBoundingClientRect();
+      stageW = bounds.width;
+      stageH = bounds.height;
+      animateProfilePhoto(img, bounds);
+    }
     loading = false;
     failed = false;
-    requestAnimationFrame(() => requestAnimationFrame(() => { settled = true; }));
+    fitFrame = requestAnimationFrame(() => {
+      fitFrame = requestAnimationFrame(() => { if (imageEl === img) settled = true; });
+    });
+  }
+  function animateProfilePhoto(img: HTMLImageElement, bounds: DOMRectReadOnly) {
+    const duration = compositedMotionMs(220);
+    if (!duration || !img.animate || !stageW || !stageH) return;
+    const origin = $gallery?.origin;
+    if (!origin?.width || !origin.height) {
+      img.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 140, easing: "ease-out" });
+      return;
+    }
+
+    const x = origin.x + origin.width / 2 - (bounds.x + bounds.width / 2);
+    const y = origin.y + origin.height / 2 - (bounds.y + bounds.height / 2);
+    const initialScale = Math.min(fitZoom, origin.width / natW, origin.height / natH) / layoutK;
+    img.animate([
+      { opacity: 0, transform: `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${initialScale})` },
+      { opacity: 1, transform: `translate(-50%, -50%) translate(0px, 0px) scale(${fitZoom / layoutK})` },
+    ], { duration, easing: "cubic-bezier(.2,.7,.2,1)" });
   }
   function onImgError() { loading = false; failed = true; }
 
@@ -186,12 +253,13 @@
     const g = $gallery;
     if (!g || g.items.length < 2) return;
     const n = g.items.length;
-    gallery.set({ items: g.items, index: (g.index + delta + n) % n });
+    lastDirection = Math.sign(delta);
+    gallery.set({ ...g, index: (g.index + delta + n) % n, origin: undefined });
   }
   function jump(i: number) {
     const g = $gallery;
     if (!g || i === g.index) return;
-    gallery.set({ items: g.items, index: i });
+    gallery.set({ ...g, index: i, origin: undefined });
   }
 
   // ── Zoom / pan ──────────────────────────────────────────────
@@ -236,10 +304,18 @@
   }
 
   function rotate() {
-    if (!isImage || loading || failed) return;
-    rot = (rot + 90) % 360;
-    if (rot === 0) settled = false, requestAnimationFrame(() => requestAnimationFrame(() => (settled = true)));
+    if (!isImage || loading || failed || pendingRotation !== null) return;
+    const next = rot + 90;
+    if (!compositedMotionMs(1)) { rot = next; return; }
+    // Commit the new fit and pan bounds before starting the turn.
+    pendingRotation = next;
     if (!fitMode) { tx = panX; ty = panY; }
+    rotationFrame = requestAnimationFrame(() => {
+      rotationFrame = requestAnimationFrame(() => {
+        rot = next;
+        pendingRotation = null;
+      });
+    });
   }
 
   // Drag-to-pan
@@ -309,6 +385,7 @@
   }
   function onPointerUp(e: PointerEvent) {
     pinchUp(e);
+    if (e.type === "pointercancel") swipe = null;
     if (swipe && e.pointerId === swipe.id) {
       const dx = e.clientX - swipe.x, dy = e.clientY - swipe.y;
       swipe = null;
@@ -324,9 +401,26 @@
     drag = null;
     dragging = false;
   }
+  let showPhotoTools = $state(false);
+  let hidePhotoTools: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    void cur;
+    showPhotoTools = false;
+    return () => clearTimeout(hidePhotoTools);
+  });
+  function keepPhotoTools() {
+    clearTimeout(hidePhotoTools);
+    hidePhotoTools = setTimeout(() => (showPhotoTools = false), 7000);
+  }
   function onStageClick(e: MouseEvent) {
     if (suppressClick) { suppressClick = false; return; }
     const tgt = e.target as HTMLElement;
+    if (IS_MOBILE && isImage && !tgt.closest("button")) {
+      showPhotoTools = !showPhotoTools;
+      if (showPhotoTools) keepPhotoTools();
+      else clearTimeout(hidePhotoTools);
+      return;
+    }
     if (tgt === stageEl || tgt.classList.contains("lb-center")) closeLightbox();
   }
 
@@ -387,30 +481,7 @@
     }
   }
 
-  async function renderPng(url: string, quarterTurns: number): Promise<Blob> {
-    const src = await (await fetch(url)).blob();
-    const obj = URL.createObjectURL(src);
-    try {
-      const img = new Image();
-      img.src = obj;
-      await img.decode();
-      const w = img.naturalWidth, h = img.naturalHeight;
-      const side = quarterTurns % 2 === 1;
-      const c = document.createElement("canvas");
-      c.width = side ? h : w;
-      c.height = side ? w : h;
-      const ctx = c.getContext("2d");
-      if (!ctx) throw new Error("no 2d context");
-      ctx.translate(c.width / 2, c.height / 2);
-      ctx.rotate((quarterTurns * Math.PI) / 2);
-      ctx.drawImage(img, -w / 2, -h / 2);
-      return await new Promise<Blob>((res, rej) =>
-        c.toBlob((b) => (b ? res(b) : rej(new Error("toBlob failed"))), "image/png"));
-    } finally {
-      URL.revokeObjectURL(obj);
-    }
-  }
-
+  import { renderPng, copyPng } from "../imageClipboard";
   async function copyImage() {
     const it = cur;
     if (!it || it.kind !== "image" || busy) return;
@@ -418,7 +489,7 @@
     try {
       // Pass a promise so the clipboard call happens inside the user gesture (WebKit requirement).
       const pending = renderPng(it.url, quarter);
-      await navigator.clipboard.write([new ClipboardItem({ "image/png": pending })]);
+      await copyPng(pending);
       showToast(tr("Image copied"));
     } catch (err) {
       console.error("lightbox copy failed", err);
@@ -481,6 +552,8 @@
     window.addEventListener("keydown", onKey, true);
     document.addEventListener("fullscreenchange", onFs);
     return () => {
+      cancelAnimationFrame(rotationFrame);
+      cancelAnimationFrame(fitFrame);
       window.removeEventListener("keydown", onKey, true);
       document.removeEventListener("fullscreenchange", onFs);
     };
@@ -489,12 +562,12 @@
   // A big photo drawn at its full size and scaled down tore into tiles on
   // Android after zooming in and out (one huge GPU layer): it's laid out at
   // most 2048 px on its long side and the scale makes up the rest.
-  const layoutK = $derived(natW && natH ? Math.min(1, 2048 / Math.max(natW, natH)) : 1);
+  const layoutK = $derived(natW && natH ? Math.min(1, (IS_MOBILE ? 1280 : 2048) / Math.max(natW, natH)) : 1);
   const imgStyle = $derived(
     natW
       ? `width:${natW * layoutK}px;height:${natH * layoutK}px;` +
         `transform:translate(-50%,-50%) translate(${panX}px,${panY}px) rotate(${rot}deg) scale(${zoom / layoutK});` +
-        `transition:${dragging || !settled ? "none" : "transform 0.18s cubic-bezier(.2,.7,.2,1)"};`
+        `transition:${dragging || !settled || pendingRotation !== null ? "none" : "transform 0.16s cubic-bezier(.2,.7,.2,1)"};`
       : "transform:translate(-50%,-50%);",
   );
 </script>
@@ -505,9 +578,12 @@
 {/snippet}
 
 {#if $gallery && cur}
-  <div class="lb fullscreen-layer" role="dialog" aria-modal="true" aria-label={fileName(cur)}>
+  <div class="lb fullscreen-layer" class:profile-view={isProfile} class:clean-photo={IS_MOBILE && isImage} class:photo-tools={showPhotoTools} role="dialog" aria-modal="true" aria-label={fileName(cur)}>
+    {#if isProfile}
+      <div class="profile-shade" aria-hidden="true" style:animation-duration={`${compositedMotionMs(200)}ms`}></div>
+    {/if}
     <!-- Top bar -->
-    <header class="lb-top">
+    <header class="lb-top" inert={IS_MOBILE && isImage && !showPhotoTools}>
       <div class="lb-info">
         {#if total > 1}
           <span class="lb-count" title={$t("{n} of {total}", { n: index + 1, total })}>{index + 1} / {total}</span>
@@ -515,18 +591,18 @@
         {/if}
         <span class="lb-name" title={fileName(cur)}>{fileName(cur)}</span>
         {#if humanSize(cur.size)}<span class="dot">·</span><span class="meta">{humanSize(cur.size)}</span>{/if}
-        {#if cur.from}<span class="dot">·</span><span class="meta from">{cur.from}</span>{/if}
+        {#if cur.from && !isProfile}<span class="dot">·</span><span class="meta from">{cur.from}</span>{/if}
         {#if cur.time}<span class="dot">·</span><span class="meta">{cur.time}</span>{/if}
       </div>
       <div class="lb-actions">
         {#if isImage}
-          <button class="gbtn" onclick={rotate} disabled={loading || failed} title={$t("Rotate (R)")} aria-label={$t("Rotate")}>
+          <button class="gbtn" onclick={rotate} disabled={loading || failed || pendingRotation !== null} title={$t("Rotate (R)")} aria-label={$t("Rotate")}>
             {@render ico("M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7")}
           </button>
         {/if}
-        <button class="gbtn" onclick={saveAs} disabled={busy} title={$t("Save as…")} aria-label={$t("Save as…")}>
+        {#if !IS_MOBILE || !isImage}<button class="gbtn" onclick={saveAs} disabled={busy} title={$t("Save as…")} aria-label={$t("Save as…")}>
           {@render ico("M12 4v11M7 10l5 5 5-5M5 20h14")}
-        </button>
+        </button>{/if}
         {#if isImage}
           <button class="gbtn" onclick={copyImage} disabled={busy || loading || failed} title={$t("Copy image")} aria-label={$t("Copy image")}>
             {@render ico("M9 9h11v11H9zM5 15H4V4h11v1")}
@@ -541,7 +617,7 @@
             {@render ico("M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5")}
           {/if}
         </button>
-        <button data-x class="gbtn close" onclick={closeLightbox} title={$t("Close (Esc)")} aria-label={$t("Close")}>
+        <button data-x data-keep-x class="gbtn close" onclick={closeLightbox} title={$t("Close (Esc)")} aria-label={$t("Close")}>
           {@render ico("M6 6l12 12M18 6L6 18")}
         </button>
       </div>
@@ -567,8 +643,11 @@
           <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
           <img
             class="lb-img"
+            bind:this={imageEl}
+            decoding="async"
+            fetchpriority="high"
             class:hidden={loading || failed}
-            src={cur.url}
+            src={(cur.avatar ? $avatarDisplay(cur.url) : cur.url) || undefined}
             alt={fileName(cur)}
             draggable="false"
             style={imgStyle}
@@ -608,11 +687,11 @@
 
     <!-- Thumbnails -->
     {#if total > 1}
-      <div class="lb-strip" bind:this={stripEl}>
+      <div class="lb-strip" bind:this={stripEl} inert={IS_MOBILE && isImage && !showPhotoTools}>
         {#each items as it, i (i)}
           <button class="thumb" class:active={i === index} onclick={() => jump(i)} title={fileName(it)} aria-label={fileName(it)}>
             {#if it.kind === "image"}
-              <img src={it.url} alt="" loading="lazy" draggable="false" />
+              {#if stripReady}<img use:visibleThumb={it.url} alt="" decoding="async" draggable="false" />{/if}
             {:else}
               <span class="vthumb" style:background-image={posters[it.url] ? `url("${posters[it.url]}")` : undefined}>
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
@@ -625,7 +704,7 @@
 
     <!-- Bottom bar -->
     {#if isImage || total > 1}
-    <footer class="lb-bottom">
+    <footer class="lb-bottom" inert={IS_MOBILE && isImage && !showPhotoTools}>
       {#if total > 1 && !IS_MOBILE}
         <button class="gbtn" onclick={() => go(-1)} title={$t("Previous (←)")} aria-label={$t("Previous")}>
           {@render ico("M15 5l-7 7 7 7")}
@@ -678,9 +757,18 @@
     user-select: none;
     -webkit-user-select: none;
   }
+  @media (max-width: 720px) {
+    .lb { background: #020306; animation: none; }
+    .lb, .lb .gbtn, .lb .phb { backdrop-filter: none; -webkit-backdrop-filter: none; }
+  }
   @keyframes lb-fade { from { opacity: 0; } to { opacity: 1; } }
 
   /* ── Bars ─────────────────────────────── */
+  .clean-photo :is(.lb-top, .lb-bottom, .lb-strip) { position: absolute; z-index: 4; left: 0; right: 0; transition: opacity .16s ease; }
+  .clean-photo .lb-top { top: 0; }
+  .clean-photo .lb-bottom { bottom: 0; }
+  .clean-photo .lb-strip { bottom: calc(60px + var(--sab, 0px)); }
+  .clean-photo:not(.photo-tools) :is(.lb-top, .lb-bottom, .lb-strip) { opacity: 0; pointer-events: none; }
   .lb-top {
     flex: none;
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -783,6 +871,30 @@
     box-shadow: 0 10px 60px rgba(0, 0, 0, 0.55);
     -webkit-user-drag: none;
   }
+  :global(html.phone) .lb-img { box-shadow: none; }
+  .lb.profile-view {
+    background: transparent !important;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    animation: none;
+  }
+  .profile-shade {
+    position: absolute;
+    inset: 0;
+    background: #020306;
+    animation: lb-fade ease-out both;
+    pointer-events: none;
+  }
+  .profile-view .lb-img { border-radius: 0; box-shadow: none; }
+  .profile-view :is(.gbtn, .phb) {
+    border: 0;
+    background: transparent;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .profile-view .gbtn:hover:not(:disabled) { box-shadow: none; }
+  :global(html.phone) .profile-view .lb-top { flex-wrap: nowrap; }
+  :global(html.phone) .profile-view .lb-info { flex: 1 1 auto; order: 0; }
   .lb-img.hidden { opacity: 0; pointer-events: none; }
   .lb-center {
     position: absolute; inset: 0;
@@ -852,7 +964,7 @@
     background: rgba(255, 255, 255, 0.06);
     cursor: pointer;
     opacity: 0.5;
-    transition: opacity 0.15s, border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+    transition: opacity 0.1s;
   }
   .thumb:first-child { margin-left: auto; }
   .thumb:last-child { margin-right: auto; }

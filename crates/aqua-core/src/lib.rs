@@ -27,6 +27,7 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_debug_implementations)]
 
+pub mod avatar;
 pub mod crypto;
 pub mod keys;
 pub mod x3dh;

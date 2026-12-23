@@ -1,5 +1,6 @@
 <script lang="ts">
   import { streamSrc } from "../media";
+  import { calm } from "../motion";
   import { t, tr, lang } from "../i18n";
   import { api, assetUrl } from "../tauri";
   import { openGallery, type GalleryItem } from "./Lightbox.svelte";
@@ -97,7 +98,7 @@
     const apply = () => { cols = n; try { localStorage.setItem(COLS_KEY, String(n)); } catch { /* none */ } };
     const d = document as Document & { startViewTransition?: (f: () => void) => unknown };
     // The cells glide to their new places where the WebView can.
-    if (d.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) d.startViewTransition(apply); else apply();
+    if (d.startViewTransition && !calm()) d.startViewTransition(apply); else apply();
   }
   const dist = (e: TouchEvent) => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
   function gridTouchStart(e: TouchEvent) { if (e.touches.length === 2) { pinchFrom = dist(e); pinchScale = 1; } }
@@ -191,7 +192,7 @@
 </script>
 
 {#snippet grid(list: Item[])}
-  <div class="sm-gridwrap" use:pinch ontouchstart={gridTouchStart} ontouchend={gridTouchEnd} ontouchcancel={gridTouchEnd}>
+  <div class="sm-gridwrap" role="group" use:pinch ontouchstart={gridTouchStart} ontouchend={gridTouchEnd} ontouchcancel={gridTouchEnd}>
     {#each byMonth(list) as g (g.m)}
       {#if g.m && list.length > cols * 2}<div class="sm-month">{g.m}</div>{/if}
       <div class="sm-grid" style:--cols={cols} style:transform={pinchScale !== 1 ? `scale(${pinchScale})` : undefined}>

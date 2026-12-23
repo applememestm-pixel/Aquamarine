@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ownAvatar } from "../people";
   /**
    * Passcode lock screen + the "set a passcode" step new accounts go
    * through (Telegram-style local passcode with auto-lock).
@@ -149,7 +150,7 @@
     <div class="card" class:shake>
       <div class="banner" style:background={$profile.banner_url ? `center / cover no-repeat url("${$profile.banner_url}")` : `linear-gradient(135deg, ${$profile.banner_a}, ${$profile.banner_b})`}></div>
       <div class="ava">
-        {#if $profile.avatar_url}<img src={$profile.avatar_url} alt="" />{:else}<span>{(myName || "?").charAt(0).toUpperCase()}</span>{/if}
+        {#if $ownAvatar}<img src={$ownAvatar} alt="" />{:else}<span>{(myName || "?").charAt(0).toUpperCase()}</span>{/if}
       </div>
       <div class="who">
         <b>{myName}</b>

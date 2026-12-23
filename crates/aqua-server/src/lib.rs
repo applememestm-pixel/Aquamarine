@@ -2823,6 +2823,19 @@ async fn put_profile_media(
         .next()
         .unwrap_or("")
         .to_string();
+    if kind.is_avatar() && aqua_core::avatar::is_animated_avatar(&mime, &body) {
+        if body.len() > 3 * 1024 * 1024 {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "Animated avatars are limited to 3 MB".into()));
+        }
+        let uid = state.directory.authenticated_uid(&user, &dh_pub)
+            .map_err(|e| (dir_err_status(&e), e.to_string()))?
+            .ok_or((StatusCode::FORBIDDEN, "Animated avatars require Premium level 4 or higher".into()))?;
+        let star = stars::star_of(&uid).await
+            .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "Couldn't verify your Premium level. Try again shortly.".into()))?;
+        if !star.is_some_and(|star| aqua_core::avatar::may_set_animated_avatar(star.kind)) {
+            return Err((StatusCode::FORBIDDEN, "Animated avatars require Premium level 4 or higher".into()));
+        }
+    }
     let ver = state
         .directory
         .set_media(&user, &dh_pub, kind, &mime, &body)

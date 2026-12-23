@@ -31,15 +31,22 @@ export function keyQr(username: string, code: string): string {
 
 export function parseQr(text: string): QrPayload | null {
   const t = (text ?? "").trim();
+  const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return null; } };
+  // Accept both the current query encoding and older hand-built payloads.
   let m = /^aqua:@([a-z0-9_.]{3,32})(?:\?s=([^&\s]+))?$/i.exec(t);
-  if (m) return { kind: "user", username: m[1].toLowerCase(), server: m[2] ? decodeURIComponent(m[2]) : "" };
+  if (m) { const server = m[2] ? decode(m[2]) : ""; return server === null ? null : { kind: "user", username: m[1].toLowerCase(), server }; }
   m = /^aqua:key:([a-z0-9_.]{3,32}):([0-9a-z]+)$/i.exec(t);
   if (m) return { kind: "key", username: m[1].toLowerCase(), code: m[2] };
-  m = /^aqua:srv\?u=([^&\s]+)$/i.exec(t);
-  if (m) { const url = decodeURIComponent(m[1]); if (/^https?:\/\/[^\s]+$/i.test(url)) return { kind: "server", url }; }
-  m = /^aqua:join\?s=([^&\s]+)&c=([0-9a-f]{8,64})$/i.exec(t);
-  if (m) { const url = decodeURIComponent(m[1]); if (/^https?:\/\/[^\s]+$/i.test(url)) return { kind: "join", url, code: m[2].toLowerCase() }; }
-  if (/^https?:\/\/[^\s]+$/i.test(t)) return { kind: "server", url: t };
+  const validUrl = (url: string | null): url is string => !!url && /^https?:\/\/[^\s]+$/i.test(url);
+  if (/^aqua:srv\?/i.test(t)) {
+    try { const p = new URLSearchParams(t.slice(t.indexOf("?") + 1)); const url = p.get("u") ?? p.get("url"); if (validUrl(url)) return { kind: "server", url }; } catch { /* malformed payload */ }
+  }
+  if (/^aqua:join\?/i.test(t)) {
+    try { const p = new URLSearchParams(t.slice(t.indexOf("?") + 1)); const url = p.get("s") ?? p.get("url"); const code = p.get("c") ?? p.get("code");
+      if (validUrl(url) && code && /^[0-9a-f]{8,64}$/i.test(code)) return { kind: "join", url, code: code.toLowerCase() }; } catch { /* malformed payload */ }
+  }
+  // Early builds emitted a bare server URL; continue to accept it.
+  if (validUrl(t)) return { kind: "server", url: t };
   return null;
 }
 
@@ -75,6 +82,23 @@ export async function readQr(video: HTMLVideoElement, canvas: HTMLCanvasElement)
   const { default: jsQR } = await import("jsqr");
   const img = g.getImageData(0, 0, w, h);
   return jsQR(img.data, w, h, { inversionAttempts: "attemptBoth" })?.data ?? null;
+}
+
+/** Decode QR from a user-selected image, including formats without camera access. */
+export async function readQrImage(file: Blob): Promise<string | null> {
+  if (typeof createImageBitmap !== "function") throw new Error("Image QR scanning is not supported here");
+  const bitmap = await createImageBitmap(file);
+  try {
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale)), h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas"); canvas.width = w; canvas.height = h;
+    const g = canvas.getContext("2d", { willReadFrequently: true });
+    if (!g) return null;
+    g.drawImage(bitmap, 0, 0, w, h);
+    const { default: jsQR } = await import("jsqr");
+    const img = g.getImageData(0, 0, w, h);
+    return jsQR(img.data, w, h, { inversionAttempts: "attemptBoth" })?.data ?? null;
+  } finally { bitmap.close(); }
 }
 
 // ---- An invitation scanned before signing up: used by the sign-up form ----

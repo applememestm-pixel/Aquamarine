@@ -9,6 +9,7 @@
 </script>
 
 <script lang="ts">
+  import Select from "./Select.svelte";
   import { t } from "../i18n";
   let { scenario = $bindable(), enabled }: { scenario?: Scenario | null; enabled: boolean } = $props();
   const names = { message: "Message", buttons: "Buttons", wait: "Wait for reply", branch: "Match reply" } as const;
@@ -57,10 +58,7 @@
 </script>
 
 {#snippet target(value: string, change: (value: string) => void, entry = false)}
-  <select value={value} aria-label={$t(entry ? "First step" : "Next step")} onchange={(e) => change(e.currentTarget.value)}>
-    {#if !entry}<option value="">{$t("End scenario")}</option>{/if}
-    {#each Object.keys(scenario?.steps ?? {}) as id (id)}<option value={id}>{id}</option>{/each}
-  </select>
+  <Select {value} label={$t(entry ? "First step" : "Next step")} onchange={change} options={[...(entry ? [] : [{value:"",label:$t("End scenario")}]),...Object.keys(scenario?.steps ?? {}).map(id => ({value:id,label:id}))]} />
 {/snippet}
 
 <details>
@@ -94,9 +92,7 @@
         </div>
       {/each}
       <div class="row">
-        <select aria-label={$t("Step type")} bind:value={type}>
-          {#each Object.entries(names) as [id, label] (id)}<option value={id}>{$t(label)}</option>{/each}
-        </select>
+        <Select label={$t("Step type")} bind:value={type} options={(Object.keys(names) as Step["type"][]).map(id => ({value:id,label:$t(names[id])}))} />
         <button type="button" disabled={Object.keys(scenario.steps).length >= 50} onclick={add}>{$t("Add step")}</button>
         <button type="button" onclick={() => scenario = null}>{$t("Remove scenario")}</button>
       </div>

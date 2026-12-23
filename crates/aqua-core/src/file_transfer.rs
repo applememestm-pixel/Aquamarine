@@ -86,6 +86,8 @@ pub struct FileEnvelope {
     /// Text under a photo / video / file, sent in the same message (like
     /// Telegram). Older clients show the file without it.
     pub caption: Option<String>,
+    /// Maximum viewing time for a view-once photo. Older clients still see one-time media.
+    pub view_seconds: Option<u8>,
     /// Streamed encryption: the plaintext is sealed in pieces of this many
     /// bytes, each on its own (see [`encrypt_file_streaming`]), so a video
     /// plays while it is still downloading. `None`: one sealed piece.
@@ -111,6 +113,8 @@ struct WireEnvelope<'a> {
     cap:   Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ch:    Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    view:  Option<u8>,
 }
 
 impl FileEnvelope {
@@ -127,6 +131,7 @@ impl FileEnvelope {
             pack:  self.pack.as_deref(),
             cap:   self.caption.as_deref().filter(|c| !c.is_empty()),
             ch:    self.chunk,
+            view:  self.view_seconds,
         };
         let json = serde_json::to_string(&wire).expect("wire envelope serializes");
         format!("{OFFER_PREFIX}{json}")
@@ -157,6 +162,7 @@ impl FileEnvelope {
             cap: Option<String>,
             #[serde(default)]
             ch: Option<u32>,
+            view: Option<u8>,
         }
         let w: Owned = serde_json::from_str(payload)
             .map_err(|e| FileError::BadJson(e.to_string()))?;
@@ -177,6 +183,11 @@ impl FileEnvelope {
             (w.size > MAX_FILE_SIZE && w.ch != Some(STREAM_CHUNK)) {
             return Err(FileError::TooLarge);
         }
+        let view_seconds = if w.cat.as_deref() == Some("once") {
+            w.view.filter(|seconds| (1..=60).contains(seconds))
+        } else {
+            None
+        };
         Ok(FileEnvelope {
             cid: w.cid,
             key,
@@ -187,6 +198,7 @@ impl FileEnvelope {
             category: w.cat,
             pack: w.pack.filter(|p| p.len() <= 128),
             caption: w.cap.map(|c| c.chars().take(4096).collect::<String>()).filter(|c| !c.trim().is_empty()),
+            view_seconds,
             chunk: w.ch.filter(|c| (MIN_CHUNK..=MAX_CHUNK).contains(c)),
         })
     }
@@ -239,6 +251,7 @@ pub fn encrypt_file_with_category(
             category,
             pack: None,
             caption: None,
+            view_seconds: None,
             chunk: None,
         },
         ciphertext,
@@ -330,7 +343,7 @@ pub fn encrypt_file_to(
     }
     Ok(FileEnvelope {
         cid: format!("{:x}", digest.finalize()), key, nonce, filename: filename.to_owned(),
-        size, mime, category, pack: None, caption: None, chunk: Some(STREAM_CHUNK),
+        size, mime, category, pack: None, caption: None, view_seconds: None, chunk: Some(STREAM_CHUNK),
     })
 }
 
@@ -532,6 +545,20 @@ mod tests {
 
         let back = FileEnvelope::from_message_text(&text).unwrap();
         assert_eq!(back, env);
+    }
+
+    #[test]
+    fn viewing_time_only_applies_to_once_media() {
+        let (mut envelope, _) = encrypt_file(b"photo", "photo.jpg", Some("image/jpeg".into())).unwrap();
+        envelope.category = Some("once".into());
+        envelope.view_seconds = Some(10);
+        assert_eq!(FileEnvelope::from_message_text(&envelope.to_message_text()).unwrap(), envelope);
+
+        envelope.view_seconds = Some(61);
+        assert_eq!(FileEnvelope::from_message_text(&envelope.to_message_text()).unwrap().view_seconds, None);
+        envelope.category = None;
+        envelope.view_seconds = Some(10);
+        assert_eq!(FileEnvelope::from_message_text(&envelope.to_message_text()).unwrap().view_seconds, None);
     }
 
     #[test]

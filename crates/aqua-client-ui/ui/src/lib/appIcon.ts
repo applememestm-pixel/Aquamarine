@@ -1,5 +1,5 @@
 /**
- * The app's logo — the green orbit with a star (public/logo.webp, the same
+ * The app's logo — the aquamarine wave (public/logo.webp, the same
  * picture as the installed icons; tools/brand_icons.py makes them all). Settings → Appearance can swap
  * it for the user's own square picture. The result feeds the title bar, the
  * nav rail, the favicon and the window / taskbar icon (X11, Windows, macOS;
@@ -13,11 +13,13 @@ import { IS_WINDOWS } from "./platform";
 /** "theme" / "preset" are left over from the old drawn logo: shown as the default. */
 export interface AppIconSetting { mode: "default" | "custom" | "theme" | "preset"; preset?: string; custom?: string }
 
+export const waveIcons = ["pearl", "tide", "crystal", "bubbles"];
 export const DEFAULT_ICON = "/logo.webp";
 
 export const appIconUrl = derived(settings, (s) => resolveIcon(s.appIcon), DEFAULT_ICON);
 
 export function resolveIcon(a: AppIconSetting | undefined): string {
+  if (a?.mode === "preset" && a.preset && waveIcons.includes(a.preset)) return "/" + a.preset + ".webp";
   return a?.mode === "custom" && a.custom ? a.custom : DEFAULT_ICON;
 }
 

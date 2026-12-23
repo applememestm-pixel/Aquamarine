@@ -73,6 +73,7 @@
 </script>
 
 <script lang="ts">
+  import { askConfirm } from "./Confirm.svelte";
   import { t, tr } from "../i18n";
   import { onMount } from "svelte";
   import { showToast } from "./Toast.svelte";
@@ -89,7 +90,9 @@
     if (!text || !v) return;
     const r = parseQr(text);
     if (!r || r.kind !== "key") { showToast(tr("That QR code isn't a key check")); return; }
-    if (r.code.toLowerCase() === v.hex.replace(/\s+/g, "").toLowerCase()) markVerified();
+    if (r.code.toLowerCase() === v.hex.replace(/\s+/g, "").toLowerCase()) {
+      if ((await askConfirm({title: tr("The safety codes match. Mark this contact's encryption key as verified?")}))) markVerified();
+    }
     else showToast(tr("The codes are different — this is not the same key. Don't trust this chat until you find out why."), 8000);
   }
 

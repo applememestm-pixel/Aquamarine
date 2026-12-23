@@ -11,64 +11,138 @@
  * Before, only the open chat had a history entry: Back with a sheet or a
  * menu open, or on the Files / Contacts tab, closed the whole app.
  *
- * Settings keeps its own entries (section → list → closed); while it's
- * open its pops are left to it.
+ * Settings registers its list and detail page in the same stack.
  */
-type Closer = { id: number; close: () => void; el?: Element };
+import { compositedMotionMs } from "./motion";
+
+type BackDirection = -1 | 1;
+type BackGesture = { move: (direction: BackDirection, progress: number) => void; cancel: () => void };
+type Closer = { id: number; close: (direction?: BackDirection) => void; el?: Element; gesture?: BackGesture };
 const stack: Closer[] = [];
 let guard = false;
-let ignore = 0;
+let removingGuard = false;
 let seq = 0;
 
 function ensureGuard() {
-  if (guard) return;
+  if (guard || removingGuard) return;
   try { history.pushState({ aquaBack: true }, ""); guard = true; } catch { /* ignore */ }
+}
+
+function releaseGuardIfEmpty() {
+  if (stack.length || !guard) return;
+  guard = false;
+  removingGuard = true;
+  try { history.back(); } catch { removingGuard = false; }
 }
 
 /** Register a way to close something; returns `release` for when it closes
  *  by other means (a tap on ×, a swipe…). Svelte: `$effect(() => { if (open) return onBack(close); })`. */
-export function onBack(close: () => void): () => void {
-  const c = { id: ++seq, close };
+export function onBack(close: Closer["close"], gesture?: BackGesture): () => void {
+  const c = { id: ++seq, close, gesture };
   stack.push(c);
   ensureGuard();
   return () => {
     const i = stack.indexOf(c);
     if (i < 0) return; // already closed by Back
     stack.splice(i, 1);
-    if (!stack.length && guard && !settingsOpen()) {
-      guard = false;
-      ignore++;
-      try { history.back(); } catch { ignore--; }
-    }
+    releaseGuardIfEmpty();
   };
 }
 
-const settingsOpen = () => document.body.classList.contains("settings-open") || !!history.state?.aquaSettings;
+/** Android predictive Back owns this animation. Touch gestures inside the
+ * screen remain independent (reply, scrolling, media and folder navigation). */
+export function onScreenBack(element: () => HTMLElement | null, close: () => void) {
+  let offset = 0;
+  let animation: Animation | undefined;
+  let finishing = false;
+  function slide(x: number) { return 'translate3d(' + x + 'px,0,0)'; }
+  function settle(direction?: BackDirection) {
+    const el = element();
+    const duration = compositedMotionMs(230);
+    if (!el || !duration || !direction && !offset) {
+      if (el) el.style.removeProperty("translate");
+      if (finishing) close();
+      return;
+    }
+    animation?.cancel();
+    el.style.removeProperty("translate");
+    animation = el.animate([{transform: slide(offset)}, {transform: slide((direction ?? 0) * window.innerWidth)}],
+      {duration, easing:"cubic-bezier(.22,.72,.22,1)", fill:"both"});
+    offset = 0;
+    animation.onfinish = () => {
+      animation?.cancel();
+      if (finishing) {
+        el.dataset.backComplete = "true";
+        close();
+      }
+    };
+  }
+  const release = onBack(direction => {
+    finishing = true;
+    settle(direction);
+  }, {
+    move(direction, progress) {
+      const el = element();
+      if (!el || !compositedMotionMs(1)) return;
+      animation?.cancel();
+      offset = direction * progress * window.innerWidth;
+      el.style.translate = offset + "px";
+    },
+    cancel() { settle(); }
+  });
+  return () => { release(); animation?.cancel(); element()?.style.removeProperty("translate"); };
+}
 
 function onBackEl(el: Element, close: () => void): () => void {
-  const release = onBack(close);
+  const release = el instanceof HTMLElement && el.hasAttribute("data-phone-full")
+    ? onScreenBack(() => el, close) : onBack(close);
   const top = stack[stack.length - 1];
   if (top) top.el = el;
   return release;
 }
 
 /** Close the newest open thing, as Back does (Esc on a phone keyboard, a swipe…). */
-export function backOnce(): boolean {
+export function backOnce(direction?: BackDirection): boolean {
   const top = stack.pop();
   if (!top) return false;
-  try { top.close(); } catch (e) { console.warn("[back]", e); }
+  try { top.close(direction); } catch (e) { console.warn("[back]", e); }
+  releaseGuardIfEmpty();
   return true;
 }
 
 export function startBack(): () => void {
+  // Some Android builds send Back without a side after taking over an
+  // edge touch. Only remember a cancelled, single-finger edge contact.
+  let edge: BackDirection | undefined;
+  let cancelledAt = -Infinity;
+  let trackedSide: BackDirection | undefined;
+  const touch = (e: TouchEvent) => {
+    const x = e.touches[0]?.clientX;
+    cancelledAt = -Infinity;
+    edge = e.touches.length !== 1 ? undefined : x <= 32 ? 1 : x >= window.innerWidth - 32 ? -1 : undefined;
+  };
+  const taken = () => { cancelledAt = performance.now(); };
+  const resetEdge = () => { edge = undefined; cancelledAt = -Infinity; };
+  const side = () => {
+    const value = trackedSide ?? (performance.now() - cancelledAt < 700 ? edge : undefined);
+    resetEdge();
+    trackedSide = undefined;
+    return value;
+  };
+  if (/Android/i.test(navigator.userAgent)) {
+    window.addEventListener("touchstart", touch, {capture:true, passive:true});
+    window.addEventListener("touchcancel", taken, true);
+    window.addEventListener("touchend", resetEdge, true);
+  }
   const onPop = () => {
-    if (ignore) { ignore--; return; }
-    // Settings handles its own entries.
-    if (document.body.classList.contains("settings-open")) return;
-    // Landed on our own guard: an entry above it (Settings) was popped, not ours.
+    if (removingGuard) {
+      removingGuard = false;
+      if (stack.length) ensureGuard();
+      return;
+    }
     if (history.state?.aquaBack) { guard = true; return; }
     guard = false;
-    backOnce();
+    backOnce(side() ?? 1);
     if (stack.length) ensureGuard();
   };
   window.addEventListener("popstate", onPop);
@@ -77,18 +151,36 @@ export function startBack(): () => void {
   // true: we closed something; false: nothing open, the app goes to the
   // background.
   let exitAsked = 0;
-  (window as unknown as { __aquaBack?: () => boolean }).__aquaBack = () => {
-    // Settings walks its own history entries (section → list → closed) —
-    // unless something opened from Settings sits on top of it (a profile):
-    // that closes first, and you're back in Settings.
-    if (settingsOpen()) {
-      const top = stack[stack.length - 1];
-      if (top?.el && top.el.isConnected && !top.el.closest("[data-own-back]")) return backOnce();
-      history.back();
-      return true;
+  const bridge = window as Window & {
+    __aquaBack?: (direction?: BackDirection) => boolean;
+    __aquaBackProgress?: (direction: BackDirection, progress: number) => void;
+    __aquaBackCancel?: () => void;
+  };
+  let tracking: Closer | undefined;
+  bridge.__aquaBackProgress = (direction, progress) => {
+    trackedSide = direction;
+    const top = stack.at(-1);
+    if (tracking && top !== tracking) {
+      tracking.gesture?.cancel();
+      tracking = undefined;
+      return;
     }
-    // The guard entry stays; onBack's release takes it away once all is closed.
-    if (backOnce()) return true;
+    if (!top?.gesture) return;
+    tracking = top;
+    top.gesture.move(direction, Math.max(0, Math.min(progress, 1)));
+  };
+  bridge.__aquaBackCancel = () => {
+    trackedSide = undefined;
+    resetEdge();
+    tracking?.gesture?.cancel();
+    tracking = undefined;
+  };
+  bridge.__aquaBack = (direction) => {
+    const fallback = side();
+    direction = direction ?? fallback ?? 1;
+    if (tracking && tracking !== stack.at(-1)) bridge.__aquaBackCancel?.();
+    tracking = undefined;
+    if (backOnce(direction)) return true;
     // Main screen: leave only on a second Back within two seconds.
     if (Date.now() - exitAsked < 2000) return false;
     exitAsked = Date.now();
@@ -133,7 +225,13 @@ export function startBack(): () => void {
   scan();
 
   return () => {
+    window.removeEventListener("touchstart", touch, true);
+    window.removeEventListener("touchcancel", taken, true);
+    window.removeEventListener("touchend", resetEdge, true);
     window.removeEventListener("popstate", onPop); mo.disconnect();
-    delete (window as unknown as { __aquaBack?: () => boolean }).__aquaBack;
+    bridge.__aquaBackCancel?.();
+    delete bridge.__aquaBack;
+    delete bridge.__aquaBackProgress;
+    delete bridge.__aquaBackCancel;
   };
 }

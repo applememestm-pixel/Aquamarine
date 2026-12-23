@@ -46,6 +46,7 @@ export type MessageKind =
       size: number;
       mime: string | null;
       saved_at: string | null;
+      view_seconds?: number;
       /** Render hint: "sticker" | "gif" | "image" | "video" | "voice" | undefined */
       category: string | null;
       /** Stickers: their pack, `tg:<name>` or `own:<folder>`. */

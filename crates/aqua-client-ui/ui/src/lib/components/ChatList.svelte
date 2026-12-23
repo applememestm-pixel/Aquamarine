@@ -1,8 +1,17 @@
+<script module lang="ts">
+  import { writable } from "svelte/store";
+  const archiveRequest = writable(0);
+  export function openArchivedChats() { archiveRequest.update((n) => n + 1); }
+</script>
+
 <script lang="ts">
+  import { ownAvatar } from "../people";
   import { aliasesOf } from "../servers";
   import Snow from "./Snow.svelte";
   import { emojiStatusOf } from "../people";
   import MiniPlayer from "./MiniPlayer.svelte";
+  import ProfileMedia from "./ProfileMedia.svelte";
+  import MobileStoryStack from "./MobileStoryStack.svelte";
   import EmojiStatus from "./EmojiStatus.svelte";
   import { onBack } from "../back";
   import { untrack } from "svelte";
@@ -22,8 +31,8 @@
   import { chatStatus, presenceNow } from "../presence";
   import { unsupportedKind } from "../compat";
   import { t, tr, lang } from "../i18n";
-  import { scale as scaleIn } from "svelte/transition";
-  import { calm, motionMs } from "../motion";
+  import { fade, fly, scale as scaleIn } from "svelte/transition";
+  import { calm, compositedMotionMs, motionMs } from "../motion";
   import { cubicOut } from "svelte/easing";
   import { avatars, peerCards, clans } from "../people";
   import ClanTag from "./ClanTag.svelte";
@@ -54,6 +63,7 @@
   $effect(() => { if (plusMenuOpen) return onBack(() => (plusMenuOpen = false)); });
   /** Phones: the pencil at the bottom (Telegram) unfolds into what to make. */
   let fabOpen = $state(false);
+  function toggleFab() { fabOpen = !fabOpen; }
   /** "My story" tapped with none up: camera or gallery. */
   let storyAdd = $state(false);
   /** A tap on the story ring itself: it's a shadow outside the avatar, which
@@ -61,6 +71,7 @@
   function onRing(e: MouseEvent): boolean {
     const a = (e.currentTarget as Element).querySelector(".avatar");
     if (!a) return false;
+    if (e.target instanceof Node && a.contains(e.target)) return true;
     const r = a.getBoundingClientRect(), pad = 10;
     return e.clientX >= r.left - pad && e.clientX <= r.right + pad && e.clientY >= r.top - pad && e.clientY <= r.bottom + pad;
   }
@@ -109,8 +120,13 @@
     const d = fabDrag;
     fabDrag = null;
     if (!d || d.id !== e.pointerId || fabSel == null) return;
-    // Slid onto it, or touched the one already chosen: make it.
-    if (d.moved || d.before === fabSel) fabPick(FAB_ITEMS[fabSel][0]);
+    const el = e.currentTarget as HTMLElement;
+    const r = el.getBoundingClientRect();
+    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+      fabSel = null;
+      return;
+    }
+    fabPick(FAB_ITEMS[fabIndexAt(el, e.clientY)][0]);
   }
   import { contacts, saveContact, displayName } from "../contacts";
   import { chatLines } from "../listLook";
@@ -118,11 +134,12 @@
   import { settings as themeSettings, toggleDayNight, shownMode } from "../theme";
   import { storyOwners, hiddenOwners, myLiveStories, storyRing, addStory, setStoriesOff, storyUsers } from "../storyFeed";
   import { openStories, storiesOff, toggleHidden, hiddenStories, storyArchiveOpen } from "../stories";
-  import { myOnline } from "../presence";
+  import { ghostModeActive } from "../presence";
   import { openSettings } from "../panels/settings";
   import { openMiniApp } from "./MiniApp.svelte";
   import { api, type PublicGroup } from "../tauri";
-  import { blocked, setBlocked, ghost } from "../ghost";
+  import { blocked, setBlocked } from "../ghost";
+  import { lockConf, lockNow } from "../lock";
   import { chatLocks, unlocked, lockNowChat } from "../chatLocks";
   import { askSetLock, askRemoveLock } from "../chatLockUi";
   import { askInput, closeInput } from "./InputPrompt.svelte";
@@ -167,7 +184,7 @@
   async function forgetAccount(slot: string) {
     // An older logged-out slot doesn't say whose keys it holds: removing it
     // removes them — say so before.
-    if (!confirm(tr("Remove this account slot from the phone? If an account was signed in here, its keys go too, and an account without two-step verification can't be signed into again."))) return;
+    if (!(await askConfirm({title: tr("Remove this account slot from the phone? If an account was signed in here, its keys go too, and an account without two-step verification can't be signed into again.")}))) return;
     try { await api.accountForget(slot); await loadAccounts(); }
     catch (e) { const m = /kept-keys:(\S+)/.exec(String(e)); showToast(m ? tr("@{u}'s keys are in this slot — sign in to it instead of removing it.", { u: m[1] }) : String(e)); }
   }
@@ -211,12 +228,20 @@
   let showRequests = $state(false);
   let requestChats = $derived($visibleChats.filter((c) => $requestIds.has(c.id)));
   $effect(() => { if (showRequests && requestChats.length === 0) showRequests = false; });
+  $effect(() => { if (showRequests) return onBack(() => (showRequests = false)); });
 
   // ---- Archive (Telegram): archived chats live behind one row ----
   let showArchive = $state(false);
+  $effect(() => {
+    if ($archiveRequest === 0) return;
+    archiveRequest.set(0);
+    showRequests = false;
+    showArchive = true;
+  });
+  $effect(() => { if (showArchive) return onBack(() => (showArchive = false)); });
   let archivedChats = $derived($visibleChats.filter((c) => $archived.has(c.id)));
   let archivedUnread = $derived(archivedChats.filter((c) => c.unread > 0 && !$mutedChats.has(c.id)).length);
-  $effect(() => { if (showArchive && archivedChats.length === 0) showArchive = false; });
+
   /** The archive row can be here at all (not searching, not inside it, "All"). */
   let archCan = $derived(!$search.trim() && !showRequests && !showArchive && archivedChats.length > 0 && $activeFolder === "all");
   /** Hidden archive (Telegram): pulled out by dragging the list down at its
@@ -339,6 +364,12 @@
     }
     return out;
   });
+  const pinBoundary = $derived.by(() => {
+    if ($search.trim() || showArchive || showRequests || !$pinnedChats.length) return -1;
+    const pins = new Set($pinnedChats);
+    const firstUnpinned = entries.findIndex(({ c }) => !pins.has(c.id));
+    return firstUnpinned > 0 ? firstUnpinned : -1;
+  });
   const groupUnread = (e: Entry) => (e.members ?? []).reduce((n, m) => n + (m.id === $activeId ? 0 : m.unread), 0);
   /** "CeZeOs news" inside group "CeZeOs" → "news": the group name is already on the row. */
   function memberLabel(group: string, chat: string): string {
@@ -433,16 +464,24 @@
    *  open and back on fold, so it grows instead of popping in whole. */
   let animH = $state(0);
   let stMounted = $state(false);
+  let stripSettled = $state(false);
   const stH = $derived(pulling ? pull : animH);
   const stProgress = $derived(Math.min(1, stH / ST_H));
   const showStories = $derived(storiesHere && (stMounted || pull > 0));
   let foldT: ReturnType<typeof setTimeout> | null = null;
   $effect(() => {
     if (storiesOpen) {
+      const duration = compositedMotionMs(300);
+      stripSettled = duration === 0;
       if (foldT) { clearTimeout(foldT); foldT = null; }
       stMounted = true;
       requestAnimationFrame(() => requestAnimationFrame(() => { if (storiesOpen) animH = ST_H; }));
+      if (duration) {
+        const settle = setTimeout(() => { if (storiesOpen) stripSettled = true; }, duration + 65);
+        return () => clearTimeout(settle);
+      }
     } else {
+      stripSettled = false;
       animH = 0;
       if (foldT) clearTimeout(foldT);
       foldT = setTimeout(() => { foldT = null; if (!storiesOpen) stMounted = false; }, 340);
@@ -451,9 +490,50 @@
   const showStack = $derived(storiesHere && stProgress < 0.98);
   $effect(() => { if (!storiesHere) { storiesOpen = false; pull = 0; } });
   let chatsEl = $state<HTMLDivElement | null>(null);
+  let folderStrip = $state<HTMLDivElement>();
+  let previousFolder: string | undefined;
+  let folderAnimation: Animation | undefined;
+  $effect(() => {
+    const current = $activeFolder;
+    const previous = previousFolder;
+    previousFolder = current;
+    const strip = folderStrip;
+    if (current === previous && !strip) return;
+    const changed = previous !== undefined && current !== previous;
+    const order = ["all", ...$folders.map((folder) => folder.id)];
+    const dx = order.indexOf(current) > order.indexOf(previous ?? current) ? 16 : -16;
+    const duration = compositedMotionMs(155);
+    folderAnimation?.cancel();
+    if (changed && chatsEl && duration && matchMedia("(max-width: 720px)").matches) {
+      folderAnimation = chatsEl.animate(
+        [{ transform: `translateX(${dx}px)`, opacity: 0.84 }, { transform: "none", opacity: 1 }],
+        { duration, easing: "cubic-bezier(.2,.7,.25,1)" },
+      );
+    }
+    const tab = folderStrip?.querySelector<HTMLElement>(".folder-tab.active");
+    if (tab && folderStrip) {
+      const item = tab.getBoundingClientRect();
+      const strip = folderStrip.getBoundingClientRect();
+      const delta = item.left < strip.left ? item.left - strip.left - 8
+        : item.right > strip.right ? item.right - strip.right + 8 : 0;
+      if (delta) folderStrip.scrollBy({ left: delta, behavior: duration ? "smooth" : "instant" });
+    }
+    return () => folderAnimation?.cancel();
+  });
   let storiesEl = $state<HTMLDivElement | null>(null);
   let wheelAcc = 0, wheelT: ReturnType<typeof setTimeout> | null = null;
+  function watchStoriesWheel(node: HTMLElement) {
+    node.addEventListener("wheel", storiesWheel, { passive: true });
+    return { destroy() {
+      node.removeEventListener("wheel", storiesWheel);
+      if (wheelT) clearTimeout(wheelT);
+      wheelT = null;
+      wheelAcc = 0;
+    } };
+  }
   function storiesWheel(e: WheelEvent) {
+    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    if (archPeek && $archiveHidden && e.deltaY > 0) { archPeek = false; wheelAcc = 0; return; }
     const archHid = archCan && $archiveHidden && !archPeek;
     if ((!storiesHere && !archHid) || !chatsEl || chatsEl.scrollTop > 0) { wheelAcc = 0; return; }
     wheelAcc += e.deltaY;
@@ -467,29 +547,38 @@
   // Telegram's pull: at the list's top the strip comes out with the finger,
   // past half its height it opens on release, otherwise it slides back.
   let pullY: number | null = null;
+  let pullX = 0;
   const archHidden = () => archCan && $archiveHidden && !archPeek;
   function storiesTouchStart(e: TouchEvent) {
     if (!storiesOpen) keepStack();
-    pullY = (storiesHere || archHidden()) && chatsEl && chatsEl.scrollTop <= 0 ? e.touches[0].clientY : null;
+    pullX = e.touches[0].clientX;
+    pullY = (storiesHere || archHidden() || archPeek) && chatsEl && chatsEl.scrollTop <= 0 ? e.touches[0].clientY : null;
   }
   function storiesTouchMove(e: TouchEvent) {
     if (pullY == null) return;
     const dy = e.touches[0].clientY - pullY;
+    if (Math.abs(dy) < Math.abs(e.touches[0].clientX - pullX) * 1.4) return;
+    if (archPeek && $archiveHidden && dy < -26) {
+      archPeek = false;
+      archPull = 0;
+      pullY = null;
+      return;
+    }
     if (storiesHere && !storiesOpen) {
       if (dy <= 0) { if (pulling) pull = 0; archPull = 0; return; }
       pulling = true;
       // A little resistance past the full height.
       pull = dy <= ST_H ? dy : ST_H + (dy - ST_H) * 0.25;
       // Further down: the hidden archive comes out under the stories.
-      if (archHidden()) archPull = Math.max(0, (dy - ST_H - 30) * 0.6);
+      if (archHidden()) archPull = Math.max(0, (dy - ST_H) * 0.85);
     } else if (archHidden() && dy > 0) {
-      archPull = Math.min(ARCH_H + 12, dy * 0.6);
+      archPull = Math.min(ARCH_H + 12, dy * 0.85);
     } else if (storiesOpen && dy < -36) { storiesOpen = false; pullY = null; archPull = 0; }
   }
   function storiesTouchEnd() {
     pullY = null;
     if (archPull > 0) {
-      if (archPull > ARCH_H * 0.6) { archPeek = true; try { navigator.vibrate?.(8); } catch { /* none */ } }
+      if (archPull > ARCH_H * 0.5) { archPeek = true; try { navigator.vibrate?.(8); } catch { /* none */ } }
       archPull = 0;
     }
     if (!pulling) return;
@@ -511,19 +600,24 @@
     if (storiesOpen && chatsEl && chatsEl.scrollTop > 12) storiesOpen = false;
     // A pulled-out hidden archive goes back once it's scrolled out of sight
     // (the list keeps its place: the row's height comes off the scroll).
-    if (archPeek && $archiveHidden && chatsEl && chatsEl.scrollTop > ARCH_H + 8) {
+    if (archPeek && $archiveHidden && chatsEl && chatsEl.scrollTop > 12) {
       archPeek = false;
-      chatsEl.scrollTop -= ARCH_H;
+      chatsEl.scrollTop = Math.max(0, chatsEl.scrollTop - ARCH_H);
     }
   }
   let stackEl = $state<HTMLButtonElement | null>(null);
+  let mobileStackEl = $state<HTMLButtonElement | null>(null);
   let wrapEl = $state<HTMLDivElement | null>(null);
   /** A tap on the stack: back to the top of the list and the strip opens
    *  (it used to open inside the list and scroll it by a couple of rows). */
   /** The stack's place, taken before it folds away (it shrinks when open). */
   let stackRect: DOMRect | null = null;
-  const keepStack = () => { const r = stackEl?.getBoundingClientRect(); if (r && r.width > 4) stackRect = r; };
+  const stackBounds = () => mobileStackEl
+    ? (mobileStackEl.querySelector(".face:last-child") ?? mobileStackEl).getBoundingClientRect()
+    : stackEl?.getBoundingClientRect();
+  const keepStack = () => { const rect = stackBounds(); if (rect && rect.width > 4) stackRect = rect; };
   function openStrip() {
+    if (storiesOpen) { storiesOpen = false; return; }
     keepStack();
     if (chatsEl && chatsEl.scrollTop > 0) chatsEl.scrollTo({ top: 0 });
     storiesOpen = true;
@@ -536,14 +630,14 @@
     const wrap = wrapEl, strip = storiesEl;
     requestAnimationFrame(() => {
       if (!storiesOpen && pull === 0) keepStack();
-      const st = stackRect ?? stackEl?.getBoundingClientRect();
+      const st = stackRect ?? stackBounds();
       const w = wrap.getBoundingClientRect();
       if (!st || !st.width) return;
       const items = strip.querySelectorAll<HTMLElement>(".st-item");
       items.forEach((it, i) => {
         const ix = w.left + it.offsetLeft - strip.scrollLeft + it.offsetWidth / 2;
         const iy = w.top + it.offsetTop + 31;
-        const tx = st.left + 13 + Math.min(i, 2) * 17;
+        const tx = IS_MOBILE ? st.left + st.width / 2 : st.left + 13 + Math.min(i, 2) * 17;
         const ty = st.top + st.height / 2;
         it.style.setProperty("--dx", `${Math.round(tx - ix)}px`);
         it.style.setProperty("--dy", `${Math.round(ty - iy)}px`);
@@ -551,8 +645,6 @@
     });
   });
   let storyMenu = $state<{ x: number; y: number; user?: string } | null>(null);
-  /** Ghost mode on (any part of it): a ghost in the header says so. */
-  const ghostOn = $derived($ghost.noReadReceipts || $ghost.noTyping || $myOnline === "invisible");
   const stackOwners = $derived([
     ...($myLiveStories.length ? [{ user: "", unseen: false }] : []),
     ...$storyOwners.map((o) => ({ user: o.user, unseen: o.unseen })),
@@ -1035,7 +1127,7 @@
       oncontextmenu={(e) => { e.preventDefault(); storyMenu = { x: e.clientX, y: e.clientY }; }}>
       {#each stackOwners as o (o.user)}
         {@const ch = o.user ? $chats.find((x) => x.id === o.user) : undefined}
-        {@const pic = o.user ? $avatars[o.user] : $profile.avatar_url}
+        {@const pic = o.user ? $avatars[o.user] : $ownAvatar}
         <span class="ss" class:seen={!o.unseen && o.user !== ""} style:--gradient={ch?.gradient} style:background-image={pic ? `url("${pic}")` : undefined}>{pic ? "" : (o.user ? (ch?.letter ?? o.user.charAt(0).toUpperCase()) : meLetter)}</span>
       {/each}
     </button>
@@ -1043,7 +1135,7 @@
 {/snippet}
 
 {#snippet headExtras()}
-  {#if ghostOn}
+  {#if $ghostModeActive}
     <button class="ghost-on" onclick={() => openSettings("ghost")} title={$t("Ghost mode is on")} aria-label={$t("Ghost mode is on")}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 10h.01"/><path d="M15 10h.01"/><path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z"/></svg>
     </button>
@@ -1063,7 +1155,8 @@
       </button>
       {#if plusMenuOpen}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="plus-pop" class:drawer={IS_MOBILE} role="menu" tabindex="-1">
+        <div class="plus-pop" class:drawer={IS_MOBILE} role="menu" tabindex="-1" data-motion
+          transition:fly={{ x: -16, duration: IS_MOBILE ? compositedMotionMs(170) : 0, easing: cubicOut }}>
           {#if IS_MOBILE}
             <div class="drawer-head">
               <button data-x onclick={() => (plusMenuOpen = false)} aria-label={$t("Close")}>×</button>
@@ -1096,7 +1189,8 @@
           {/if}
           {#if $chats.some((c) => c.unread > 0)}<button onclick={() => { plusMenuOpen = false; markAllRead(); }}>{$t("Mark all as read")}</button>{/if}
         </div>
-        <button class="plus-scrim" aria-label={$t("Close")} onclick={() => (plusMenuOpen = false)}></button>
+        <button class="plus-scrim" aria-label={$t("Close")} onclick={() => (plusMenuOpen = false)}
+          transition:fade={{ duration: IS_MOBILE ? compositedMotionMs(120) : 0 }}></button>
       {/if}
     </div>
 {/snippet}
@@ -1115,13 +1209,29 @@
   <div class="resize-handle" onpointerdown={startResize} ondblclick={resetWidth} title={$t("Drag to resize · double-click to reset")}></div>
   <!-- Phones: a title row like Telegram's ("Aquamarine" + menu). -->
   <div class="m-title">
+    {#if IS_MOBILE}
+      <button class="mobile-menu-trigger drawer-trigger" aria-label={$t("Open menu")} aria-haspopup="dialog"
+        onpointerdown={meDown} onpointerup={meCancel} onpointercancel={meCancel} onpointerleave={meCancel}
+        oncontextmenu={e => e.preventDefault()}
+        onclick={() => { meCancel(); if (meHeld) { meHeld = false; return; } window.dispatchEvent(new Event("aquamarine:open-drawer")); }}>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 6h16M4 12h16M4 18h16" />
+        </svg>
+      </button>
+      {#if $lockConf?.hash}
+        <button class="mobile-menu-trigger" aria-label={$t("Lock now")} onclick={() => lockNow()}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+        </button>
+      {/if}
+    {:else}
     <button class="m-me" onpointerdown={meDown} onpointerup={meCancel} onpointercancel={meCancel} onpointerleave={meCancel}
       onclick={meClick} oncontextmenu={(e) => e.preventDefault()} aria-label={$t("Profile")} title={$t("Tap — profile, hold — accounts")}>
-      {#if $profile.avatar_url}<img src={$profile.avatar_url} alt="" draggable="false" />{:else}{meLetter}{/if}
+      {#if $ownAvatar}<img src={$ownAvatar} alt="" draggable="false" />{:else}{meLetter}{/if}
     </button>
+    {/if}
 
     <span class="m-name" class:center={$themeSettings.centerTitle}>{$themeSettings.listTitle === "name" ? ($profile.display_name && $profile.display_name !== "You" ? $profile.display_name : "Aquamarine") : $themeSettings.listTitle === "username" && $info?.username ? "@" + $info.username : "Aquamarine"}</span>
-    {#if IS_MOBILE}{@render stack()}{@render headExtras()}{/if}
+    {#if IS_MOBILE}{@render headExtras()}{/if}
     <!-- The connection: ping when connected, "connecting" otherwise; tap —
          the servers sheet (switch server, see which ones answer). -->
     {#if $info && !($themeSettings.hideNetBadge && $info.connected)}
@@ -1135,9 +1245,16 @@
         {:else}<span class="m-dot"></span>{$t("online")}{/if}
       </button>
     {/if}
+    {#if IS_MOBILE}
+      {#if storiesHere}
+        <div class="mobile-story-slot"><MobileStoryStack onopen={openStrip} expanded={storiesOpen}
+          opacity={Math.max(.35, 1 - stProgress)} bind:element={mobileStackEl} /></div>
+      {/if}
+    {:else}
     <button class="m-menu" onclick={() => (plusMenuOpen = !plusMenuOpen)} aria-label={$t("Menu")} aria-expanded={plusMenuOpen}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
     </button>
+    {/if}
   </div>
   {#if sel.length}
     <div class="sel-bar" role="toolbar">
@@ -1163,12 +1280,14 @@
     <!-- Stories (Telegram): above the search, unfolded from the header's
          stack by pulling the list down (it follows the finger) or a tap on
          the stack — the circles fly out of it; scroll down — back in. -->
-    <div class="stories-wrap" bind:this={wrapEl} class:anim={!pulling} class:flying={stProgress < 1} style:height="{stH}px" style:--p={stProgress}>
+    <div class="stories-wrap" bind:this={wrapEl} class:anim={!pulling} class:flying={!stripSettled}
+      inert={!storiesOpen && !pulling} style:height="{stH}px" style:--p={stProgress}
+      ontransitionend={(event) => { if (event.target === wrapEl && event.propertyName === "height" && storiesOpen) stripSettled = true; }}>
     <div class="stories" role="list" aria-label={$t("Stories")} use:scrollX bind:this={storiesEl}
       oncontextmenu={(e) => { e.preventDefault(); storyMenu = { x: e.clientX, y: e.clientY }; }}>
       <div class="st-item" role="listitem">
-        <button class="st-ava" class:ring={$myLiveStories.length > 0} class:seen={$myLiveStories.length > 0} onclick={tapMine} aria-label={$t("My story")}>
-          <span class="st-pic" style:background-image={$profile.avatar_url ? `url("${$profile.avatar_url}")` : undefined}>{$profile.avatar_url ? "" : meLetter}</span>
+        <button class="st-ava mine" class:ring={$myLiveStories.length > 0} onclick={tapMine} aria-label={$t("My story")}>
+          <span class="st-pic" style:background-image={$ownAvatar ? `url("${$ownAvatar}")` : undefined}>{$ownAvatar ? "" : meLetter}</span>
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <span class="st-plus" role="button" tabindex="-1" title={$t("Add a story")} onclick={(e) => { e.stopPropagation(); storyAdd = !storyAdd; }}>+</span>
         </button>
@@ -1233,7 +1352,7 @@
       {/each}
     </div>
   {:else if $folders.length > 0}
-    <div class="folder-strip" class:fs-pills={$themeSettings.folderTabStyle === "pills"} class:fs-text={$themeSettings.folderTabStyle === "text"} class:fs-dragging={!!dragFid} use:scrollX use:noScrollWhileDragging onpointermove={tabMove}>
+    <div class="folder-strip" role="group" aria-label={$t("Folders")} bind:this={folderStrip} class:fs-pills={$themeSettings.folderTabStyle === "pills"} class:fs-text={$themeSettings.folderTabStyle === "text"} class:fs-dragging={!!dragFid} use:scrollX use:noScrollWhileDragging onpointermove={tabMove}>
       {#if !$themeSettings.hideAllTab}<button class="folder-tab" class:active={$activeFolder === "all"} onclick={() => tabClick("all")} onpointerdown={(e) => tabDown(e, "all")} onpointerup={tabUp} onpointercancel={tabUp} onpointerleave={tabUp} oncontextmenu={(e) => openFolderMenu(e, "all")}>{$t("All")}</button>{/if}
       {#each $folders as f (f.id)}
         {@const unread = $visibleChats.filter((c) => (c.unread > 0) && !$mutedChats.has(c.id) && folderHas(f, factsOf(c))).length}
@@ -1261,7 +1380,7 @@
     </div>
   {/if}
 
-  <div class="chats" class:home={searchHome} bind:this={chatsEl} onscroll={storiesScroll} onwheel={storiesWheel}
+  <div class="chats" data-search={searchMode ? "" : undefined} role="group" class:home={searchHome} bind:this={chatsEl} onscroll={storiesScroll} use:watchStoriesWheel
     ontouchstart={storiesTouchStart} ontouchmove={storiesTouchMove} ontouchend={storiesTouchEnd} ontouchcancel={storiesTouchEnd}>
     {#if storyMenu}
       {@const sm = storyMenu}
@@ -1286,7 +1405,7 @@
         {#if searchTab !== "all"}
           {#each tabChats as c (c.id)}
             <button class="sh-recent" onclick={() => openFromSearch(c.id)}>
-              <span class="avatar sz-40" class:ava-grp={c.id.startsWith("grp_") && !c.channel} class:ava-chan={c.channel} style="--gradient: {c.gradient}">{c.letter}{#if $avatars[c.id]}<img class="ava-img" src={$avatars[c.id]} alt="" loading="lazy" />{/if}</span>
+              <span class="avatar sz-40" class:ava-grp={c.id.startsWith("grp_") && !c.channel} class:ava-chan={c.channel} style="--gradient: {c.gradient}">{c.letter}{#if $avatars[c.id]}<ProfileMedia class="ava-img" url={$avatars[c.id]} lazy />{/if}</span>
               <span class="sh-txt"><b>{c.name}</b><span>{peekStatus(c.id) || (c.id.startsWith("grp_") ? "" : "@" + c.id)}</span></span>
             </button>
           {:else}
@@ -1295,10 +1414,10 @@
         {:else}
         {#if frequent.length}
           <div class="sh-title">{$t("Frequent contacts")}</div>
-          <div class="sh-freq" use:scrollX>
+          <div class="sh-freq" data-hscroll use:scrollX>
             {#each frequent as c (c.id)}
               <button class="sh-person" onclick={() => openFromSearch(c.id)}>
-                <span class="avatar sz-44" style="--gradient: {c.gradient}">{c.letter}{#if $avatars[c.id]}<img class="ava-img" src={$avatars[c.id]} alt="" loading="lazy" />{/if}</span>
+                <span class="avatar sz-44" style="--gradient: {c.gradient}">{c.letter}{#if $avatars[c.id]}<ProfileMedia class="ava-img" url={$avatars[c.id]} lazy />{/if}</span>
                 <span class="sh-name">{c.name.split(" ")[0]}</span>
               </button>
             {/each}
@@ -1308,7 +1427,7 @@
           <div class="sh-title sh-row"><span>{$t("Recent")}</span><button class="sh-clear" onclick={clearRecentSearch}>{$t("Clear")}</button></div>
           {#each recentChats as c (c.id)}
             <button class="sh-recent" onclick={() => openFromSearch(c.id)}>
-              <span class="avatar sz-40" class:ava-grp={c.id.startsWith("grp_") && !c.channel} class:ava-chan={c.channel} style="--gradient: {c.gradient}">{c.letter}{#if $avatars[c.id]}<img class="ava-img" src={$avatars[c.id]} alt="" loading="lazy" />{/if}</span>
+              <span class="avatar sz-40" class:ava-grp={c.id.startsWith("grp_") && !c.channel} class:ava-chan={c.channel} style="--gradient: {c.gradient}">{c.letter}{#if $avatars[c.id]}<ProfileMedia class="ava-img" url={$avatars[c.id]} lazy />{/if}</span>
               <span class="sh-txt"><b>{c.name}</b><span>{peekStatus(c.id) || (c.id.startsWith("grp_") ? "" : "@" + c.id)}</span></span>
             </button>
           {/each}
@@ -1359,6 +1478,7 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
         {$t("Archived chats")}
       </button>
+      {#if !archivedChats.length}<p class="archive-empty">{$t("Archive is empty")}</p>{/if}
     {:else if archCan && archRowH > 0}
       <div class="arch-slot" class:anim={archPull === 0} style:max-height="{archRowH >= ARCH_H ? 120 : archRowH}px">
       <button class="chat-item arch-row" class:peek={$archiveHidden} onclick={() => { archPeek = false; showArchive = true; }}
@@ -1424,6 +1544,7 @@
       {@const st = g ? null : chatStatus(c, $peerPresence, $presenceNow)}
       {@const lk = !g && !!$chatLocks[c.id] && !$unlocked[c.id]}
       {@const inGroup = g ? undefined : groupByChat.get(c.id)}
+      {#if ci === pinBoundary}<div class="pinned-divider" role="separator"></div>{/if}
       <button
         class="chat-item"
         class:grp={!!g}
@@ -1449,7 +1570,7 @@
             {:else if g.emoji}<span class="gemo">{g.emoji}</span>
             {:else}
               {#each (en.members ?? []).slice(0, 3) as m, k (m.id)}
-                <span class="avatar gmini" style="--gradient: {m.gradient}; --k: {k}">{m.letter}{#if $avatars[m.id]}<img class="ava-img" src={$avatars[m.id]} alt="" loading="lazy" />{/if}</span>
+                <span class="avatar gmini" style="--gradient: {m.gradient}; --k: {k}">{m.letter}{#if $avatars[m.id]}<ProfileMedia class="ava-img" url={$avatars[m.id]} lazy />{/if}</span>
               {/each}
             {/if}
             {#if compact && n > 0}<span class="cmp-badge" class:muted={groupMuted(en)}>{n > 99 ? "99+" : n}</span>{/if}
@@ -1471,10 +1592,9 @@
         <div class="avatar sz-44" class:lk class:ava-grp={c.id.startsWith("grp_") && !c.channel} class:ava-chan={c.channel}
           class:story-ring={!lk && !!$storyRing[c.id]} class:story-seen={$storyRing[c.id] === "seen"} class:story-close={$storyRing[c.id] === "close"}
           style="--gradient: {c.gradient}" onpointerdown={(e) => { if (e.pointerType !== "touch") peekDown(e, c.id); }}
-          onclick={(e) => { if (!lk && $storyRing[c.id] && !sel.length) { e.stopPropagation(); openStories(storyUsers(), c.id); } }}
           title={compact ? undefined : $t(DESKTOP ? "Hold or Alt+click to peek" : "Hold to peek")}>
-          {lk ? "" : c.letter}
-          {#if $avatars[c.id] && !lk}<img class="ava-img" src={$avatars[c.id]} alt="" loading="lazy" />{/if}
+          {#if !lk && c.id === "__saved__"}<svg width="52%" height="52%" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M6 3h12a1 1 0 0 1 1 1v17l-7-5-7 5V4a1 1 0 0 1 1-1Z"/></svg>{:else}{lk ? "" : c.letter}{/if}
+          {#if $avatars[c.id] && !lk}<ProfileMedia class="ava-img" url={$avatars[c.id]} lazy />{/if}
           {#if lk}<span class="lk-ic">{@html icons.lock}</span>{/if}
           {#if st}<span class="st-dot {st}" title={$t(st === "online" ? "Online" : st === "idle" ? "Idle" : st === "dnd" ? "Do not disturb" : "Offline")}></span>{/if}
           {#if compact && c.unread_mentions}<span class="mention-badge compact-ping" aria-label={$t("Unread mentions")}>@</span>{/if}
@@ -1544,9 +1664,9 @@
   {#if IS_MOBILE && !searchMode && !sel.length}
     {#if fabOpen}
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      <div class="fab-veil" onclick={() => (fabOpen = false)}></div>
+      <div class="fab-veil" onclick={() => (fabOpen = false)} transition:fade={{ duration: compositedMotionMs(135) }}></div>
     {/if}
-    <div class="fab-wrap" class:open={fabOpen}>
+    <div class="fab-wrap" class:open={fabOpen} style:--fab-menu-height={`${FAB_ITEMS.length * FAB_CELL + 12}px`}>
       {#if !$storiesOff}
         <!-- Telegram: a small camera above the pencil — a new story; with the
              menu open it rides up above it, still its own circle. -->
@@ -1557,29 +1677,22 @@
           </button>
         </div>
       {/if}
-      <div class="fab-slot" class:open={fabOpen}><div class="fab-slot-in">
       {#if fabOpen}
-        <div class="fab-panel">
-          <!-- Every item says what it is (icons alone were guesswork); the one
-               under the finger is lit. -->
-          {#each FAB_ITEMS as [k, label], i (k)}
-            <!-- The name is a button too (a thumb lands on the words as often as on the icon). -->
-            <button class="fab-label" class:sel={fabSel === i} style:top="{5 + i * FAB_CELL + FAB_CELL / 2}px" style:--i={FAB_ITEMS.length - 1 - i} onclick={() => fabPick(k)}>{$t(label)}</button>
-          {/each}
-          <div class="fab-items" role="menu" tabindex="-1" onpointerdown={fabDown} onpointermove={fabMove} onpointerup={fabUp} onpointercancel={() => (fabDrag = null)}>
+        <div class="fab-panel" transition:fly={{ y: 6, duration: compositedMotionMs(120), easing: cubicOut }}>
+          <div class="fab-items" role="menu" tabindex="-1" data-motion onpointerdown={fabDown} onpointermove={fabMove} onpointerup={fabUp} onpointercancel={() => (fabDrag = null)}>
             <span class="fab-thumb" class:on={fabSel != null} style:transform="translateY({(fabSel ?? 0) * FAB_CELL}px)"></span>
             {#each FAB_ITEMS as [k, label], i (k)}
               <!-- Touch is handled by the panel; a click with detail 0 is the keyboard. -->
-              <button class="fab-item" class:sel={fabSel === i} role="menuitem" aria-label={$t(label)} style:--i={FAB_ITEMS.length - 1 - i}
+              <button class="fab-item" class:sel={fabSel === i} role="menuitem" aria-label={$t(label)}
                 onclick={(e) => { if (e.detail === 0) fabPick(k); }}>
                 {#if k === "chat"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>{:else if k === "group"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><path d="M16 5.2a3 3 0 0 1 0 5.6M18 14.2c1.6.6 2.7 2.2 3 4.8"/></svg>{:else if k === "supergroup"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9h8M8 13h5M3 8h0"/></svg>{:else if k === "community"}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="7" r="3"/><circle cx="5" cy="17" r="2.5"/><circle cx="19" cy="17" r="2.5"/><path d="M10 9.5 6.5 15M14 9.5l3.5 5.5M7.5 17h9"/></svg>{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10v4a1 1 0 0 0 1 1h3l6 4V5L7 9H4a1 1 0 0 0-1 1z"/><path d="M17 8.5a5 5 0 0 1 0 7"/></svg>{/if}
+                <span>{$t(label)}</span>
               </button>
             {/each}
           </div>
         </div>
       {/if}
-      </div></div>
-      <button class="fab" onclick={() => (fabOpen = !fabOpen)} aria-label={$t("New chat, group or channel")} aria-expanded={fabOpen}>
+      <button class="fab" onclick={toggleFab} aria-label={$t("New chat, group or channel")} aria-expanded={fabOpen}>
         {#if fabOpen}
           <svg class="fab-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
         {:else}
@@ -1690,7 +1803,7 @@
           <div class="peek-head">
             <div class="avatar sz-40" style="--gradient: {pc?.gradient ?? ''}">
               {pc?.letter ?? "?"}
-              {#if $avatars[pid]}<img class="ava-img" src={$avatars[pid]} alt="" />{/if}
+              {#if $avatars[pid]}<ProfileMedia class="ava-img" url={$avatars[pid]} lazy />{/if}
             </div>
             <div class="peek-who">
               <div class="peek-name">{pc?.name ?? pid}</div>
@@ -1767,7 +1880,7 @@
   {/if}
   {#if accountsOpen}
     <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-    <div class="acc-scrim" onclick={() => { if (!switching) accountsOpen = false; }}></div>
+    <div class="acc-scrim" onpointerdown={() => { if (!switching) accountsOpen = false; }}></div>
     <div class="acc-sheet" role="dialog" aria-label={$t("Accounts")}>
       <div class="acc-grab"></div>
       <div class="acc-title">{$t("Accounts")}</div>
@@ -1775,7 +1888,7 @@
         <div class="acc-row" class:on={a.active}>
           <button class="acc-pick" disabled={switching} onclick={() => { if (a.active) { accountsOpen = false; openProfile(); } else void pickAccount(a.slot); }}>
             <span class="acc-ava">
-              {#if a.active && $profile.avatar_url}<img src={$profile.avatar_url} alt="" />{:else}{(a.username || "?").charAt(0).toUpperCase()}{/if}
+              {#if a.active && $ownAvatar}<img src={$ownAvatar} alt="" />{:else}{(a.username || "?").charAt(0).toUpperCase()}{/if}
             </span>
             <span class="acc-who">
               <span class="acc-name">{a.username ? "@" + a.username : a.last ? "@" + a.last : $t("Not signed in")}</span>
@@ -1850,6 +1963,7 @@
   .list.resizing { user-select: none; }
   .pin-ic { width: 14px; height: 14px; color: var(--fg-dim); flex-shrink: 0; transform: rotate(45deg); }
   .pin-ic svg { width: 100%; height: 100%; }
+  .pinned-divider { flex: none; height: 1px; margin: 4px 12px; background: color-mix(in srgb, var(--fg) 19%, transparent); }
   .chat-item.pinned { background: color-mix(in srgb, var(--bg-hover) 50%, transparent); }
   .chat-item.dragging { opacity: .6; transform: scale(.98); cursor: grabbing; }
   .chat-item.drop-before { box-shadow: inset 0 3px 0 var(--accent); }
@@ -1863,6 +1977,7 @@
     background: var(--bg-input); color: var(--fg-muted); border: 1px solid var(--border);
   }
   .arch-ic svg { width: 21px; height: 21px; }
+  .archive-empty { padding: 18px 14px; color: var(--fg-muted); text-align: center; }
   .arch-back {
     display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px 10px;
     background: none; border: none; color: var(--fg); font: inherit; font-weight: 800; font-size: 14px; cursor: pointer;
@@ -2008,6 +2123,8 @@
     align-items: center;
     gap: 10px;
   }
+  .mobile-menu-trigger { display: none; }
+  .mobile-story-slot { display: none; }
   .search-x { flex: none; width: 22px; height: 22px; display: grid; place-items: center; padding: 0; border: none; border-radius: 50%; background: color-mix(in srgb, var(--fg) 10%, transparent); color: var(--fg-muted); cursor: pointer; }
   .search-x:hover { color: var(--fg); background: color-mix(in srgb, var(--fg) 18%, transparent); }
   .search-x svg { width: 12px; height: 12px; }
@@ -2090,15 +2207,13 @@
   .drawer + .plus-scrim { background: #0006; }
   .plus-pop.drawer { position: fixed; inset: 0 auto 0 0; z-index: 200; width: min(310px, 86vw); min-width: 0; box-sizing: border-box; overflow-y: auto;
     padding: calc(8px + var(--sat, env(safe-area-inset-top, 0px))) 10px calc(12px + var(--sab, env(safe-area-inset-bottom, 0px)));
-    border-radius: 0 calc(18px * var(--rk, 1)) calc(18px * var(--rk, 1)) 0; animation: drawer-in .18s ease-out; }
+    border-radius: 0 calc(18px * var(--rk, 1)) calc(18px * var(--rk, 1)) 0; }
   .plus-pop.drawer > button { min-height: 44px; }
   .drawer-head { display: flex; flex-direction: column; align-items: stretch; padding-bottom: 12px; border-bottom: 1px solid var(--border); margin-bottom: 8px; }
   .drawer-head > button:first-child { align-self: flex-end; font-size: 22px; }
   .drawer-head .drawer-profile { display: flex; flex-direction: column; gap: 4px; font-size: 18px; font-weight: 700; }
   .drawer-profile small { color: var(--fg-muted); font-size: 13px; font-weight: 400; }
   .drawer + .plus-scrim { z-index: 199; background: color-mix(in srgb, var(--bg-shell) 55%, transparent); }
-  @keyframes drawer-in { from { transform: translateX(-100%); } }
-  @media (prefers-reduced-motion: reduce) { .plus-pop.drawer { animation: none; } }
   .plus-btn {
     width: 34px; height: 34px;
     display: grid; place-items: center;
@@ -2194,9 +2309,9 @@
 
   /* Folder strip (Telegram-style) */
   .folder-strip {
-    display: flex; align-items: center; gap: 4px;
+    box-sizing: border-box; display: flex; align-items: center; gap: 4px;
     padding: 0 10px 8px;
-    overflow-x: auto;
+    min-width: 0; max-width: 100%; overflow-x: auto; overflow-y: hidden; touch-action: pan-x; overscroll-behavior-x: contain;
     border-bottom: 1px solid var(--border);
   }
   .folder-strip.empty-strip { padding-bottom: 8px; }
@@ -2236,7 +2351,6 @@
   .folder-strip.fs-text .folder-tab.active { background: transparent; border-color: transparent; box-shadow: inset 0 -2.5px 0 var(--accent); }
   /* Stories strip. */
   .stories-wrap { overflow: hidden; flex-shrink: 0; }
-  .stories-wrap.anim { transition: height .26s cubic-bezier(.2,.9,.25,1); }
   .stories-wrap { position: relative; z-index: 3; will-change: height; }
   /* While it opens or folds the circles travel to/from the header: nothing clips them. */
   .stories-wrap.flying, .stories-wrap.flying .stories { overflow: visible; }
@@ -2252,6 +2366,7 @@
   .m-title .st-stack:not(.gone) { max-width: 62px; }
   .stories::-webkit-scrollbar { display: none; }
   .st-item.hid { opacity: .45; }
+  .st-ava.ring.mine { background: var(--accent); }
   .st-ava.ring.close { background: conic-gradient(from 210deg, #34C759, #9BE15D, #34C759); }
   /* The folded strip: up to three small avatars, overlapping (Telegram). */
   .st-stack { display: flex; align-items: center; flex-shrink: 0; border: none; background: transparent; padding: 0 4px; cursor: pointer; height: 34px; max-width: 90px; overflow: hidden;
@@ -2284,7 +2399,7 @@
   .avatar.story-ring.story-seen { box-shadow: 0 0 0 2px var(--bg-list), 0 0 0 4px var(--border-strong); }
   .avatar.story-ring.story-close { box-shadow: 0 0 0 2px var(--bg-list), 0 0 0 4px #34C759; }
   /* Phones: the pencil (Telegram) above the bottom bar; it unfolds upwards. */
-  .fab-wrap { position: fixed; right: 16px; bottom: calc(80px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 60; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .fab-wrap { position: fixed; right: 16px; bottom: calc(14px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 60; display: flex; flex-direction: column; align-items: center; gap: 12px; }
   :global(body.chat-open) .fab-wrap, :global(body.chat-open) .fab-veil { display: none; }
   /* Camera, menu and pencil share one vertical axis (their centres line up,
      open or closed — the camera used to sit 5 px off the open menu). */
@@ -2294,49 +2409,45 @@
   @keyframes fab-cam-in { from { transform: scale(.4) translateY(20px); opacity: 0; } }
   .fab { width: 56px; height: 56px; border-radius: calc(18px * var(--rk, 1)); border: none; display: grid; place-items: center; color: #06070c;
     background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 12px 28px -10px var(--accent-glow), 0 2px 6px rgba(0,0,0,.3);
-    transition: transform .25s cubic-bezier(.3,1.4,.5,1), border-radius .25s ease; }
+    transition: transform 135ms ease-out; }
   .fab svg { width: 24px; height: 24px; transition: transform .25s ease; }
-  .fab:active { transform: scale(.92); }
+  .fab:active { transform: scale(.94); transition-duration: 50ms; }
   /* Open: the pencil turns, the line it writes on stays put. */
   .fab .fab-pen { transform-box: fill-box; transform-origin: center; transition: transform .25s cubic-bezier(.3,1.3,.5,1); }
   /* Open: the pencil turns into × (a turned pencil read as an "L"). */
-  .fab .fab-x, .fab .fab-p { animation: fab-turn .22s cubic-bezier(.3,1.3,.5,1); }
-  @keyframes fab-turn { from { transform: rotate(-90deg) scale(.6); opacity: 0; } }
+  .fab .fab-x, .fab .fab-p { animation: fab-turn var(--motion-quick) var(--ease-out); }
+  @keyframes fab-turn { from { transform: rotate(-24deg) scale(.9); opacity: .6; } }
   /* The tab bar slid away while scrolling: the buttons take its place. */
-  .fab-wrap { transition: transform .38s cubic-bezier(.22,1,.36,1); }
-  :global(html.dock-hidden) .fab-wrap:not(.open) { transform: translateY(64px); }
-  /* Dark and blurred enough that the list under the open menu (and the
-     camera circle riding over it) doesn't read as overlapping text. */
-  .fab-veil { position: fixed; inset: 0; z-index: 59; background: rgba(0,0,0,.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: fab-veil .2s ease; }
-  @keyframes fab-veil { from { opacity: 0; } }
-  /* One panel with a slider, like the tab bar's (see fabDown). */
-  /* The menu's room grows smoothly, so the camera above glides up instead of jumping. */
-  .fab-slot { display: grid; grid-template-rows: 0fr; margin-top: -12px; transition: grid-template-rows .28s cubic-bezier(.2,.9,.25,1), margin-top .28s cubic-bezier(.2,.9,.25,1); }
-  .fab-slot.open { grid-template-rows: 1fr; margin-top: 0; }
-  .fab-slot-in { min-height: 0; overflow: visible; display: flex; justify-content: center; }
-  .fab-panel { position: relative; animation: fab-in .26s cubic-bezier(.22,1.2,.36,1) both; transform-origin: bottom center; }
+  .fab-wrap { transition: transform var(--motion-screen) var(--ease-out); }
+  .fab-veil { position: fixed; inset: 0; z-index: 59; background: rgba(0,0,0,.55); }
+  /* The menu floats above the compose button without changing its layout. */
+  .fab-panel { position: absolute; bottom: 68px; right: 0; width: min(240px, calc(100vw - 36px)); }
   .fab-items { position: relative; display: flex; flex-direction: column; padding: 5px; border-radius: calc(26px * var(--rk, 1));
     /* Solid, whatever the theme's transparency: the list must not show through. */
-    background: linear-gradient(var(--bg-surface), var(--bg-surface)), linear-gradient(var(--bg-shell), var(--bg-shell)), #0d0f16; -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
+    background: linear-gradient(var(--bg-surface), var(--bg-surface)), linear-gradient(var(--bg-shell), var(--bg-shell)), #0d0f16;
     border: 1px solid var(--border-strong); box-shadow: 0 14px 34px -14px rgba(0,0,0,.75); touch-action: none; user-select: none; -webkit-user-select: none; }
   .fab-thumb { position: absolute; left: 5px; top: 5px; width: 46px; height: 46px; border-radius: calc(21px * var(--rk, 1));
     background: color-mix(in srgb, var(--accent) 18%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
     opacity: 0; transition: transform .24s cubic-bezier(.3,1.3,.5,1), opacity .15s ease; pointer-events: none; }
   .fab-thumb.on { opacity: 1; }
   .fab-item { position: relative; width: 46px; height: 46px; display: grid; place-items: center; border: none; background: transparent; padding: 0; color: var(--fg-muted);
-    transition: color .15s ease, transform .15s ease; animation: fab-in .26s cubic-bezier(.22,1.2,.36,1) both; animation-delay: calc(var(--i) * 30ms); }
+    transition: color .12s ease, transform .12s ease; }
   .fab-item svg { width: 22px; height: 22px; }
-  .fab-item.sel { color: var(--accent); transform: scale(1.08); }
+  .fab-item.sel { color: var(--accent); }
+  .fab-panel .fab-items { border-radius: 18px; }
+  .fab-panel .fab-thumb { width:calc(100% - 10px); border-radius:12px; }
+  .fab-panel .fab-item { width:100%; display:flex; gap:12px; align-items:center; padding-inline:14px; border-radius:12px; font: 500 15px var(--font); }
+  .fab-item span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .fab-item svg { flex:none; }
   .fab-label { position: absolute; right: calc(100% + 10px); transform: translateY(-50%); white-space: nowrap; padding: 7px 12px;
     border-radius: calc(12px * var(--rk, 1)); background: var(--bg-surface); border: 1px solid var(--border-strong); box-shadow: 0 8px 20px -10px rgba(0,0,0,.7);
-    color: var(--fg-muted); font: 600 14.5px var(--font-ui, inherit); cursor: pointer; animation: fab-label .22s ease both; animation-delay: calc(var(--i, 0) * 30ms);
+    color: var(--fg-muted); font: 600 14.5px var(--font-ui, inherit); cursor: pointer;
     transition: color .15s ease, border-color .15s ease; }
   .fab-label:active { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
-  .fab-cam-wrap { position: relative; }
-  .fab-label.cam-label { top: 50%; }
+  .fab-cam-wrap { position: relative; transition: transform var(--motion-screen) var(--ease-out); }
+  .fab-wrap.open .fab-cam-wrap { transform: translateY(calc(-1 * (var(--fab-menu-height) + 12px))); }
+  .fab-label.cam-label { top: 50%; animation: aq-fade var(--motion-quick) var(--ease-out); }
   .fab-label.sel { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
-  @keyframes fab-label { from { opacity: 0; transform: translate(8px, -50%); } }
-  @keyframes fab-in { from { opacity: 0; transform: translateY(14px) scale(.85); } }
   .bot-open { flex-shrink: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 11px; border-radius: calc(12px * var(--rk, 1));
     background: var(--accent); color: #06070c; font-size: 12px; font-weight: 700; cursor: pointer; transition: transform .12s ease, filter .12s ease; }
   .bot-open:hover { filter: brightness(1.08); }
@@ -2432,7 +2543,7 @@
     font-size: calc(12.5px * var(--font-scale, 1)); line-height: 1.18; overflow-wrap: anywhere; }
   .list.lines3 .chat-preview .from-prefix { display: block; max-width: none; white-space: nowrap; }
   .list.lines3 .chat-preview .from-prefix i { display: none; }
-  .list.lines3 .chat-preview:has(.from-prefix) { -webkit-line-clamp: 2; }
+  .list.lines3 .chat-preview:has(.from-prefix) { -webkit-line-clamp: 2; line-clamp: 2; }
   .list.lines3 .chat-badge, .list.lines3 .pin-ic { margin-top: 2px; }
   .from-prefix i { font-style: normal; }
   .chat-row-2 {
@@ -2561,8 +2672,7 @@
     .acc-scrim { display: block; position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,.35); animation: acc-fade .2s ease; }
     .acc-sheet { display: flex; flex-direction: column; gap: 2px; position: fixed; left: 8px; right: 8px; z-index: 81;
       bottom: calc(8px + var(--sab, env(safe-area-inset-bottom, 0px))); padding: 6px 8px 12px; border-radius: calc(26px * var(--rk, 1));
-      background: color-mix(in srgb, var(--bg-shell) var(--menu-alpha, 82%), transparent);
-      backdrop-filter: blur(24px) saturate(1.5); -webkit-backdrop-filter: blur(24px) saturate(1.5);
+      background: var(--bg-shell);
       border: 1px solid var(--border-strong); box-shadow: 0 20px 50px -20px rgba(0,0,0,.8);
       animation: acc-up .3s cubic-bezier(.2,.8,.2,1); }
     .acc-grab { width: 38px; height: 4px; border-radius: 2px; background: var(--border-strong); margin: 4px auto 6px; }
@@ -2587,7 +2697,12 @@
     .m-menu { margin-left: auto; width: 34px; height: 34px; border-radius: 50%; border: none; background: transparent; color: var(--fg); display: grid; place-items: center; }
     .m-menu svg { width: 18px; height: 18px; }
     .m-menu:active { background: var(--bg-hover); }
-    .list-header { padding: 2px 14px 8px; }
+    .list-header { padding: 2px 10px 8px !important; gap: 8px; }
+    .mobile-menu-trigger { flex: none; width: 44px; height: 44px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--fg); cursor: pointer; }
+    .mobile-menu-trigger svg { width: 22px; height: 22px; }
+    .mobile-menu-trigger:active { background: var(--bg-hover); }
+    .mobile-story-slot { display: flex; align-items: center; flex: none; gap: 3px; margin-left: auto; }
+    .mobile-story-slot:empty { display: none; }
     .plus-wrap:not(.desktop-compose) .plus-btn { display: none; }
     .plus-pop { position: fixed; top: calc(var(--sat, env(safe-area-inset-top, 0px)) + 46px); right: 14px; min-width: 200px; border-radius: calc(16px * var(--rk, 1)); padding: 6px; }
     .plus-pop button { padding: 12px 14px; font-size: 15px; border-radius: calc(11px * var(--rk, 1)); }
@@ -2607,7 +2722,7 @@
     .chat-item { grid-template-columns: 48px 1fr; gap: 12px; padding: 7px 10px; border-radius: calc(16px * var(--rk, 1)); }
     .chat-item .avatar.sz-44 { width: 48px; height: 48px; font-size: 18px; }
     .list.lines3 .chat-item { padding-top: 7px; padding-bottom: 7px; }
-    .chat-item.active { background: transparent; width: 100%; margin-right: 0; border-radius: calc(16px * var(--rk, 1)); }
+    .chat-item.active { background: transparent; box-shadow: none; width: 100%; margin-right: 0; border-radius: calc(16px * var(--rk, 1)); }
     .chat-item.active::before, .chat-item.active::after { display: none; }
     .chat-item.active .chat-time { color: var(--fg-dim); }
     .chat-name { font-size: calc(15px * var(--font-scale, 1)); }
@@ -2618,4 +2733,7 @@
   }
   .folder-tab.lifted { transform: scale(1.06); box-shadow: 0 6px 18px -6px rgba(0,0,0,.55); z-index: 2; position: relative; cursor: grabbing; transition: transform .12s ease; }
   .folder-strip.fs-dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+  .fab, .plus-btn, button[aria-expanded] { touch-action: manipulation; }
+  .plus-btn:active { scale: .94; }
+  @media (prefers-reduced-motion: reduce) { .fab:active, .plus-btn:active { scale: 1; } }
 </style>

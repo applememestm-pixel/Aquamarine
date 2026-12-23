@@ -6,7 +6,12 @@
 // downloaded once — always after the person agreed (askModel).
 import { writable, get } from "svelte/store";
 import { api } from "./tauri";
-import { tr } from "./i18n";
+import { lang, tr } from "./i18n";
+import { settings } from "./theme";
+
+export function defaultSpeechLanguage(ui: string): "ru" | "auto" {
+  return ui === "ru" ? "ru" : "auto";
+}
 import { askConfirm } from "./components/Confirm.svelte";
 
 /** Download progress (0…1) while the model is being fetched, else null. */
@@ -21,29 +26,33 @@ const mb = (n: number) => `${Math.round(n / 1048576)} MB`;
 
 let asking: Promise<boolean> | null = null;
 /** True when the model is here (downloaded now if the person agreed). */
-export async function ensureModel(): Promise<boolean> {
-  const st = await api.sttStatus();
+export async function ensureModel(model = get(settings).sttModel): Promise<boolean> {
+  const st = await api.sttStatus(model);
   if (!st.supported) throw new Error(tr("Voice-to-text isn't available on this device yet."));
   if (st.ready) return true;
-  if (st.downloading || get(sttProgress) != null) return waitDownload();
+  if (st.downloading || get(sttProgress) != null) return waitDownload(model);
   asking ??= askConfirm({
     title: tr("Download the speech recognition model?"),
     text: tr("To turn voice into text, Aquamarine needs a recognition model on this device ({size}, once). It runs right here: transcripts then work without the internet — over Bluetooth and Wi-Fi too — and no server, ours included, ever hears your voice messages. You can delete it in Settings → Data and storage.", { size: mb(st.size) }),
     ok: tr("Download"),
   }).finally(() => { asking = null; });
   if (!(await asking)) return false;
-  follow();
-  sttProgress.set(0);
-  try { await api.sttDownload(); }
-  finally { sttProgress.set(null); }
+  await downloadModel(model);
   return true;
 }
 
-async function waitDownload(): Promise<boolean> {
+export async function downloadModel(model = get(settings).sttModel): Promise<void> {
+  follow();
+  sttProgress.set(0);
+  try { await api.sttDownload(model); }
+  finally { sttProgress.set(null); }
+}
+
+async function waitDownload(model?: string): Promise<boolean> {
   follow();
   for (;;) {
     await new Promise((r) => setTimeout(r, 700));
-    const st = await api.sttStatus();
+    const st = await api.sttStatus(model);
     if (!st.downloading) { sttProgress.set(null); return st.ready; }
   }
 }
@@ -73,7 +82,11 @@ export async function decode16k(data: ArrayBuffer, maxSeconds = Infinity): Promi
 const KEY = "aqua.transcripts.v1";
 const MAX = 1500;
 function load(): Record<string, string> { try { return JSON.parse(localStorage.getItem(KEY) || "{}"); } catch { return {}; } }
-export function cachedTranscript(id: string): string | null { return load()[id] ?? null; }
+function transcriptKey(id: string) {
+  const choice = get(settings);
+  return choice.sttModel ? choice.sttModel + ":" + (choice.sttLanguage ?? "auto") + ":" + id : id;
+}
+export function cachedTranscript(id: string): string | null { return load()[transcriptKey(id)] ?? null; }
 function remember(id: string, text: string) {
   try {
     const m = load();
@@ -90,9 +103,22 @@ function remember(id: string, text: string) {
  *  person declined the model download. */
 export async function transcribe(src: string | Blob, id: string | null): Promise<string | null> {
   if (id) { const c = cachedTranscript(id); if (c != null) return c; }
-  if (!(await ensureModel())) return null;
+  const model = get(settings).sttModel;
+  const key = id ? transcriptKey(id) : null;
+  if (model === "server") {
+    const paid = await import("./paid");
+    await paid.refreshProcessing();
+    if (!get(paid.processing).speech) throw new Error(tr("Voice-to-text isn't available on this device yet."));
+    if (!(await paid.consentToProcessing())) return null;
+    const data = typeof src === "string" ? await (await fetch(src)).arrayBuffer() : await src.arrayBuffer();
+    const result = (await paid.processSpeech(await decode16k(data, 600))).trim();
+    if (key) remember(key, result);
+    return result;
+  }
+  if (!(await ensureModel(model))) return null;
   const data = typeof src === "string" ? await (await fetch(src)).arrayBuffer() : await src.arrayBuffer();
-  const text = (await api.sttTranscribe(await decode16k(data))).trim();
-  if (id) remember(id, text);
+  const language = get(settings).sttLanguage ?? defaultSpeechLanguage(get(lang));
+  const text = (await api.sttTranscribe(await decode16k(data), language === "auto" ? null : language, model)).trim();
+  if (key) remember(key, text);
   return text;
 }

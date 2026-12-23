@@ -72,21 +72,33 @@ pub fn list_chats(state: State<'_, StdMutex<AppState>>) -> Result<Vec<ChatSummar
         .filter(|id| me.is_empty() || **id != me)
         .filter_map(|id| s.chats.get(id).map(|c| {
             let mut sum = c.summary.clone();
-            let last = c.messages.iter().rev()
-                .filter(|m| !crate::state::stray_control(m)
-                    && !m.meta.as_ref().is_some_and(|meta| meta.deleted)
-                    && !matches!(&m.kind, MessageKind::Text { text } if id.starts_with("grp_") && text.starts_with(crate::state::COMMENT_PREFIX)))
-                .reduce(|newer, candidate| if candidate.at > newer.at { candidate } else { newer });
-            sum.unread_mentions = c.messages.iter().filter(|m| {
-                m.meta.as_ref().is_some_and(|meta| !meta.deleted && meta.unread_ping.is_some())
-            }).count().min(u32::MAX as usize) as u32;
+            let is_group = id.starts_with("grp_");
+            let mut last: Option<&ChatMessage> = None;
+            sum.unread_mentions = 0;
+            for msg in c.messages.iter().rev() {
+                if let Some(meta) = &msg.meta {
+                    if meta.deleted { continue; }
+                    if meta.unread_ping.is_some() {
+                        sum.unread_mentions = sum.unread_mentions.saturating_add(1);
+                    }
+                }
+                // Old summaries can have out-of-order timestamps, but a row
+                // that cannot win needn't run the control-message checks.
+                if last.is_some_and(|newer| msg.at <= newer.at) { continue; }
+                if crate::state::stray_control(msg)
+                    || (is_group && matches!(&msg.kind, MessageKind::Text { text } if text.starts_with(crate::state::COMMENT_PREFIX)))
+                {
+                    continue;
+                }
+                last = Some(msg);
+            }
             sum.last_at = last.and_then(|m| m.at);
             if !sum.preview_is_typing {
                 if let Some(last) = last {
                     sum.preview = preview_for(&last.kind);
                     sum.preview_by_me = last.from == "me" || last.from == me;
                     sum.time.clone_from(&last.time);
-                    sum.preview_from = (id.starts_with("grp_") && !sum.preview_by_me
+                    sum.preview_from = (is_group && !sum.preview_by_me
                         && !last.from.is_empty() && last.from != "system").then(|| last.from.clone());
                 }
             }
@@ -140,6 +152,14 @@ fn shown_history(
                     meta.edited_at = None;
                     meta.editor_signatures.clear();
                 }
+            }
+        }
+    }
+    for msg in &mut msgs {
+        if let MessageKind::File { cid, category, saved_at, .. } = &mut msg.kind {
+            if category.as_deref() == Some("once") && once_consumed(&s, cid).unwrap_or(false) {
+                *category = Some("once-seen".into());
+                *saved_at = None;
             }
         }
     }
@@ -966,7 +986,8 @@ async fn upload_profile_image(
     bytes: Vec<u8>,
 ) -> Result<ProfileImageResult, String> {
     check_media_kind(&kind)?;
-    let limit = if kind == "music" { 10 } else if matches!(mime.as_str(), "image/gif" | "video/mp4" | "video/webm") { 3 } else { 8 };
+    let animated_avatar = kind.starts_with("avatar") && aqua_core::avatar::is_animated_avatar(&mime, &bytes);
+    let limit = if kind == "music" { 10 } else if animated_avatar || matches!(mime.as_str(), "image/gif" | "video/mp4" | "video/webm") { 3 } else { 8 };
     if bytes.is_empty() || bytes.len() > limit * 1024 * 1024 {
         return Err(format!("file is empty or larger than {limit} MB"));
     }
@@ -974,6 +995,10 @@ async fn upload_profile_image(
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         (s.transport.clone().ok_or("not connected — connect to a server to publish your profile")?, s.data_dir.clone())
     };
+    if animated_avatar && !crate::stars::my_star(state).await?
+        .is_some_and(|star| aqua_core::avatar::may_set_animated_avatar(star.kind)) {
+        return Err("Animated avatars require Premium level 4 or higher".into());
+    }
     let ver = transport.upload_profile_media(&kind, &mime, bytes.clone()).await.map_err(|e| e.to_string())?;
     let path = write_profile_cache(&data_dir, transport.username(), &kind, ver, &mime, &bytes)?;
     Ok(ProfileImageResult { ver, path: path.display().to_string() })
@@ -1131,6 +1156,7 @@ pub async fn prepare_banner_video(
     state: State<'_, StdMutex<AppState>>,
     app: AppHandle,
     path: String,
+    square: Option<bool>,
 ) -> Result<String, String> {
     let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
     let path = if is_uri_pick(&path) { materialize_picked(&app, &data_dir, &path)? } else { path };
@@ -1145,9 +1171,14 @@ pub async fn prepare_banner_video(
     let out_dir = data_dir.join("outbox");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let out = out_dir.join(format!("banner-{}.webm", crate::state::uuid_like()));
+    let filter = if square.unwrap_or(false) {
+        "crop='min(iw,ih)':'min(iw,ih)',scale='min(360,iw)':-2,fps=18"
+    } else {
+        "crop='min(iw,ih*3)':'min(ih,iw/3)',scale='min(960,iw)':-2"
+    };
     let mut cmd = tokio::process::Command::new("ffmpeg");
     cmd.args(["-v", "error", "-nostdin", "-y", "-t", "8", "-i"]).arg(&path)
-        .args(["-an", "-vf", "crop='min(iw,ih*3)':'min(ih,iw/3)',scale='min(960,iw)':-2",
+        .args(["-an", "-vf", filter,
                "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "40", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1"])
         .arg(&out)
         .stdin(std::process::Stdio::null())
@@ -1550,7 +1581,7 @@ pub async fn attach_file(
     file_path: String,
     caption: Option<String>,
 ) -> Result<AttachResult, String> {
-    attach_file_fwd(state, app, peer_id, file_path, None, None, None, caption).await
+    attach_file_fwd(state, app, peer_id, file_path, None, None, None, caption, None).await
 }
 
 /// Send a file the way the user chose in the send dialog:
@@ -1568,10 +1599,10 @@ pub async fn attach_file_as(
     caption: Option<String>,
 ) -> Result<AttachResult, String> {
     match mode.as_str() {
-        "file" => attach_file_fwd(state, app, peer_id, file_path, Some("document".into()), None, None, caption).await,
+        "file" => attach_file_fwd(state, app, peer_id, file_path, Some("document".into()), None, None, caption, None).await,
         // View once (Telegram): opened one time, no saving or forwarding,
         // then gone from the device (`once_burn`).
-        "once" => attach_file_fwd(state, app, peer_id, file_path, Some("once".into()), None, None, caption).await,
+        "once" => attach_file_fwd(state, app, peer_id, file_path, Some("once".into()), None, None, caption, None).await,
         "compressed" => {
             let out_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.join("outbox") };
             std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir outbox: {e}"))?;
@@ -1595,7 +1626,7 @@ pub async fn attach_file_as(
             if !res.status.success() {
                 return Err(format!("ffmpeg failed: {}", String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("")));
             }
-            attach_file_fwd(state, app, peer_id, out.display().to_string(), None, Some("video/mp4".into()), None, caption).await
+            attach_file_fwd(state, app, peer_id, out.display().to_string(), None, Some("video/mp4".into()), None, caption, None).await
         }
         // Live photos (Telegram Tips, 1.2.0-4): a short video shown like a
         // photo — once, looped, or forward-and-back. An Android Motion Photo
@@ -1613,9 +1644,9 @@ pub async fn attach_file_as(
             } else {
                 file_path
             };
-            attach_file_fwd(state, app, peer_id, path, Some(mode.clone()), Some("video/mp4".into()), None, caption).await
+            attach_file_fwd(state, app, peer_id, path, Some(mode.clone()), Some("video/mp4".into()), None, caption, None).await
         }
-        _ => attach_file_fwd(state, app, peer_id, file_path, None, None, None, caption).await,
+        _ => attach_file_fwd(state, app, peer_id, file_path, None, None, None, caption, None).await,
     }
 }
 
@@ -1655,6 +1686,76 @@ pub fn has_motion_clip(app: AppHandle, path: String) -> bool {
     read_picked_bytes(&app, &path).map(|b| motion_photo_clip(&b).is_some()).unwrap_or(false)
 }
 
+/// Export the selected part of a local video, then send it through the
+/// regular encrypted attachment pipeline. Keep the result for the sender's preview.
+#[tauri::command]
+pub async fn send_edited_video(
+    state: State<'_, StdMutex<AppState>>,
+    app: AppHandle,
+    peer_id: String,
+    file_path: String,
+    start_ms: u64,
+    end_ms: Option<u64>,
+    mute: bool,
+    rotation: u16,
+    caption: Option<String>,
+) -> Result<AttachResult, String> {
+    const MAX_MS: u64 = 24 * 60 * 60 * 1000;
+    if start_ms >= MAX_MS || end_ms.is_some_and(|end| end <= start_ms || end > MAX_MS)
+        || !matches!(rotation, 0 | 90 | 180 | 270)
+    {
+        return Err("invalid video edit".into());
+    }
+
+    let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
+    let source = materialize_picked(&app, &data_dir, &file_path)?;
+    let source_path = PathBuf::from(&source);
+    if !mime_from_extension(&source_path).is_some_and(|mime| mime.starts_with("video/")) {
+        return Err("pick a video file".into());
+    }
+    let spool = data_dir.join("outbox");
+    tokio::fs::create_dir_all(&spool).await.map_err(|e| e.to_string())?;
+    let dir = tempfile::tempdir_in(spool).map_err(|e| e.to_string())?;
+    let name = source_path.file_stem().and_then(|name| name.to_str()).unwrap_or("video");
+    let output = dir.path().join(format!("{}-edited.mp4", sanitize_name(name)));
+    let destination = output.display().to_string();
+
+    #[cfg(target_os = "android")]
+    crate::gallery::android::files("trimVideo", serde_json::json!({
+        "source": source, "destination": &destination,
+        "startUs": start_ms * 1000, "endUs": end_ms.map(|ms| ms * 1000),
+        "mute": mute, "rotation": rotation,
+    })).await?;
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut ffmpeg = tokio::process::Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{:.3}", start_ms as f64 / 1000.0), "-i", &source])
+            .args(["-map", "0:v:0"]);
+        if let Some(end) = end_ms {
+            ffmpeg.args(["-t", &format!("{:.3}", (end - start_ms) as f64 / 1000.0)]);
+        }
+        if mute { ffmpeg.arg("-an"); } else { ffmpeg.args(["-map", "0:a:0?", "-c:a", "aac"]); }
+        let rotate = match rotation {
+            90 => "transpose=clock,",
+            180 => "hflip,vflip,",
+            270 => "transpose=cclock,",
+            _ => "",
+        };
+        ffmpeg.args(["-vf", &format!("{rotate}pad=ceil(iw/2)*2:ceil(ih/2)*2"), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-preset", "veryfast", "-movflags", "+faststart"])
+            .arg(&output).kill_on_drop(true);
+        let result = ffmpeg.output().await.map_err(|e| format!("video export (ffmpeg): {e}"))?;
+        if !result.status.success() {
+            return Err(format!("video export: {}", String::from_utf8_lossy(&result.stderr).lines().last().unwrap_or("failed")));
+        }
+    }
+
+    let result = attach_file_fwd(state, app, peer_id, destination, None, Some("video/mp4".into()), None, caption, None).await;
+    if result.is_ok() { let _ = dir.keep(); }
+    result
+}
+
 /// Send bytes made in the UI (a compressed photo) as a file named `name`.
 #[tauri::command]
 pub async fn attach_bytes(
@@ -1665,12 +1766,31 @@ pub async fn attach_bytes(
     mime: String,
     bytes: Vec<u8>,
     caption: Option<String>,
+    view_seconds: Option<u8>,
 ) -> Result<AttachResult, String> {
     let out_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.join("outbox") };
     std::fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir outbox: {e}"))?;
-    let out = out_dir.join(name.replace(['/', '\\', ':'], "_"));
+    let once = view_seconds.is_some();
+    if view_seconds.is_some_and(|seconds| seconds > 60) {
+        return Err("photo timer must be between 1 and 60 seconds".into());
+    }
+    if once && (!matches!(mime.as_str(), "image/jpeg" | "image/png" | "image/webp")
+        || peer_id == crate::state::SAVED_MESSAGES_ID)
+    {
+        return Err("View once requires a photo sent to a chat".into());
+    }
+    // Ordinary previews need a visible directory for the WebKit asset scope.
+    let directory = tempfile::Builder::new().prefix(if once { ".tmp" } else { "media-" }).tempdir_in(&out_dir).map_err(|e| format!("prepare outbox: {e}"))?;
+    let out = directory.path().join(sanitize_name(&name));
     tokio::fs::write(&out, &bytes).await.map_err(|e| format!("write: {e}"))?;
-    attach_file_fwd(state, app, peer_id, out.display().to_string(), None, Some(mime), None, caption).await
+    let path = out.display().to_string();
+    let category = once.then(|| "once".into());
+    let result = attach_file_fwd(state, app, peer_id, path, category, Some(mime), None, caption, view_seconds.filter(|seconds| *seconds > 0)).await;
+    // Regular outgoing attachments use this as their local preview source.
+    if result.is_ok() && !once {
+        let _ = directory.keep();
+    }
+    result
 }
 
 #[tauri::command]
@@ -2017,7 +2137,7 @@ pub async fn send_gif(
         }
     }
     // A caption rides in the same message (Telegram: "Captions for GIFs").
-    attach_file_fwd(state, app, peer_id, file_path, Some("gif".into()), None, None, caption).await
+    attach_file_fwd(state, app, peer_id, file_path, Some("gif".into()), None, None, caption, None).await
 }
 
 // ---------- Picked files on phones -----------------------------------------
@@ -2180,7 +2300,7 @@ async fn attach_file_impl(
     category: Option<String>,
     mime_override: Option<String>,
 ) -> Result<AttachResult, String> {
-    attach_file_fwd(state, app, peer_id, file_path, category, mime_override, None, None).await
+    attach_file_fwd(state, app, peer_id, file_path, category, mime_override, None, None, None).await
 }
 
 /// Forward a file (re-sent from this device) with a "Forwarded from" header.
@@ -2197,7 +2317,7 @@ pub async fn forward_file(
     // A sticker / GIF / voice / round video stays one (it used to arrive as
     // a plain video file); a view-once one isn't forwarded as such.
     let category = category.filter(|c| matches!(c.as_str(), "sticker" | "gif" | "voice" | "circle" | "document"));
-    attach_file_fwd(state, app, peer_id, file_path, category, None, header, None).await
+    attach_file_fwd(state, app, peer_id, file_path, category, None, header, None, None).await
 }
 
 async fn attach_file_fwd(
@@ -2209,6 +2329,7 @@ async fn attach_file_fwd(
     mime_override: Option<String>,
     fwd: Option<String>,
     caption: Option<String>,
+    view_seconds: Option<u8>,
 ) -> Result<AttachResult, String> {
     // A bot's chat is unencrypted text only: a file goes end-to-end
     // encrypted, and a bot has no keys — it failed with "fetch_bundle: 404".
@@ -2272,6 +2393,7 @@ async fn attach_file_fwd(
         let mut envelope = pending.envelope.clone();
         if envelope.category.as_deref() == Some("sticker") { envelope.pack = sticker_pack_ref(&path); }
         envelope.caption = caption;
+        envelope.view_seconds = view_seconds;
         pending.upload(&transport, blob_kind(envelope.category.as_deref(), envelope.mime.as_deref(), &envelope.filename)).await?;
         let saved_path = if peer_id == crate::state::SAVED_MESSAGES_ID {
             let dir = data_dir.join("saved-media").join(&envelope.cid);
@@ -2346,6 +2468,7 @@ async fn attach_file_fwd(
                 pack: lo.5.clone(),
                 saved_at: Some(saved_path),
                 caption: lo.4.clone(),
+                view_seconds: None,
                 chunk: None,
             },
         };
@@ -2388,6 +2511,7 @@ async fn attach_file_fwd(
         envelope.pack = sticker_pack_ref(&path);
     }
     envelope.caption = caption;
+    envelope.view_seconds = view_seconds;
     let cid = envelope.cid.clone();
     let size = envelope.size;
 
@@ -2434,6 +2558,7 @@ async fn publish_file_offer(
 ) -> Result<AttachResult, String> {
     let cid = envelope.cid.clone();
     let size = envelope.size;
+    let source = (envelope.category.as_deref() != Some("once")).then_some(file_path);
     let offer_text = envelope.to_message_text();
     let offer_text = match &fwd {
         Some(h) => format!("{}{h}\n{offer_text}", crate::state::FWD_PREFIX),
@@ -2469,7 +2594,7 @@ async fn publish_file_offer(
             if let Some(book) = s.chats.get_mut(&peer_id) {
                 if let Some(m) = book.messages.iter_mut().find(|m| m.id == r.id) {
                     if let MessageKind::File { saved_at, .. } = &mut m.kind {
-                        *saved_at = Some(file_path.clone());
+                        *saved_at = source;
                     }
                 }
             }
@@ -2490,7 +2615,7 @@ async fn publish_file_offer(
     //    without re-fetching through the blob store).
     let mut msg = text_msg_from_me(&offer_text);
     if let MessageKind::File { saved_at, .. } = &mut msg.kind {
-        *saved_at = Some(file_path.clone());
+        *saved_at = source;
     }
     let message_id = msg.id.clone();
     {
@@ -2711,6 +2836,11 @@ pub async fn download_file(
             .ok_or("unknown message id")?;
         match &msg.kind {
             MessageKind::File { cid, key_b64, nonce_b64, name, size, mime, category, chunk, .. } => {
+                if category.as_deref() == Some("once-seen")
+                    || (category.as_deref() == Some("once") && once_consumed(&s, cid)?)
+                {
+                    return Err("view-once media was already opened".into());
+                }
                 let key = URL_SAFE_NO_PAD.decode(key_b64)
                     .map_err(|e| format!("bad key: {e}"))?;
                 let nonce = URL_SAFE_NO_PAD.decode(nonce_b64)
@@ -2727,6 +2857,7 @@ pub async fn download_file(
                     category: category.clone(),
                     pack: None,
                     caption: None,
+                    view_seconds: None,
                     chunk: *chunk,
                 }
             }
@@ -2737,10 +2868,12 @@ pub async fn download_file(
     // The same file (same blob) already saved for another message — a
     // sticker sent twice, a forwarded photo: point at that copy instead of
     // downloading it again as "name (1).jpg".
-    let have = {
+    let have = if envelope.category.as_deref() == Some("once") { None } else {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.chats.values().flat_map(|b| b.messages.iter()).find_map(|m| match &m.kind {
-            MessageKind::File { cid, saved_at: Some(p), .. } if *cid == envelope.cid && std::path::Path::new(p).is_file() => Some(p.clone()),
+            MessageKind::File { cid, category, saved_at: Some(p), .. }
+                if *cid == envelope.cid && category.as_deref() != Some("once")
+                    && std::path::Path::new(p).is_file() => Some(p.clone()),
             _ => None,
         })
     };
@@ -2768,7 +2901,7 @@ pub async fn download_file(
             let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             s.chats.get(&peer_id).map(|b| b.summary.name.clone()).unwrap_or_default()
         };
-        downloads_dir(&data_dir).join(chat_folder(&name, &peer_id))
+        media_folder(&data_dir, &envelope).join(chat_folder(&name, &peer_id))
     };
     std::fs::create_dir_all(&base).map_err(|e| format!("mkdir: {e}"))?;
     if envelope.size > aqua_core::MAX_FILE_SIZE {
@@ -2806,9 +2939,23 @@ pub async fn download_file(
     let save_path = if std::fs::read(&same).map(|b| b == plaintext).unwrap_or(false) {
         same
     } else {
-        let p = pick_unique_path(&base, &envelope.filename);
-        std::fs::write(&p, &plaintext).map_err(|e| format!("write: {e}"))?;
-        p
+        // Publish fully written bytes without exposing a partial picture to the viewer.
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(&base).map_err(|e| e.to_string())?;
+        tmp.write_all(&plaintext).map_err(|e| format!("write: {e}"))?;
+        tmp.as_file().sync_all().map_err(|e| format!("sync: {e}"))?;
+        let mut attempts = 0;
+        loop {
+            let path = pick_unique_path(&base, &envelope.filename);
+            match tmp.persist_noclobber(&path) {
+                Ok(_) => break path,
+                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 10 => {
+                    tmp = e.file;
+                    attempts += 1;
+                }
+                Err(e) => return Err(format!("save: {}", e.error)),
+            }
+        }
     };
     let saved_str = save_path.to_string_lossy().to_string();
     set_saved_at(&state, &peer_id, &message_id, &saved_str)?;
@@ -2823,6 +2970,24 @@ pub async fn download_file(
 
 /// A chat's folder name: its name as shown, safe for every file system
 /// (no separators, no dots at the ends — Windows), else its id.
+fn media_folder(dir: &std::path::Path, env: &aqua_core::FileEnvelope) -> PathBuf {
+    let account = if crate::accounts::shared_root(dir) == dir {
+        "primary"
+    } else {
+        dir.file_name().and_then(|s| s.to_str()).unwrap_or("primary")
+    };
+    let category = env.category.as_deref();
+    let folder = match crate::storage::kind_of(&env.filename, env.mime.as_deref(), category) {
+        "images" => "pic",
+        "videos" => "video",
+        "audio" if category == Some("voice") => "audio",
+        "audio" => "music",
+        "stickers" => "stickers",
+        _ => "documents",
+    };
+    downloads_dir(dir).join(account).join(folder)
+}
+
 fn chat_folder(name: &str, id: &str) -> String {
     let n = name.trim();
     let n = if n.is_empty() { id } else { n };
@@ -2939,7 +3104,7 @@ pub async fn stream_file(
                 let nonce: [u8; 12] = URL_SAFE_NO_PAD.decode(nonce_b64).map_err(|e| format!("bad nonce: {e}"))?
                     .try_into().map_err(|_| "bad nonce length".to_string())?;
                 (FileEnvelope { cid: cid.clone(), key, nonce, filename: name.clone(), size: *size, mime: mime.clone(),
-                    category: category.clone(), pack: None, caption: None, chunk: *chunk }, saved_at.clone())
+                    category: category.clone(), pack: None, caption: None, view_seconds: None, chunk: *chunk }, saved_at.clone())
             }
             _ => return Err("message is not a file".into()),
         }
@@ -2947,6 +3112,7 @@ pub async fn stream_file(
     if let Some(p) = saved.filter(|p| std::path::Path::new(p).is_file()) {
         return crate::media_server::url_for(std::path::Path::new(&p));
     }
+    if envelope.category.as_deref() == Some("once") { return Err("view once requires its own player".into()); }
     let chunk = envelope.chunk.ok_or("this file isn't streamed")?;
     // The CID names the part file below: only a real hash.
     if !aqua_core::valid_cid(&envelope.cid) {
@@ -2981,7 +3147,7 @@ pub async fn stream_file(
         (s.data_dir.clone(), s.chats.get(&peer_id).map(|b| b.summary.name.clone()).unwrap_or_default())
     };
     // The chat's own folder, like download_file.
-    let base = downloads_dir(&data_dir).join(chat_folder(&chat_name, &peer_id));
+    let base = media_folder(&data_dir, &envelope).join(chat_folder(&chat_name, &peer_id));
     std::fs::create_dir_all(&base).map_err(|e| format!("mkdir: {e}"))?;
     let part = base.join(format!(".{}.aqpart", &envelope.cid[..16.min(envelope.cid.len())]));
     std::fs::write(&part, b"").map_err(|e| format!("write: {e}"))?;
@@ -3078,10 +3244,12 @@ pub async fn stream_file(
             fail("the file arrived damaged".into());
             return;
         }
+        if let Err(e) = out.sync_all() { drop(out); fail(format!("sync: {e}")); return; }
         drop(out);
         // Done: give it its real name, like a normal download.
         let dest = pick_unique_path(&base, &envelope.filename);
-        let final_path = if std::fs::rename(&part, &dest).is_ok() { dest } else { part.clone() };
+        if let Err(e) = std::fs::rename(&part, &dest) { fail(format!("save: {e}")); return; }
+        let final_path = dest;
         if let Ok(mut g) = lock.lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { g.path = final_path.clone(); g.done = true; }
         cv.notify_all();
         let st = app2.state::<StdMutex<AppState>>();
@@ -3303,7 +3471,7 @@ pub async fn fetch_attachment(
     let envelope = FileEnvelope {
         cid: media.cid.clone(), key, nonce,
         filename: media.name.clone(), size: media.size,
-        mime: media.mime.clone(), category: Some(media.kind.clone()), pack: None, caption: None, chunk: None,
+        mime: media.mime.clone(), category: Some(media.kind.clone()), pack: None, caption: None, view_seconds: None, chunk: None,
     };
     let transport = {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5603,22 +5771,26 @@ pub fn delete_message(
     Ok(())
 }
 
-/// Remove messages from this device by id ("delete for me") — works for
-/// every kind (media, articles, polls…), unlike the text-matched
-/// `delete_message`, which also tells the peer.
-/// A view-once photo or video was looked at: its decrypted copy is wiped
-/// from this device and the message keeps only "opened". The sender's own
-/// copy is theirs (it was their file), only the message is marked.
+fn once_consumed(state: &AppState, cid: &str) -> Result<bool, String> {
+    state.vault.get_record(&format!("once-consumed:{cid}")).map(|record| record.is_some()).map_err(|e| e.to_string())
+}
+
+/// Keep the consumed marker across app restarts and remove the decrypted copy.
 #[tauri::command]
 pub fn once_burn(state: State<'_, StdMutex<AppState>>, peer_id: String, message_id: String) -> Result<(), String> {
     let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(MessageKind::File { cid, category, .. }) = s.chats.get(&peer_id)
+        .and_then(|book| book.messages.iter().find(|m| m.id == message_id)).map(|m| &m.kind)
+    else { return Ok(()) };
+    if category.as_deref() == Some("once-seen") { return Ok(()) }
+    if category.as_deref() != Some("once") { return Err("not a view-once message".into()) }
+    s.vault.put_record(&format!("once-consumed:{cid}"), &[1]).map_err(|e| e.to_string())?;
+
     let data_dir = s.data_dir.clone();
-    let Some(book) = s.chats.get_mut(&peer_id) else { return Ok(()) };
-    let Some(m) = book.messages.iter_mut().find(|m| m.id == message_id) else { return Ok(()) };
-    if let MessageKind::File { category, saved_at, .. } = &mut m.kind {
-        if category.as_deref() != Some("once") { return Err("not a view-once message".into()); }
-        if let Some(p) = saved_at.take() {
-            let path = PathBuf::from(&p);
+    if let Some(MessageKind::File { category, saved_at, .. }) = s.chats.get_mut(&peer_id)
+        .and_then(|book| book.messages.iter_mut().find(|m| m.id == message_id)).map(|m| &mut m.kind)
+    {
+        if let Some(path) = saved_at.take().map(PathBuf::from) {
             if media::path_is_within(&data_dir, &path) {
                 let _ = std::fs::remove_file(&path);
             }
@@ -5628,6 +5800,7 @@ pub fn once_burn(state: State<'_, StdMutex<AppState>>, peer_id: String, message_
     Ok(())
 }
 
+/// Remove messages from this device by id without sending a deletion to peers.
 #[tauri::command]
 pub fn delete_messages_local(
     state: State<'_, StdMutex<AppState>>,
@@ -6195,4 +6368,25 @@ mod delete_target_tests {
         assert_eq!(del_target(&book, &me, "me", &key, None), Some(2), "an older app: the latest, as before");
         assert_eq!(del_target(&book, &me, "me", "nope", Some(1000)), None);
     }
+}
+
+// Use GTK directly on Linux so WebKit never has to own the Wayland clipboard.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn copy_png_linux(request: tauri::ipc::Request<'_>) -> Result<(), String> {
+    use gtk::gdk_pixbuf::{PixbufLoader, prelude::PixbufLoaderExt};
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else { return Err("expected PNG".into()) };
+    if bytes.len() < 24 || bytes.len() > 64 * 1024 * 1024 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("invalid or oversized PNG".into());
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    if width.saturating_mul(height) > 32_000_000 { return Err("image too large".into()); }
+    let loader = PixbufLoader::with_type("png").map_err(|e| e.to_string())?;
+    let written = loader.write(bytes);
+    let closed = loader.close();
+    written.and(closed).map_err(|e| e.to_string())?;
+    let image = loader.pixbuf().ok_or("invalid PNG")?;
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_image(&image);
+    Ok(())
 }

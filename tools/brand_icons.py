@@ -16,10 +16,13 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 ROOT = Path(__file__).resolve().parent.parent
 SRC = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "brand" / "orbit-1024.png"
 APPS = [ROOT / "crates/aqua-client-ui/icons", ROOT / "crates/aqua-server-app/icons"]
+messenger = "--messenger" in sys.argv
+if messenger: APPS = APPS[:1]
 
 src = Image.open(SRC).convert("RGB")
 assert src.size[0] == src.size[1], "the source must be square"
 BG = src.getpixel((4, 4))
+if messenger: BG = (12, 78, 91)
 
 
 def rounded(img: Image.Image, radius=0.225) -> Image.Image:
@@ -75,7 +78,7 @@ def on_canvas(logo: Image.Image, size: int, part: float) -> Image.Image:
 
 
 app = rounded(src)
-logo = keyed()
+logo = Image.open(ROOT / "crates/aqua-client-ui/ui/public/wave.png").convert("RGBA") if messenger else keyed()
 
 for d in APPS:
     for name, size in [("32x32.png", 32), ("128x128.png", 128), ("128x128@2x.png", 256), ("icon.png", 512)]:
@@ -94,7 +97,7 @@ for d in APPS:
         md.mkdir(parents=True, exist_ok=True)
         fit(app, s).save(md / "ic_launcher.png")
         circle(fit(src, s)).save(md / "ic_launcher_round.png")
-        on_canvas(logo, int(s * 108 / 48), 0.6).save(md / "ic_launcher_foreground.png")
+        on_canvas(app if messenger else logo, int(s * 108 / 48), 0.68 if messenger else 0.6).save(md / "ic_launcher_foreground.png")
     vals = d / "android" / "values"
     vals.mkdir(parents=True, exist_ok=True)
     (vals / "ic_launcher_background.xml").write_text(
@@ -102,6 +105,7 @@ for d in APPS:
 
 # The app's own logo (title bar, rail, favicon) and the site's.
 fit(app, 256).save(ROOT / "crates/aqua-client-ui/ui/public/logo.webp", quality=92)
+if messenger: sys.exit(0)
 fit(app, 256).save(ROOT / "site/logo.png")
 fit(app, 64).save(ROOT / "site/favicon.png")
 # The site's header / footer mark: the orbit alone, on transparent.

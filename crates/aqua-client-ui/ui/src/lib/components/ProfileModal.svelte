@@ -1,5 +1,6 @@
 <script module lang="ts">
   import { writable, get as getStore } from "svelte/store";
+  import type { DetailAction } from "./ChatDetailActions.svelte";
 
   // Null closed, string = username whose profile we're showing,
   // or "__me__" for the current user.
@@ -7,15 +8,20 @@
 
   import { info as me } from "../stores";
   // Our own name (a reply, a forward, a mention of us) opens our own profile.
-  export function openProfile(username = "__me__") {
+  const profileChatActions = writable<DetailAction[]>([]);
+  export function openProfile(username = "__me__", actions: DetailAction[] = []) {
+    profileChatActions.set(actions);
     const mine = getStore(me)?.username;
     profileState.set(mine && username.replace(/^@/, "").toLowerCase() === mine.toLowerCase() ? "__me__" : username);
   }
-  export function closeProfile() { profileState.set(null); }
+  export function closeProfile() { profileState.set(null); profileChatActions.set([]); }
 </script>
 
 <script lang="ts">
   import { gallery } from "./Lightbox.svelte";
+  import ChatDetailActions from "./ChatDetailActions.svelte";
+  import { avatarDisplay } from "../avatarDisplay";
+  import ProfileMedia, { isProfileVideo } from "./ProfileMedia.svelte";
   import StoryTiles from "./StoryTiles.svelte";
   import { openLightbox, openGallery } from "./Lightbox.svelte";
   import UsernameEdit from "./UsernameEdit.svelte";
@@ -24,6 +30,8 @@
   import { onMount } from "svelte";
   import { IS_MOBILE } from "../platform";
   import { flip } from "svelte/animate";
+  import { cubicIn } from "svelte/easing";
+  import { compositedMotionMs } from "../motion";
   import { profile, updateProfile, type Profile } from "../profile";
   import { contacts, saveContact, getContact } from "../contacts";
   import { info, chats, selectChat } from "../stores";
@@ -39,9 +47,9 @@
   import { groupMap, requestJoinGroup } from "../groups";
   import { isAdmin } from "../groupRules";
   import { asChannel, avatars } from "../people";
-  import { peerCards, refreshPeer, publishMyProfile, setMyImage, setMyImageBytes, clearMyImage, setMyMediaFile, clearMyMusic, str, clans, refreshMyStar } from "../people";
+  import { peerCards, refreshPeer, publishMyProfile, setMyImageBytes, clearMyImage, setMyMediaFile, clearMyMusic, str, clans, refreshMyStar } from "../people";
   import MediaPlayer from "./MediaPlayer.svelte";
-  import { streamSrc } from "../media";
+  import { isAnimatedWebp } from "../media";
   import ClanTag from "./ClanTag.svelte";
   import { privacy, PRIV_ITEMS, allowed, exceptionOf, setException, exceptionCount, contactSet, type PrivKey, type Exception } from "../privacy";
   import { t, tr, tn } from "../i18n";
@@ -139,7 +147,7 @@
   function makeFavourite(g: string) { if (draft) draft = { ...draft, games: [g, ...(draft.games ?? []).filter((x) => x !== g)] }; }
   let showAllGames = $state(false);
   // Each opening starts with the top 8 again (owner).
-  $effect(() => { void activeUsername; void $profileState; showAllGames = false; });
+  $effect(() => { void activeUsername; showAllGames = false; });
   // ---- Favourite games: hold a poster and drag it to change the order (the
   // first one is the favourite). Mouse: drag at once; touch: hold first, so
   // scrolling the editor still works. ----
@@ -234,47 +242,44 @@
     catch (e) { showToast(String(e)); }
     finally { uploading = ""; }
   }
-  const isVideoUrl = (u: string) => /\.(webm|mp4)(\?|$)/i.test(u);
+  const isVideoUrl = isProfileVideo;
 
   /** Avatar / banner go straight to the server so everyone sees them. */
   async function pickImage(kind: "avatar" | "banner") {
+    if (uploading) return;
+    uploading = kind;
     try {
       const result = await openFileDialog({
         multiple: false, directory: false, title: kind === "avatar" ? "Pick an avatar" : "Pick a banner",
-        // Avatars can be animated too: a GIF, or a short video turned into a
-        // looping square picture.
         filters: [{ name: "Images, GIFs, short videos", extensions: ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov"] }],
       });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
-      if (!path) return;
-      if (kind === "avatar" && /\.(mp4|webm|mov)$/i.test(path)) {
-        uploading = kind;
-        await setMyMediaFile("avatar", path);
-      } else if (kind === "banner" && /\.(mp4|webm|mov|gif)$/i.test(path)) {
-        // Animated banner: re-encoded silent and light (≤ 3 MB).
-        uploading = kind;
-        await setMyMediaFile("banner", path);
-      } else if (path.toLowerCase().endsWith(".gif")) {
-        // Animated: upload as-is (cropping would flatten it to one frame).
-        uploading = kind;
-        await setMyImage(kind, path);
+      const picked = Array.isArray(result) ? result[0] : result;
+      if (!picked) return;
+      const path = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
+      if (isVideoUrl(path) || /\.gif$/i.test(path)) {
+        await setMyMediaFile(kind, path);
       } else {
-        const raw = await api.readUserImage(path);
-        const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-        const blob = await cropImage(src, kind === "avatar"
-          ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
-          : { aspect: 3, outWidth: 1500, title: "Position your banner" });
-        URL.revokeObjectURL(src);
-        if (!blob) return;
-        uploading = kind;
-        await setMyImageBytes(kind, "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+        const raw = Uint8Array.from(await api.readUserImage(path));
+        if (isAnimatedWebp(raw)) {
+          await setMyImageBytes(kind, "image/webp", Array.from(raw));
+        } else {
+          const src = URL.createObjectURL(new Blob([raw]));
+          try {
+            const blob = await cropImage(src, kind === "avatar"
+              ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
+              : { aspect: 3, outWidth: 1500, title: "Position your banner" });
+            if (!blob) return;
+            await setMyImageBytes(kind, "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+          } finally { URL.revokeObjectURL(src); }
+        }
       }
       if (draft) draft = { ...draft, avatar_url: $profile.avatar_url, banner_url: $profile.banner_url };
       showToast(kind === "avatar" ? "Avatar updated — visible to everyone" : "Banner updated — visible to everyone");
     } catch (e) {
       // Kept locally and uploaded on the next connection (people.ts).
       if (draft) draft = { ...draft, avatar_url: $profile.avatar_url, banner_url: $profile.banner_url };
-      showToast(`Could not upload ${kind}: ${e}`, 6000);
+      showToast(String(e).includes("Animated avatars require Premium level 4 or higher")
+        ? tr("Animated avatars require Premium level 4 or higher") : `Could not upload ${kind}: ${e}`, 6000);
     } finally {
       uploading = "";
     }
@@ -288,29 +293,35 @@
     if (!slot) { showToast(tr(type === "avatar" ? "Up to 5 photos" : "Up to 3 banners")); return; }
     try {
       const result = await openFileDialog({ multiple: false, directory: false, title: type === "avatar" ? "Pick a photo" : "Pick a banner",
-        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }] });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
-      if (!path) return;
+        filters: [{ name: "Images, GIFs, short videos", extensions: ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov"] }] });
+      const picked = Array.isArray(result) ? result[0] : result;
+      if (!picked) return;
       uploading = type;
+      const path = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
       let r: { ver: number; path: string };
-      if (path.toLowerCase().endsWith(".gif")) {
-        const raw = await api.readUserImage(path);
-        r = await api.setProfileImageBytes(slot as "avatar2", "image/gif", Array.from(new Uint8Array(raw)));
+      if (isVideoUrl(path) || /\.gif$/i.test(path)) {
+        r = await api.setProfileMediaFile(slot, path);
       } else {
-        const raw = await api.readUserImage(path);
-        const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-        const blob = await cropImage(src, type === "avatar"
-          ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
-          : { aspect: 3, outWidth: 1500, title: "Position your banner" });
-        URL.revokeObjectURL(src);
-        if (!blob) return;
-        r = await api.setProfileImageBytes(slot as "avatar2", "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+        const raw = Uint8Array.from(await api.readUserImage(path));
+        if (isAnimatedWebp(raw)) {
+          r = await api.setProfileImageBytes(slot as "avatar2", "image/webp", Array.from(raw));
+        } else {
+          const src = URL.createObjectURL(new Blob([raw]));
+          try {
+            const blob = await cropImage(src, type === "avatar"
+              ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
+              : { aspect: 3, outWidth: 1500, title: "Position your banner" });
+            if (!blob) return;
+            r = await api.setProfileImageBytes(slot as "avatar2", "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+          } finally { URL.revokeObjectURL(src); }
+        }
       }
       const more = [...($profile.more ?? []).filter((m) => m.k !== slot), { k: slot, v: r.ver, url: assetUrl(r.path) + `?v=${r.ver}` }];
       updateProfile({ more });
       await publishMyProfile();
     } catch (e) {
-      showToast(String(e), 6000);
+      showToast(String(e).includes("Animated avatars require Premium level 4 or higher")
+        ? tr("Animated avatars require Premium level 4 or higher") : String(e), 6000);
     } finally {
       uploading = "";
     }
@@ -340,7 +351,18 @@
   // Draft state for the editor.
   let draft = $state<Profile | null>(null);
   let editing = $state(false);
-  let activeUsername = $derived($profileState ?? "");
+  let displayedUsername = $state("");
+  $effect.pre(() => { if ($profileState) displayedUsername = $profileState; });
+  let activeUsername = $derived($profileState ?? displayedUsername);
+  function profileExit(_node: HTMLElement) {
+    const duration = !_node.querySelector("[data-back-complete]") && matchMedia("(max-width: 720px)").matches ? compositedMotionMs(220) : 0;
+    return {
+      duration,
+      easing: cubicIn,
+      css: (visible: number, closed: number) =>
+        `transform: translateX(${closed * 30}px); opacity: ${visible}`,
+    };
+  }
   let isMe = $derived(activeUsername === "__me__");
   // My star: given or taken while I'm connected — show it now.
   $effect(() => { if (isMe) void refreshMyStar(); });
@@ -425,28 +447,37 @@
   let shownBanner = $derived(!editing && bannerPages.length > 1 ? bannerPages[page % bannerPages.length] : baseBanner);
   let shownAvatar = $derived(!editing && view?.link && avatarPages.length > 1 ? avatarPages[page % avatarPages.length] : baseAvatar);
   /** Tapped the avatar: every photo of the profile, full screen. */
-  function openAvatars() {
+  function openAvatars(source?: Element) {
     if (!avatarPages.length) return;
     const at = Math.max(0, avatarPages.indexOf(shownAvatar));
-    openGallery(avatarPages.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), at);
+    const photos = avatarPages.map((url) => ({
+      url,
+      avatar: true,
+      kind: isVideoUrl(url) ? "video" as const : "image" as const,
+      name: view?.display_name,
+    }));
+    openGallery(photos, at, "profile", source?.getBoundingClientRect());
   }
-  // Phones, someone's profile (Telegram): the avatar opens out to the whole
-  // width — a tap on it or pulling the top of the profile down; scrolling on
-  // folds it back. A tap on the big photo: every photo full screen.
-  let hero = $state(false);
-  let pullY: number | null = null;
-  $effect(() => { void activeUsername; hero = false; });
-  const heroOk = () => IS_MOBILE && !isMe && !editing && !privPage && !!shownAvatar && !isVideoUrl(shownAvatar);
-  function heroScroll(e: Event) { if (hero && (e.currentTarget as HTMLElement).scrollTop > 40) hero = false; }
-  function heroDown(e: TouchEvent) { pullY = (e.currentTarget as HTMLElement).scrollTop <= 0 ? e.touches[0].clientY : null; }
-  function heroMove(e: TouchEvent) {
-    if (pullY == null || hero || !heroOk()) return;
-    if (e.touches[0].clientY - pullY > 70) { hero = true; pullY = null; }
+  let avatarImage: HTMLImageElement | undefined = $state();
+  let pullStart: { x: number; y: number } | null = null;
+  function photoPullStart(e: TouchEvent) {
+    const touch = e.touches[0];
+    const canPull = IS_MOBILE && !isMe && !editing && !privPage && !!shownAvatar && !isVideoUrl(shownAvatar)
+      && (e.currentTarget as HTMLElement).scrollTop <= 0 && e.touches.length === 1;
+    pullStart = canPull ? { x: touch.clientX, y: touch.clientY } : null;
+  }
+  function photoPullEnd(e: TouchEvent) {
+    const start = pullStart;
+    pullStart = null;
+    if (!start || e.touches.length || (e.currentTarget as HTMLElement).scrollTop > 0) return;
+    const touch = e.changedTouches[0];
+    const down = touch.clientY - start.y;
+    if (down > 70 && down > Math.abs(touch.clientX - start.x) * 1.4) openAvatars(avatarImage);
   }
   function openBanners() {
     const list = bannerPages.length ? bannerPages : shownBanner ? [shownBanner] : [];
     if (!list.length) return;
-    openGallery(list.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), Math.max(0, list.indexOf(shownBanner)));
+    openGallery(list.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), Math.max(0, list.indexOf(shownBanner)), "profile");
   }
   let bannerA = $derived((editing && isMe && draft) ? draft.banner_a : (view?.banner_a ?? "#4F7AFE"));
   let bannerB = $derived((editing && isMe && draft) ? draft.banner_b : (view?.banner_b ?? "#9B6CFF"));
@@ -620,8 +651,9 @@
   // Refresh the peer's public card whenever their profile opens.
   $effect(() => {
     const u = $profileState;
+    if (!u) return;
     privPage = false;
-    if (u && u !== "__me__") void refreshPeer(u, true);
+    if (u !== "__me__") void refreshPeer(u, true);
   });
 
   // ---- Privacy for this one person (Telegram X) ----
@@ -740,19 +772,21 @@
 {#if $profileState && view}
   <div
     class="backdrop"
+    out:profileExit
+    onoutroend={() => { if (!$profileState) displayedUsername = ""; }}
     role="button"
     tabindex="-1"
     aria-label={$t("Close profile")}
     onclick={onBackdrop}
     onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === "Escape" || e.key === "Enter")) closeProfile(); }}
   >
-    <div class="sheet" data-phone-full class:hero-on={hero} class:tgp={!isMe && !editing && !privPage} class:wide={!editing && !privPage} class:ed={editing && isMe && !!draft} class:light={look.light} style:--card={cardColor} style:--card-bg={look.background} style:--card-base={look.base} style:--card-top={look.top} style:--card-line={look.border} role="dialog" aria-modal="true" tabindex="-1">
+    <div class="sheet" data-phone-full class:tgp={(!isMe || IS_MOBILE) && !editing && !privPage} class:wide={!editing && !privPage} class:ed={editing && isMe && !!draft} class:light={look.light} style:--card={cardColor} style:--card-bg={look.background} style:--card-base={look.base} style:--card-top={look.top} style:--card-line={look.border} role="dialog" aria-modal="true" tabindex="-1">
       <!-- Close stays put; banner + body scroll together, so the avatar is
            never clipped under the banner when the form is long. -->
       <button data-x class="close" onclick={closeProfile} title={$t("Close (Esc)")}>×</button>
       <!-- Phones: the profile is a whole screen and × is hidden there — an
            explicit "back" like Telegram's, so it can always be left. -->
-      <button class="p-back" onclick={closeProfile} aria-label={$t("Back")}>{@html icons.back}</button>
+      <button class="p-back" onclick={() => { if (privPage) privPage = false; else if (editing) editing = false; else closeProfile(); }} aria-label={$t("Back")}>{@html icons.back}</button>
       {#if !isMe && !editing && !privPage}
         <button class="p-more" onclick={() => (moreOpen = !moreOpen)} aria-label={$t("More")} title={$t("More")}>
           <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
@@ -768,24 +802,14 @@
           </div>
         {/if}
       {/if}
-      <div class="scroll" onscroll={heroScroll} ontouchstart={heroDown} ontouchmove={heroMove} ontouchend={() => (pullY = null)} ontouchcancel={() => (pullY = null)}>
-      {#if hero && shownAvatar}
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="hero" onclick={openAvatars}>
-          <img src={shownAvatar} alt={view?.display_name ?? ""} />
-          <div class="hero-txt">
-            <b>{view?.display_name}</b>
-            <span class:on={tgOnline}>{tgSeen}</span>
-          </div>
-        </div>
-      {/if}
+      <div class="scroll" role="group" ontouchstart={photoPullStart} ontouchend={photoPullEnd} ontouchcancel={() => (pullStart = null)}>
       <!-- Tap the banner (not its buttons): every banner full screen. -->
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="banner" class:zoom={!editing && !!shownBanner} style:background={bannerBg}
         onclick={(e) => { if (!editing && shownBanner && !(e.target as HTMLElement).closest("button")) openBanners(); }}>
         {#if shownBanner && isVideoUrl(shownBanner)}
           <!-- Animated banner: silent short loop. -->
-          <video class="banner-vid" use:streamSrc={shownBanner} muted loop autoplay playsinline></video>
+          <ProfileMedia class="banner-vid" url={shownBanner} />
         {/if}
         {#if patternBg}<div class="pattern" style:background-image={`url("${patternBg}")`}></div>{/if}
         {#if pageCount > 1}
@@ -811,8 +835,8 @@
           <div class="avatar" style={`background: linear-gradient(135deg, ${bannerA}, ${bannerB});`}>
             {#if shownAvatar}
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-              <img src={shownAvatar} alt={view.display_name} class:zoomable={!editing}
-                onclick={() => { if (heroOk()) hero = true; else if (!editing && shownAvatar) openAvatars(); }} />
+              <img bind:this={avatarImage} src={$avatarDisplay(shownAvatar) || undefined} alt={view.display_name} class:zoomable={!editing}
+                onclick={(e) => { if (!editing) openAvatars(e.currentTarget); }} />
             {:else}
               {view.display_name.charAt(0).toUpperCase()}
             {/if}
@@ -834,14 +858,14 @@
             <div class="mm-row">
               <span class="mm-lbl">{$t("Photos")}</span>
               {#each ($profile.more ?? []).filter((m) => m.k.startsWith("avatar")) as m (m.k)}
-                <span class="mm-th round" style:background-image={m.url ? `url("${m.url}")` : undefined}><button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
+                <span class="mm-th round">{#if m.url}<ProfileMedia url={$avatarDisplay(m.url)} lazy />{/if}<button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
               {/each}
               {#if ($profile.more ?? []).filter((m) => m.k.startsWith("avatar")).length < 4}<button class="mm-add round" onclick={() => addMore("avatar")} disabled={!!uploading} aria-label={$t("Add a photo")}>+</button>{/if}
             </div>
             <div class="mm-row">
               <span class="mm-lbl">{$t("Banners")}</span>
               {#each ($profile.more ?? []).filter((m) => m.k.startsWith("banner")) as m (m.k)}
-                <span class="mm-th wide" style:background-image={m.url ? `url("${m.url}")` : undefined}><button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
+                <span class="mm-th wide">{#if m.url}<ProfileMedia url={m.url} lazy />{/if}<button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
               {/each}
               {#if ($profile.more ?? []).filter((m) => m.k.startsWith("banner")).length < 2}<button class="mm-add wide" onclick={() => addMore("banner")} disabled={!!uploading} aria-label={$t("Add a banner")}>+</button>{/if}
             </div>
@@ -1001,7 +1025,7 @@
                   {@const cv = coverFor(g, $gameIds, $gameCovers, draft.game_ids)}
                   {@const ic = iconFor(g, $gameIds, $gameIcons, draft.game_ids)}
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div class="ed-game" class:first={g === draft.games?.[0]} class:dragging={gDrag?.g === g} data-game={g} animate:flip={{ duration: 180 }}
+                  <div class="ed-game" class:first={g === draft.games?.[0]} class:dragging={gDrag?.g === g} data-game={g} animate:flip={{ duration: compositedMotionMs(180) }}
                     onpointerdown={(e) => gameDown(e, g)} onpointermove={gameMove} onpointerup={gameUp} onpointercancel={gameUp} oncontextmenu={(e) => e.preventDefault()}>
                     <GamePoster name={g} cover={cv} icon={ic} />
                     {#if g !== draft.games?.[0]}<button class="eg-star" onclick={() => makeFavourite(g)} title={$t("Make it my favourite game")} aria-label={$t("Make it my favourite game")}>★</button>{:else}<span class="eg-first">★ {$t("Favourite")}</span>{/if}
@@ -1051,7 +1075,7 @@
           </div>
           </div>
         {:else if editing && !isMe && contactDraft}
-          <div class="username">@{view.username}</div>
+          <div class="username" class:own-username={IS_MOBILE}>@{view.username}</div>
           <label class="field">
             <span>{$t("Full name")}</span>
             <input bind:value={contactDraft.full_name} placeholder="Иван Иванов" />
@@ -1095,7 +1119,7 @@
         <div class="pf-grid">
         <div class="pf-left">
           {#if isMe}
-          <h2 class="name">
+          <h2 class="name" class:tg-name={IS_MOBILE}>
             {view.display_name}{#if $peerCards[isMe ? ($info?.username ?? "") : activeUsername]?.verified}<OfficialMark size={22} />{/if}{#if isMe ? $profile.star : $peerCards[activeUsername]?.star != null}<StarMark kind={(isMe ? $profile.star?.kind : $peerCards[activeUsername]?.star) ?? 0} size={22} />{/if}<EmojiStatus token={view.estatus} size={24} zoom />
             {#if view.is_bot}<span class="bot-tag">BOT</span>{/if}
 
@@ -1111,7 +1135,7 @@
               onclick={() => { void navigator.clipboard?.writeText(uid); showToast(tr("ID copied")); }}>ID {uid}</button>
           {/if}
           {#if showQr}
-            <QrSheet text={userQr(view.username, isMe ? ($info?.server_url ?? "") : "")} username={view.username} avatar={shownAvatar} letter={view.display_name.charAt(0).toUpperCase()}
+            <QrSheet text={userQr(view.username, isMe ? ($info?.server_url ?? "") : "")} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
               hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
           {/if}
           {#if view.status}
@@ -1217,6 +1241,10 @@
           <div class="tg-seen" class:on={tgOnline}>{tgSeen}</div>
           {#if view.status}<div class="status-line tg-status">{view.status}</div>{/if}
 
+          {#if np}<div class="tg-status">🎧 {np.artist ? np.artist + " · " : ""}{np.title}</div>{/if}
+          {#each view.activity.filter(a => !np || a.kind !== "listening") as a}
+            <div class="tg-status">{activityVerb(a)} · {a.name} {activityLine(a)}</div>
+          {/each}
           <div class="tg-acts">
             <button class="tg-act" onclick={() => { const u = activeUsername; closeProfile(); void selectChat(u); }}>
               <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3C6.5 3 2 6.9 2 11.6c0 2.5 1.3 4.8 3.4 6.4L4.6 21l3.6-1.9c1.2.4 2.5.6 3.8.6 5.5 0 10-3.9 10-8.6S17.5 3 12 3z"/></svg>
@@ -1239,6 +1267,7 @@
           </div>
 
           <div class="tg-card">
+            {#if IS_MOBILE}<h3 class="tg-section-label">{$t("Contact info")}</h3>{/if}
             {#if view.phone}
               <button class="tg-row" onclick={() => { void navigator.clipboard?.writeText(view.phone ?? ""); showToast(tr("Copied")); }}>
                 <span class="tg-v mono">{view.phone}</span><span class="tg-l">{$t("Mobile")}</span></button>
@@ -1278,13 +1307,14 @@
             {/if}
           </div>
           {#if view.fingerprint}
-            <div class="tg-card"><div class="tg-row"><span class="tg-v mono small">{view.fingerprint}</span><span class="tg-l">{$t("Session fingerprint")}</span></div></div>
+            <div class="tg-card">{#if IS_MOBILE}<h3 class="tg-section-label">{$t("Security")}</h3>{/if}<div class="tg-row"><span class="tg-v mono small">{view.fingerprint}</span><span class="tg-l">{$t("Session fingerprint")}</span></div></div>
           {/if}
 
+          <ChatDetailActions actions={$profileChatActions} onchoose={(action) => { closeProfile(); action.run(); }} />
           <StoryTiles user={activeUsername} onopen={closeProfile} />
 
           {#if showQr}
-            <QrSheet text={userQr(view.username, "")} username={view.username} avatar={shownAvatar} letter={view.display_name.charAt(0).toUpperCase()}
+            <QrSheet text={userQr(view.username, "")} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
               hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
           {/if}
           {/if}
@@ -1500,32 +1530,26 @@
   .p-more-menu .danger { color: #FF5A6E; }
   .sheet.tgp.wide { width: min(500px, 96vw) !important; }
   .sheet.tgp .banner { height: 150px; }
-  /* The avatar opened out (Telegram): the photo is the header, name and
-     "last seen" on it; the banner, circle and centred name step aside. */
-  .hero { position: relative; width: 100%; height: min(100vw, 70dvh); overflow: hidden; cursor: zoom-in; animation: hero-in .32s cubic-bezier(.22,1,.36,1); transform-origin: 50% 30%; }
-  .hero img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
-  .hero::after { content: ""; position: absolute; inset: auto 0 0 0; height: 45%; background: linear-gradient(to top, rgba(0,0,0,.72), transparent); pointer-events: none; }
-  .hero-txt { position: absolute; z-index: 1; left: 18px; right: 18px; bottom: 16px; display: flex; flex-direction: column; gap: 3px; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,.5); }
-  .hero-txt b { font-size: 26px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hero-txt span { font-size: 15px; opacity: .85; }
-  .hero-txt span.on { color: var(--accent); opacity: 1; }
-  @keyframes hero-in { from { transform: scale(.35); border-radius: 50%; opacity: .4; } }
-  .sheet.hero-on .banner, .sheet.hero-on .avatar-wrap, .sheet.hero-on .tg-name, .sheet.hero-on .tg-seen { display: none; }
-  .sheet.tgp.hero-on .body { margin-top: 0; padding-top: 16px; }
   .sheet.tgp .body { margin-top: -62px; }
   .sheet.tgp .avatar-wrap { margin: 0 auto 10px; }
   .sheet.tgp .pf-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .tg-name { justify-content: center; text-align: center; flex-wrap: wrap; margin-bottom: 2px; }
   .tg-seen { text-align: center; font-size: 14px; color: var(--fg-muted); margin-bottom: 4px; }
   .tg-seen.on { color: var(--accent); }
-  .tg-status { text-align: center; }
+  .tg-status, .own-username { text-align: center; justify-content: center; }
+  .tg-name { overflow-wrap: anywhere; }
   .tg-acts { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 8px; margin: 14px 0 12px; }
   .tg-act { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 11px 4px 9px; border: none; border-radius: calc(14px * var(--rk, 1));
-    background: color-mix(in srgb, var(--fg) 8%, transparent); color: var(--fg); font: 600 12.5px var(--font-ui, inherit); cursor: pointer; transition: background .15s, transform .1s; }
+    background: color-mix(in srgb, var(--card-base) 86%, var(--fg) 14%); color: var(--fg); font: 600 12.5px var(--font-ui, inherit); cursor: pointer; transition: background .15s, transform .1s; }
   .tg-act:hover { background: color-mix(in srgb, var(--fg) 13%, transparent); }
   .tg-act:active { transform: scale(.97); }
   .tg-act svg { width: 24px; height: 24px; color: var(--accent); }
   .tg-card { display: flex; flex-direction: column; padding: 4px 0; margin-bottom: 10px; border-radius: calc(16px * var(--rk, 1)); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+  .tg-section-label { margin: 0; padding: 9px 16px 3px; font-size: 12px; color: var(--fg-muted); }
+  @media (max-width: 720px) {
+    .tg-act { min-height: 53px; padding: 7px 3px; font-size: 11px; }
+    .tg-act svg { width: 21px; height: 21px; }
+  }
   .tg-row { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 16px; border: none; background: transparent; color: var(--fg); text-align: left; font: inherit; width: 100%; box-sizing: border-box; }
   button.tg-row, .tg-rb { cursor: pointer; border-radius: calc(12px * var(--rk, 1)); }
   button.tg-row:hover, .tg-rb:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
@@ -1569,8 +1593,8 @@
   /* Phones: the profile is a page of its own — the whole screen, no ×
      (Back closes it), like Telegram. */
   @media (max-width: 720px) {
-    .backdrop { padding: 0 !important; place-items: stretch; }
-    .sheet, .sheet.wide, .sheet.ed { width: 100% !important; max-width: none !important; height: 100% !important; max-height: none !important;
+    .backdrop { padding: 0 !important; place-items: stretch; background: transparent; backdrop-filter: none; }
+    .sheet, .sheet.wide, .sheet.tgp.wide, .sheet.ed { width: 100% !important; max-width: none !important; height: 100% !important; max-height: none !important;
       border-radius: 0; border: none; padding-top: var(--sat, env(safe-area-inset-top, 0px)); padding-bottom: var(--sab, env(safe-area-inset-bottom, 0px)); }
     .close { display: none; }
     .p-back { display: grid; }
@@ -1752,7 +1776,7 @@
     flex-shrink: 0;
     overflow: hidden;
   }
-  .banner-vid { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  .banner :global(.banner-vid) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .track-row { display: flex; align-items: center; gap: 8px; }
   .track-name { flex: 1; min-width: 0; font-size: 13px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .btn-ghost.small { padding: 5px 10px; font-size: 12px; }
@@ -1777,6 +1801,11 @@
     padding: 5px 11px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
   }
   .pv-quick button:hover { color: var(--accent); border-color: var(--accent-soft); }
+  @media (max-width: 560px) {
+    .pv-row.pv-row { flex-direction: column; align-items: stretch; gap: 8px; }
+    .pv-row > :first-child { min-width: 0; }
+    .pv-row > :last-child { max-width: 100%; }
+  }
   .pv-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: var(--bg-input); border-radius: calc(10px * var(--rk, 1)); margin-bottom: 6px; }
   .pv-text { flex: 1; min-width: 0; }
   .pv-name { font-size: 13.5px; font-weight: 600; color: var(--fg); }

@@ -30,7 +30,7 @@
   import PollComposer from "./lib/components/PollComposer.svelte";
   import { articleState } from "./lib/panels/articleComposer";
   import ArticleReader from "./lib/components/ArticleReader.svelte";
-  import { editorState } from "./lib/panels/photoEditor";
+  import { editorState, videoEditorState } from "./lib/panels/photoEditor";
   import { loadReactionPack } from "./lib/reactionPack";
 
   let { chat }: { chat: string } = $props();
@@ -84,6 +84,7 @@
 <MediaPicker />
 <ProfileModal />
 <Lazy when={!!$editorState} load={() => import("./lib/components/PhotoEditor.svelte")} />
+<Lazy when={!!$videoEditorState} load={() => import("./lib/components/VideoEditor.svelte")} />
 <Lazy when={!!$articleState} load={() => import("./lib/components/ArticleComposer.svelte")} />
 <ArticleReader />
 <Lightbox />

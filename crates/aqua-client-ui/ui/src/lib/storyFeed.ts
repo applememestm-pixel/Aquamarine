@@ -43,15 +43,17 @@ export const storyRing = derived(storyOwners, (owners) => {
 });
 
 /** A picked photo / video waiting in the story composer (StoryComposer). */
-export const storyDraft = writable<{ path: string } | null>(null);
+export const storyDraft = writable<{ path: string; paths?: string[] } | null>(null);
 
 /** "Add a story": the camera or a picked photo / video, then the composer. */
 export async function addStory(from: "camera" | "gallery") {
   let path: string | null = null;
   if (from === "camera") {
-    const { openCamera } = await import("./components/CameraCapture.svelte");
+    const { captureSession } = await import("./components/CameraCapture.svelte");
     // The gallery is in the camera (bottom left), like a phone's camera app.
-    path = await openCamera({ gallery: true });
+    const paths = await captureSession(10, true);
+    if (paths.length > 1) { storyDraft.set({ path: paths[0], paths }); return; }
+    path = paths[0] ?? null;
   } else {
     try {
       const { tr } = await import("./i18n");
@@ -61,7 +63,19 @@ export async function addStory(from: "camera" | "gallery") {
       path = Array.isArray(r) ? (r[0] ?? null) : (r as string | null);
     } catch { path = null; }
   }
-  if (path) storyDraft.set({ path: String(path) });
+  if (!path) return;
+  if (/^(content|file):\/\//i.test(path)) {
+    try {
+      const { api } = await import("./tauri");
+      path = await api.pickedMediaPath(path);
+    } catch (error) {
+      const { showToast } = await import("./components/Toast.svelte");
+      const { tr } = await import("./i18n");
+      showToast(`${tr("Could not open")}: ${error}`);
+      return;
+    }
+  }
+  storyDraft.set({ path });
 }
 
 /** Everyone in the viewer's order: me (when I have some), then the strip. */

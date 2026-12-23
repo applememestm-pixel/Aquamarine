@@ -49,6 +49,8 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
+import app.tauri.annotation.Permission
+import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
@@ -671,6 +673,7 @@ class AquaBootReceiver : BroadcastReceiver() {
 
 @InvokeArg
 class GalleryArgs {
+  var offset: Int = 0
   var limit: Int = 60
   /** An album's bucket id, "*video" for all videos, "" for everything. */
   var bucket: String = ""
@@ -685,7 +688,11 @@ class GalleryFileArgs {
 
 private class GalleryAlbum(val id: String, val name: String, var count: Int, val coverId: Long, val coverVideo: Boolean)
 
-@TauriPlugin
+@TauriPlugin(permissions = [
+  Permission(alias = "galleryLegacy", strings = [Manifest.permission.READ_EXTERNAL_STORAGE]),
+  Permission(alias = "galleryMedia", strings = [Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO]),
+  Permission(alias = "gallerySelected", strings = ["android.permission.READ_MEDIA_VISUAL_USER_SELECTED"])
+])
 class AquaGalleryPlugin(private val activity: Activity) : Plugin(activity) {
   private val pool = Executors.newSingleThreadExecutor()
 
@@ -746,12 +753,21 @@ class AquaGalleryPlugin(private val activity: Activity) : Plugin(activity) {
   private fun granted(): Boolean {
     if (Build.VERSION.SDK_INT >= 34 &&
       activity.checkSelfPermission("android.permission.READ_MEDIA_VISUAL_USER_SELECTED") == PackageManager.PERMISSION_GRANTED) return true
-    return needed().all { activity.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+    return needed().any { activity.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
   }
 
   @Command
   fun ask(invoke: Invoke) {
-    if (!granted()) activity.requestPermissions(needed(), 7791)
+    if (granted()) { galleryPermissionResult(invoke); return }
+    when {
+      Build.VERSION.SDK_INT >= 34 -> requestPermissionForAliases(arrayOf("galleryMedia", "gallerySelected"), invoke, "galleryPermissionResult")
+      Build.VERSION.SDK_INT >= 33 -> requestPermissionForAlias("galleryMedia", invoke, "galleryPermissionResult")
+      else -> requestPermissionForAlias("galleryLegacy", invoke, "galleryPermissionResult")
+    }
+  }
+
+  @PermissionCallback
+  private fun galleryPermissionResult(invoke: Invoke) {
     invoke.resolve(JSObject().put("granted", granted()))
   }
 
@@ -772,20 +788,21 @@ class AquaGalleryPlugin(private val activity: Activity) : Plugin(activity) {
           args.bucket == "*video" -> sel = "${MediaStore.Files.FileColumns.MEDIA_TYPE} = ${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO}"
           args.bucket.isNotEmpty() -> { sel += " AND bucket_id = ?"; selArgs = arrayOf(args.bucket) }
         }
-        activity.contentResolver.query(uri, proj, sel, selArgs, "${MediaStore.Files.FileColumns.DATE_ADDED} DESC")?.use { c ->
+        activity.contentResolver.query(uri, proj, sel, selArgs, "${MediaStore.Files.FileColumns.DATE_ADDED} DESC, _id DESC")?.use { c ->
           var n = 0
-          while (c.moveToNext() && n < args.limit.coerceIn(1, 200)) {
+          if (args.offset > 0) c.moveToPosition(args.offset - 1)
+          while (n < args.limit.coerceIn(1, 200) && c.moveToNext()) {
             val id = c.getLong(0)
             val video = c.getInt(1) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
             val base = if (video) MediaStore.Video.Media.EXTERNAL_CONTENT_URI else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
             val item = ContentUris.withAppendedId(base, id)
-            val thumb = thumbOf(id, video, 256)
+            val thumb = thumbOf(id, video, 192)
             out.put(JSObject().put("uri", item.toString()).put("mime", c.getString(2) ?: "")
               .put("video", video).put("duration", if (video) c.getLong(3) else 0L).put("thumb", thumb))
             n++
           }
         }
-        invoke.resolve(JSObject().put("granted", true).put("items", out))
+        invoke.resolve(JSObject().put("granted", true).put("offset", args.offset).put("items", out))
       } catch (e: Exception) {
         invoke.reject(e.message ?: "gallery")
       }
@@ -818,7 +835,7 @@ class AquaGalleryPlugin(private val activity: Activity) : Plugin(activity) {
         var total = 0; var videos = 0
         var first: Pair<Long, Boolean>? = null
         var firstVideo: Long? = null
-        activity.contentResolver.query(uri, proj, sel, null, "${MediaStore.Files.FileColumns.DATE_ADDED} DESC")?.use { c ->
+        activity.contentResolver.query(uri, proj, sel, null, "${MediaStore.Files.FileColumns.DATE_ADDED} DESC, _id DESC")?.use { c ->
           while (c.moveToNext()) {
             val id = c.getLong(0)
             val video = c.getInt(1) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO

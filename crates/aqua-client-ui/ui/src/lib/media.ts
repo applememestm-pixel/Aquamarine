@@ -96,8 +96,9 @@ export function streamUrl(path: string): Promise<string> {
   let p = streams.get(path);
   if (!p) {
     p = assertPlayable().then(() => api.mediaStreamUrl(path).catch(() => assetUrl(path)));
+    if (streams.size >= 96) streams.delete(streams.keys().next().value!);
     streams.set(path, p);
-    p.catch(() => streams.delete(path));
+    p.catch(() => { if (streams.get(path) === p) streams.delete(path); });
   }
   return p;
 }
@@ -120,10 +121,8 @@ export async function streamable(url: string): Promise<string> {
     const { invoke } = await import("@tauri-apps/api/core");
     return invoke<string>("music_url", { src, kind: "stream", id: id.join(":") });
   }
-  const m = ASSET_URL.exec(url);
-  if (!m) return url;
-  let path = "";
-  try { path = decodeURIComponent(m[1]); } catch { return url; }
+  const path = localPathOf(url);
+  if (!path) return url;
   return /\.(mp4|m4v|webm|mov|mkv|avi|ogv|mp3|m4a|aac|wav|ogg|oga|opus|flac|weba)$/i.test(path) ? streamUrl(path) : url;
 }
 
@@ -150,14 +149,18 @@ export function fmtSize(n: number | null | undefined): string {
  * local video / audio file is swapped for its loopback streaming URL first.
  * A `#t=…` fragment is kept.
  */
-export function streamSrc(node: HTMLMediaElement, url: string) {
+export function streamSrc(node: HTMLMediaElement, url: string, onSource?: () => void) {
   let cur = "";
   const apply = (u: string) => {
     cur = u;
     const hash = u.indexOf("#");
     const base = hash >= 0 ? u.slice(0, hash) : u;
     const frag = hash >= 0 ? u.slice(hash) : "";
-    void streamable(base).then((s) => { if (cur === u) node.src = s + frag; }).catch((e) => console.warn("[aqua-media]", String(e)));
+    void streamable(base).then((s) => {
+      if (cur !== u) return;
+      node.src = s + frag;
+      onSource?.();
+    }).catch((e) => console.warn("[aqua-media]", String(e)));
   };
   apply(url);
   return { update: apply, destroy() { cur = ""; } };
@@ -195,4 +198,12 @@ export function gifStill(url: string): Promise<string> {
     stills.set(url, p);
   }
   return p;
+}
+
+/** Animated WebP advertises animation in the extended WebP header. */
+export function isAnimatedWebp(bytes: Uint8Array): boolean {
+  return bytes.length > 20
+    && String.fromCharCode(...bytes.subarray(0, 4)) === "RIFF"
+    && String.fromCharCode(...bytes.subarray(8, 16)) === "WEBPVP8X"
+    && Boolean(bytes[20] & 2);
 }

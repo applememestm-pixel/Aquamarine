@@ -58,16 +58,21 @@
 
   // Local files stream over loopback HTTP (see lib/media.ts::streamUrl).
   let playSrc = $state("");
+  let revision = $state(0);
   let converted = "";      // src we already re-encoded (try once)
   let converting = $state(false);
   $effect(() => {
-    const s = src;
+    const s = src, attempt = revision;
+    failed = "";
+    metaSeen = false;
+    waiting = false;
+    converted = "";
     playSrc = "";
     started = false;
     converting = false;
     void streamable(s)
-      .then((u) => { if (src === s) playSrc = u; })
-      .catch((e) => { failed = e instanceof Error ? e.message : String(e); showToast(failed, 12000); });
+      .then((u) => { if (src === s && revision === attempt) playSrc = u; })
+      .catch((e) => { if (src !== s || revision !== attempt) return; failed = e instanceof Error ? e.message : String(e); showToast(failed, 12000); });
   });
 
   const prefs = loadPrefs();
@@ -185,8 +190,8 @@
   function retry() {
     failed = "";
     stamp();
-    if (onRetry) { onRetry(); return; }
-    try { media?.load(); } catch { /* ignore */ }
+    onRetry?.();
+    revision++;
   }
   function onPause() { playing = false; showControls = true; }
   function onEnded() { playing = false; showControls = true; }
@@ -199,12 +204,12 @@
       converted = src;
       converting = true;
       failed = "";
-      const s = src;
+      const s = src, attempt = revision;
       void api.transcodeMedia(path)
         .then((out) => api.mediaStreamUrl(out))
-        .then((u) => { if (src === s) { playSrc = u; if (started || autoplay) queueMicrotask(play); } })
-        .catch((e) => { if (src === s) failed = `${tr("This format can't be played here")}: ${e}`; })
-        .finally(() => { if (src === s) converting = false; });
+        .then((u) => { if (src === s && revision === attempt) { playSrc = u; if (started || autoplay) queueMicrotask(play); } })
+        .catch((e) => { if (src === s && revision === attempt) failed = `${tr("This format can't be played here")}: ${e}`; })
+        .finally(() => { if (src === s && revision === attempt) converting = false; });
       return;
     }
     failed = code === 4 || code === 3 ? tr("This format can't be played here") : tr("Playback failed");
@@ -560,7 +565,7 @@
     {#if converting}
       <div class="center err">{$t("Converting to a playable format…")}</div>
     {:else if failed}
-      <div class="center err">{failed}{#if onRetry || /\/r\//.test(playSrc)}<button class="retry" onclick={(e) => { e.stopPropagation(); retry(); }}>{$t("Retry")}</button>{/if}</div>
+      <div class="center err">{failed}<button class="retry" onclick={(e) => { e.stopPropagation(); retry(); }}>{$t("Retry")}</button></div>
     {:else if waiting && playing}
       <div class="center"><span class="spin"></span></div>
     {:else if !playing}

@@ -69,7 +69,7 @@ pub fn run() -> Result<()> {
     let builder = tauri::Builder::default();
     // Android: the Bluetooth sockets of nearby delivery live in Kotlin.
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(mesh::android_plugin()).plugin(relay_host::android::plugin()).plugin(gallery::android::plugin()).plugin(updates::android::plugin());
+    let builder = builder.plugin(mesh::android_plugin()).plugin(relay_host::android::plugin()).plugin(gallery::android::plugin()).plugin(gallery::android::files_plugin()).plugin(updates::android::plugin());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init());
     #[cfg(desktop)]
@@ -221,6 +221,8 @@ pub fn run() -> Result<()> {
             music::music_url,
             music::music_save,
             music::plugin_fetch,
+            #[cfg(target_os = "linux")]
+            commands::copy_png_linux,
             commands::picked_preview,
             commands::meet_qr,
             commands::meet_accept,
@@ -294,6 +296,8 @@ pub fn run() -> Result<()> {
             gallery::gallery_recent,
             gallery::gallery_ask,
             gallery::gallery_albums,
+            gallery::file_pick_volumes,
+            gallery::file_pick_from,
             servers::server_ping,
             servers::public_servers,
             accounts::accounts_list,
@@ -441,6 +445,7 @@ pub fn run() -> Result<()> {
             relay_host::screen_secure,
             commands::once_burn,
             commands::attach_file,
+            commands::send_edited_video,
             commands::attach_file_as,
             commands::attach_bytes,
             commands::download_file,

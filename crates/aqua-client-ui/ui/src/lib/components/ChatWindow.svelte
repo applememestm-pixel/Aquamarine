@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Select from "./Select.svelte";
+  import { ownAvatar } from "../people";
   import { power } from "../power";
   /** `[call:v1]{dir,status,dur}` (commands.rs::note_call) → what the line says. */
   function callLine(text: string): { label: string; out: boolean; missed: boolean; dur: string } {
@@ -36,13 +38,13 @@
   import { tick, onMount, untrack } from "svelte";
   import { chatThemes, themeStyle } from "../chatTheme";
   import ChatThemeSheet from "./ChatThemeSheet.svelte";
-  import { slide, scale as scaleIn, fade } from "svelte/transition";
+  import { scale as scaleIn, fade } from "svelte/transition";
   import { backOut } from "svelte/easing";
-  import { motionMs } from "../motion";
+  import { calm, compositedMotionMs, motionMs } from "../motion";
   import { SvelteSet } from "svelte/reactivity";
   import { askConfirm } from "./Confirm.svelte";
   import { askSend, VIDEO_RE, type SendMode } from "./SendDialog.svelte";
-  import { openCamera } from "./CameraCapture.svelte";
+  import { captureSession } from "./CameraCapture.svelte";
   import { shrinkImage } from "../imageTools";
   import { applyThemeFromPath } from "../themeShare";
   import { openFileDialog } from "../dialog";
@@ -61,7 +63,7 @@
   import { openFingerprint, verifiedKeys, keyState, verifiedBy, sendKeyOk, sunState, listenKeyOk } from "./FingerprintModal.svelte";
   import { showToast } from "./Toast.svelte";
   import { pluginCommands, pluginsOnSend, runPluginCommand, pluginButtons, pressPluginButton } from "../plugins";
-  import { ATTACH_ITEMS, attachFront, attachHidden, attachDock, attachBots, toggleAttachBot, type AttachId } from "../attachMenu";
+  import { ATTACH_ITEMS, attachColorKey, attachFront, attachHidden, attachDock, attachFullscreen, attachBots, toggleAttachBot, type AttachId } from "../attachMenu";
   import { openRoomRequest } from "../roomNav";
   import { AUTODL_DEFAULT, type DblTap } from "../theme";
   import { openPopout } from "../popouts";
@@ -71,21 +73,24 @@
   import EmojiArt from "./EmojiArt.svelte";
   import RichComposer from "./RichComposer.svelte";
   import { openProfile } from "./ProfileModal.svelte";
-  import { reactionPack, quickReactions, parseReaction, reactionUrl, loadReactionPack, REACTION_PACK, emojiPacks, reactionSource, loadEmojiPacks } from "../reactionPack";
-  import { editAndSend } from "../panels/photoEditor";
+  import ChatDetailActions, { type DetailAction } from "./ChatDetailActions.svelte";
+  import ProfileMedia from "./ProfileMedia.svelte";
+  import SharedMedia from "./SharedMedia.svelte";
+  import { emojiStyle, reactionPack, quickReactions, parseReaction, reactionUrl, loadReactionPack, REACTION_PACK, emojiPacks, reactionSource, loadEmojiPacks } from "../reactionPack";
+  import { editAndSend, editVideoAndSend } from "../panels/photoEditor";
   import { transcribe, sttProgress } from "../stt";
   import { processing, refreshProcessing, translateSelected } from "../paid";
   import Snow, { lastOpened, markOpened, pileFor } from "./Snow.svelte";
   import Transcript from "./Transcript.svelte";
   import MediaPlayer from "./MediaPlayer.svelte";
-  import { openGallery, type GalleryItem } from "./Lightbox.svelte";
+  import { gallery as viewerGallery, openGallery, type GalleryItem } from "./Lightbox.svelte";
   import { openArticleComposer } from "../panels/articleComposer";
   import { openCircleRecorder, releaseCircleHold, cancelCircleHold, circleDrag, CANCEL_PX } from "./CircleRecorder.svelte";
-  import { openPollComposer } from "./PollComposer.svelte";
+  import PollComposer, { openPollComposer } from "./PollComposer.svelte";
   import { openForward, type ForwardItem } from "./ForwardPicker.svelte";
   import { playQueue, type Track } from "../player";
   import { toggleSharedMedia } from "./SharedMediaPanel.svelte";
-  import { backToList } from "../stores";
+  import { backToList, dragChatBack, cancelChatBackDrag } from "../stores";
   import { onBack } from "../back";
   import { clipboardFiles } from "../pasteFiles";
   import { events } from "../tauri";
@@ -108,13 +113,13 @@
   import StarMark from "./StarMark.svelte";
   import { rememberBotMenu } from "../botMenus";
   import TrackCardView from "./TrackCard.svelte";
-  import { musicOn, openMusic, parseTrack } from "../music";
+  import { musicOn, musicSources, openMusic, parseTrack, search as searchMusic, sendCard as sendMusicCard, type Song, type Src } from "../music";
   import { parseSpecial, newId as plannerId } from "../planner";
   import { parseDoc, parseBoard, newWsId } from "../workspace";
   import DocCard, { docEditor } from "./DocCard.svelte";
   import BoardCard from "./BoardCard.svelte";
   import CapsuleCard from "./CapsuleCard.svelte";
-  import { capsuleComposer } from "./CapsuleComposer.svelte";
+  import CapsuleComposer, { capsuleComposer } from "./CapsuleComposer.svelte";
   import { parseCapsule } from "../capsules";
   import { btSheet } from "../bluetooth";
   import { chatLocks, unlocked, unlockChat, noteLeft, unlockChatTrusted } from "../chatLocks";
@@ -126,7 +131,7 @@
   import ChannelStats, { statsFor, type StatPost } from "./ChannelStats.svelte";
   import EventCard from "./EventCard.svelte";
   import TasksCard from "./TasksCard.svelte";
-  import { openPlanner } from "./PlannerComposer.svelte";
+  import PlannerComposer, { openPlanner } from "./PlannerComposer.svelte";
   import { calendarFor } from "./ChatCalendar.svelte";
   import GroupCallPanel from "./GroupCallPanel.svelte";
   import { groupCall, activeGroupCalls, joinGroupCall } from "../groupCall";
@@ -216,7 +221,7 @@
   /** All viewable photos / videos of the open chat, for the gallery viewer. */
   function chatGallery(): GalleryItem[] {
     const out: GalleryItem[] = [];
-    for (const m of rows) {
+    for (const group of rows) for (const m of membersOf(group)) {
       if (m.kind.type !== "file" || !m.kind.content.saved_at) continue;
       const c = m.kind.content;
       const rk = renderKind(c);
@@ -276,11 +281,15 @@
   $effect(() => { attachMore = attachMenuOpen; });
   function attachAvailable(id: AttachId): boolean {
     if (id === "bluetooth") return DESKTOP_APP;
-    if (id === "music") return $musicOn;
     if (id === "sealed") return !!$activeChat && !isGroup && !isBotChat && $activeChat.id !== "__saved__";
     return true;
   }
   function runAttach(id: AttachId) {
+    if (id === "media" && phoneUI) {
+      pickAlbum("");
+      galleryEl?.scrollTo({ top: 0 });
+      return;
+    }
     attachMenuOpen = false;
     const chat = $activeChat;
     switch (id) {
@@ -295,7 +304,10 @@
       case "board": void newBoard(); break;
       case "checklist": if (chat) openPlanner("tasks", chat.id); break;
       case "sealed": if (chat) capsuleComposer.set(chat.id); break;
-      case "music": if (chat) openMusic(chat.id); break;
+      case "music":
+        if (chat && $musicOn) openMusic(chat.id);
+        else void pickAndSendFile("media", true);
+        break;
     }
   }
 
@@ -390,12 +402,13 @@
       // video, circle) auto-downloads up to a generous cap so it plays
       // / shows without a manual click. Plain files only auto-download
       // when small.
+      if (kind === "once") continue;
       const isInlineMedia = kind !== "file";
       const within = isInlineMedia ? size <= mediaCap : size <= Math.min(AUTO_DOWNLOAD_LIMIT, mediaCap);
       if (within) {
         autoTriggered.add(m.id);
-        if (kind === "video" && m.kind.content.chunk) void startStream(chat.id, m.id);
-        else void autoDownload(chat.id, m.id);
+        // Bound automatic transfers, including videos. Manual play may stream on demand.
+        void autoDownload(chat.id, m.id);
       }
     }
   });
@@ -403,26 +416,41 @@
   // ---- View once (Telegram): opened one time in a viewer of its own — no
   // gallery, no saving, no forwarding, screenshots blocked where the system
   // allows — then wiped from this device. ----
-  let onceView = $state<{ url: string; video: boolean; chat: string; id: string } | null>(null);
-  async function openOnce(m: { id: string; outgoing: boolean }, content: { saved_at: string | null; mime: string | null; name: string }) {
+  let onceView = $state<{ url: string; video: boolean; chat: string; id: string; seconds?: number } | null>(null);
+  let openingOnce = false;
+  let consumingOnce = false;
+  let onceTimer: ReturnType<typeof setTimeout> | undefined;
+  async function openOnce(m: { id: string; outgoing: boolean }, content: { saved_at: string | null; mime: string | null; name: string; view_seconds?: number }) {
     const chat = $activeChat;
-    if (!chat || m.outgoing) return;
-    let path = content.saved_at;
-    if (!path) {
-      try { path = (await api.downloadFile(chat.id, m.id)).saved_path; } catch (e) { showToast(`${tr("Could not open")}: ${e}`, 5000); return; }
-    }
-    if (!path) return;
-    try { await api.screenSecure(true); } catch { /* not here */ }
-    const video = (content.mime ?? "").startsWith("video/") || /\.(mp4|webm|mov|m4v|mkv)$/i.test(content.name);
-    onceView = { url: assetUrl(path), video, chat: chat.id, id: m.id };
+    if (!chat || m.outgoing || openingOnce || consumingOnce || onceView) return;
+    openingOnce = true;
+    try {
+      const path = content.saved_at || (await api.downloadFile(chat.id, m.id)).saved_path;
+      if (!path || $activeChat?.id !== chat.id) return;
+      try { await api.screenSecure(true); } catch { /* not here */ }
+      const video = (content.mime ?? "").startsWith("video/") || /\.(mp4|webm|mov|m4v|mkv)$/i.test(content.name);
+      onceView = { url: assetUrl(path), video, chat: chat.id, id: m.id, seconds: content.view_seconds };
+    } catch (e) { showToast(`${tr("Could not open")}: ${e}`, 5000); }
+    finally { openingOnce = false; }
+  }
+  function startOnceTimer() {
+    if (onceView?.seconds) onceTimer = setTimeout(() => void closeOnce(), onceView.seconds * 1000);
   }
   async function closeOnce() {
     const v = onceView;
+    if (!v) return;
+    clearTimeout(onceTimer);
+    consumingOnce = true;
     onceView = null;
     if (!protectedChat) { try { await api.screenSecure(false); } catch { /* not here */ } }
-    if (!v) return;
-    try { await api.onceBurn(v.chat, v.id); } catch { /* already gone */ }
-    if ($activeChat?.id === v.chat) await loadActiveMessages();
+    try {
+      await api.onceBurn(v.chat, v.id);
+      if ($activeChat?.id === v.chat) await loadActiveMessages();
+    } catch (error) {
+      showToast(String(error));
+    } finally {
+      consumingOnce = false;
+    }
   }
   $effect(() => { if (onceView) return onBack(() => void closeOnce()); });
   // Sharing off in this chat: screenshots are blocked too, where possible.
@@ -482,13 +510,31 @@
     }
   }
 
-  async function autoDownload(peerId: string, messageId: string) {
-    try {
-      await loadInlineMedia(peerId, messageId);
-    } catch (e) {
-      // Non-fatal — user can still click "Download & decrypt".
-      console.warn("auto-download failed", messageId, e);
-    }
+  // A burst of attachments must not launch one download per history row.
+  const downloadLanes = Array.from({ length: 3 }, () => Promise.resolve());
+  let nextLane = 0;
+  function autoDownload(peerId: string, messageId: string) {
+    const lane = nextLane++ % downloadLanes.length;
+    downloadLanes[lane] = downloadLanes[lane].then(async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if ($activeChat?.id !== peerId || !$settings.autoDownloadMedia) {
+          autoTriggered.delete(messageId);
+          return;
+        }
+        const m = $activeMessages.find(m => m.id === messageId);
+        if (!m || m.kind.type !== "file" || m.kind.content.saved_at) return;
+        try {
+          await loadInlineMedia(peerId, messageId);
+          return;
+        } catch (error) {
+          if (attempt >= 2 || !/download_blob|not connected|network|timeout|connection reset/i.test(String(error))) throw error;
+          await new Promise(resolve => setTimeout(resolve, 650 * (attempt + 1)));
+        }
+      }
+    }).catch(error => {
+      autoTriggered.delete(messageId);
+      console.warn("auto-download failed", messageId, error);
+    });
   }
 
   const failedPhotos = new SvelteSet<string>();
@@ -504,12 +550,29 @@
     }
   }
 
-  /** Open the info / settings sheet for whatever chat is open. */
+  let systemInfo = $state("");
+  $effect(() => { if (systemInfo) return onBack(() => (systemInfo = "")); });
+  $effect(() => { if (systemInfo && $activeChat?.id !== systemInfo) systemInfo = ""; });
+
+  function detailActions(id: string): DetailAction[] {
+    const search = { id: "search", label: tr("Search in chat"), icon: icons.search, run: openSearch };
+    const verify = { id: "verify", label: tr("Verify key"), icon: icons.lock, run: openPeerFingerprint };
+    const actions = toolItems.filter(({ id }) => id !== "search");
+    return [search, ...(!id.startsWith("__") && e2eePeer ? [verify] : []), ...actions]
+      .map((action) => ({ ...action, run: () => { if ($activeChat?.id === id) action.run(); } }));
+  }
+
+  /** The header opens the matching type of chat details. */
   function openChatInfo() {
     const c = $activeChat;
-    if (!c || c.id === "__saved__" || c.id === "__replies__") return;
-    if (c.id.startsWith("grp_")) openGroupPanel(c.id);
-    else openProfile(c.id);
+    if (!c) return;
+    if (c.id.startsWith("__")) {
+      systemInfo = c.id;
+      return;
+    }
+    const actions = detailActions(c.id);
+    if (c.id.startsWith("grp_")) openGroupPanel(c.id, { page: "info", actions });
+    else openProfile(c.id, actions);
   }
 
   function startVoiceCall(video = false) {
@@ -535,10 +598,10 @@
     }
     stopCamPeek();
     attachMenuOpen = false;
-    const p = await openCamera();
-    if (p) await sendFiles(chat.id, [p], "media");
+    const paths = await captureSession();
+    if (paths.length) await sendFiles(chat.id, paths, "media");
   }
-  async function pickAndSendFile(preset?: SendMode) {
+  async function pickAndSendFile(preset?: SendMode, audioOnly = false) {
     const chat = $activeChat;
     if (!chat) {
       showToast(tr("Pick a chat on the left first"));
@@ -558,7 +621,7 @@
         multiple: true,
         directory: false,
         title: "Attach files",
-        filters: [
+        filters: audioOnly ? [{ name: "Audio", extensions: ["mp3", "wav", "ogg", "flac", "m4a", "opus", "aac"] }] : [
           { name: "All files", extensions: ["*"] },
           { name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg"] },
           { name: "Videos", extensions: ["mp4", "webm", "mov", "mkv", "avi", "m4v"] },
@@ -619,6 +682,7 @@
     }
     if (voiceBlocked(chat.id)) return;
     if (recording) return;
+    discardVoice = false;
     try {
       const stream = await openMic(get(callSettings).micId);
       recordedChunks = [];
@@ -633,12 +697,19 @@
         recording = false;
         recordPaused = false;
         if (recordTimer) { clearInterval(recordTimer); recordTimer = null; }
-        if (recordedChunks.length === 0) { reviewOnStop = false; return; }
+        if (discardVoice || chat.id !== $activeChat?.id || recordedChunks.length === 0) {
+          recordedChunks = []; discardVoice = false; reviewOnStop = false; dictateOnStop = false; return;
+        }
         const blob = new Blob(recordedChunks, { type: mimeType || "audio/webm" });
         recordedChunks = [];
         // "Stop to listen": the recording waits in a bar (play / to text /
         // send) instead of going at once.
-        if (reviewOnStop) { reviewOnStop = false; openVoiceDraft(blob, recordElapsed); return; }
+        if (reviewOnStop) {
+          reviewOnStop = false;
+          openVoiceDraft(blob, recordElapsed);
+          if (dictateOnStop) { dictateOnStop = false; void draftToText(); }
+          return;
+        }
         await sendVoiceBlob(blob);
       };
       recordStartMs = Date.now();
@@ -658,6 +729,9 @@
 
   /** Stop the recording and keep it to listen to / turn into text first. */
   let reviewOnStop = false;
+  let dictateOnStop = false;
+  let discardVoice = false;
+  function stopToText() { dictateOnStop = true; stopToReview(); }
   let voiceDraft = $state<{ blob: Blob; url: string; secs: number } | null>(null);
   /** Its transcript, being edited (null: the voice bar shows). */
   let draftText = $state<string | null>(null);
@@ -695,13 +769,14 @@
   }
   async function draftToText() {
     if (!voiceDraft || draftBusy) return;
+    const draft = voiceDraft;
     draftBusy = true;
     try {
-      const r = await transcribe(voiceDraft.blob, null);
-      if (r != null) draftText = r;
+      const r = await transcribe(draft.blob, null);
+      if (draft === voiceDraft && r != null) draftText = r;
     } catch (e) {
       showToast(tr("Couldn't turn it into text: {e}", { e: String((e as Error)?.message ?? e) }), 4000);
-    } finally { draftBusy = false; }
+    } finally { if (voiceDraft === draft) draftBusy = false; }
   }
   async function sendDraftVoice() {
     const d = voiceDraft;
@@ -719,7 +794,8 @@
 
   function cancelRecord() {
     if (!recording || !recorder) return;
-    recordedChunks = []; // throw away before stop handler runs
+    discardVoice = true; // MediaRecorder may still deliver a final chunk.
+    recordedChunks = [];
     try { recorder.stop(); } catch { /* ignore */ }
   }
 
@@ -738,6 +814,160 @@
   });
   type GalItem = { uri: string; mime: string; video: boolean; duration: number; thumb: string };
   let gallery = $state<{ state: "idle" | "ok" | "denied" | "none"; items: GalItem[] }>({ state: "idle", items: [] });
+  let attachSection = $state("media");
+  let attachmentFileQuery = $state("");
+  type AttachmentVolume = { id: string; label: string; primary: boolean };
+  let attachmentVolumes = $state<AttachmentVolume[]>([]);
+  let pickingStorage = $state(false);
+  const androidFiles = IS_MOBILE && /android/i.test(navigator.userAgent);
+
+  $effect(() => {
+    if (!androidFiles || !attachmentOpen || attachSection !== "file") return;
+    let live = true;
+    void import("@tauri-apps/api/core").then(({ invoke }) => invoke<AttachmentVolume[]>("file_pick_volumes"))
+      .then((volumes) => { if (live) attachmentVolumes = volumes; })
+      .catch(() => { if (live) attachmentVolumes = []; });
+    return () => { live = false; };
+  });
+
+  async function browseAttachmentStorage(location = "", audio = false) {
+    const chat = $activeChat;
+    if (!chat?.live || pickingStorage) return;
+    if (!canSendKind(activeGroup, myUsername, "media")) {
+      showToast(tr("Admins don't allow media in this chat"));
+      return;
+    }
+    pickingStorage = true;
+    try {
+      let files: string[] = [];
+      if (androidFiles) {
+        try {
+          const { invoke } = await import("@tauri-apps/api/core");
+          files = await invoke<string[]>("file_pick_from", { location, audio });
+        } catch {
+          const picked = await openFileDialog({ multiple: true, filters: audio ? [{ name: "Audio", extensions: ["audio/*"] }] : [] });
+          files = Array.isArray(picked) ? picked : [];
+        }
+      } else {
+        const picked = await openFileDialog({
+          multiple: true,
+          filters: audio ? [{ name: "Audio", extensions: ["mp3", "flac", "ogg", "opus", "wav", "m4a", "aac"] }] : [],
+        });
+        files = Array.isArray(picked) ? picked : [];
+      }
+      if (files.length && attachMenuOpen && $activeChat?.id === chat.id) {
+        attachMenuOpen = false;
+        await sendFiles(chat.id, files, audio ? "media" : "file");
+      }
+    } catch (e) {
+      if (!/cancel(?:l?ed)?/i.test(String(e))) showToast(tr("Could not open file picker"));
+    } finally { pickingStorage = false; }
+  }
+  let documentDraft = $state({ title: "", body: "" });
+  let boardDraft = $state({ title: "", cards: "", columns: ["", "", ""] });
+  let attachmentSending = $state(false);
+  let attachmentMusicQuery = $state("");
+  let attachmentMusicSource = $state<Src | "">("");
+  let attachmentSongs = $state<Song[]>([]);
+  let attachmentMusicBusy = $state(false);
+  let attachmentMusicSearched = $state(false);
+  let attachmentMusicRequest = 0;
+
+  async function findAttachmentMusic() {
+    const query = attachmentMusicQuery.trim();
+    const source = attachmentMusicSource || $musicSources[0];
+    if (!query || !source || attachmentMusicBusy) return;
+    const request = ++attachmentMusicRequest;
+    attachmentMusicBusy = true;
+    attachmentMusicSearched = false;
+    attachmentSongs = [];
+    try {
+      const result = await searchMusic(source, query);
+      if (request === attachmentMusicRequest) {
+        attachmentSongs = result.songs;
+        attachmentMusicSearched = true;
+      }
+    } catch (e) {
+      if (request === attachmentMusicRequest) showToast(String(e));
+    } finally {
+      if (request === attachmentMusicRequest) attachmentMusicBusy = false;
+    }
+  }
+
+  async function sendAttachmentMusic(song: Song) {
+    const chat = $activeChat;
+    if (!chat?.live || attachmentSending) return;
+    attachmentSending = true;
+    try { await sendMusicCard(chat.id, song); closeSheet(); }
+    catch (e) { showToast(String(e)); }
+    finally { attachmentSending = false; }
+  }
+
+  async function sendWorkspaceAttachment(kind: "document" | "board") {
+    const chat = $activeChat;
+    if (!chat?.live || attachmentSending) return;
+    const draft = kind === "document" ? documentDraft : boardDraft;
+    const title = draft.title.trim();
+    if (!title) return;
+    const id = newWsId();
+    const payload = kind === "document"
+      ? "[doc:v1]" + JSON.stringify({ id, title, body: documentDraft.body.slice(0, 20000) })
+      : "[board:v1]" + JSON.stringify({
+          id, title,
+          cols: [tr("To do"), tr("Doing"), tr("Done")].map((fallback, i) => boardDraft.columns[i].trim() || fallback),
+          cards: boardDraft.cards.split("\n").map((text) => text.trim()).filter(Boolean).slice(0, 200)
+            .map((text, i) => ({ id: String(i + 1), t: text.slice(0, 500), c: 0 })),
+        });
+    attachmentSending = true;
+    try {
+      const error = await sendCurrent(payload, chat.id);
+      if (error) showToast(error); else closeSheet();
+    } catch (e) { showToast(String(e)); }
+    finally { attachmentSending = false; }
+  }
+  const firstPage = 6;
+  let galleryLimit = $state(firstPage);
+  // Only keep the first rows in RAM while this chat stays in the foreground.
+  let recentRows: { at: number; items: GalItem[] } | undefined;
+  onMount(() => {
+    const clear = () => { recentRows = undefined; };
+    document.addEventListener("visibilitychange", clear);
+    return () => document.removeEventListener("visibilitychange", clear);
+  });
+  const warmCount = 100;
+  const pageSize = 50;
+  let pagedGallery = false;
+  let galleryOffset = 0;
+  let galleryMore = $state(false);
+  let galleryLoaded = $state(false);
+  let galleryBusy = $state(false);
+  let galleryRequest = 0;
+  let askingGallery = false;
+  let galleryPermissionAttempted = false;
+  try { galleryPermissionAttempted = localStorage.getItem("aqua.gallery.permission.v1") === "1"; } catch { /* private storage */ }
+  const attachmentOpen = $derived(attachMenuOpen && phoneUI);
+  const attachmentMedia = $derived(attachmentOpen && attachSection === "media");
+  const recentAttachFiles = $derived.by(() => {
+    if (!attachmentOpen || attachSection !== "file") return [];
+    const files: { path: string; name: string }[] = [];
+    const seen = new Set<string>();
+    for (let i = rows.length - 1; i >= 0 && files.length < 12; i--) {
+      const kind = rows[i].kind;
+      if (kind.type !== "file") continue;
+      const { saved_at: path, name } = kind.content;
+      if (!path || seen.has(path) || renderKind(kind.content) !== "file") continue;
+      seen.add(path);
+      files.push({ path, name });
+    }
+    return files;
+  });
+  const filteredAttachFiles = $derived(recentAttachFiles.filter((file) => file.name.toLocaleLowerCase().includes(attachmentFileQuery.trim().toLocaleLowerCase())));
+  function pickRecentFile(path: string) {
+    const chat = $activeChat;
+    if (!chat?.live || !canSendKind(activeGroup, myUsername, "media")) return;
+    attachMenuOpen = false;
+    void sendFiles(chat.id, [path], "file");
+  }
   let gallerySel = $state<string[]>([]);
   // Albums (Camera, Screenshots, …) in a menu at the top, like the system picker.
   type GalAlbum = { id: string; name: string; count: number; cover: string };
@@ -749,12 +979,59 @@
     if (id === "*video") return tr("All videos");
     return albums.find((a) => a.id === id)?.name || tr("Album");
   };
+  function morePhotos(node: HTMLElement) {
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting || galleryBusy) return;
+      galleryLimit = galleryOffset + pageSize;
+      void galleryLoad();
+    }, {root: node.closest(".ap-gallery"), rootMargin: "0px 0px " + 9 * Math.ceil((node.closest(".ap-gallery")?.clientWidth || 360) / 3) + "px 0px"});
+    observer.observe(node);
+    return {destroy: () => observer.disconnect()};
+  }
   async function galleryLoad() {
+    if (!attachmentMedia) return;
+    const request = ++galleryRequest;
+    const bucket = album;
+    const offset = pagedGallery && galleryLimit > firstPage ? galleryOffset : 0;
+    const limit = galleryLimit - offset;
+    galleryMore = false;
+    galleryBusy = true;
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      const r = await invoke<{ granted: boolean; items: GalItem[] }>("gallery_recent", { limit: 120, bucket: album });
-      gallery = { state: r.granted ? "ok" : "denied", items: r.items ?? [] };
-    } catch { gallery = { state: "none", items: [] }; }
+      const r = await invoke<{ granted: boolean; offset?: number; items: GalItem[] }>("gallery_recent", { limit, offset, bucket });
+      if (request === galleryRequest && attachmentMedia) {
+        pagedGallery = r.offset === offset;
+        const items = r.items ?? [];
+        const cached = !offset && !bucket && items.length === firstPage && gallery.items.length === warmCount
+          && items.every((it,i) => it.uri === gallery.items[i].uri);
+        const prior = offset || cached ? gallery.items : [];
+        const seen = new Set(prior.map(it => it.uri));
+        gallery = { state: r.granted ? "ok" : "denied",
+          items: r.granted ? [...prior, ...items.filter(it => !seen.has(it.uri))] : [] };
+        galleryOffset = cached ? warmCount : offset + items.length;
+        galleryMore = r.granted && pagedGallery && items.length === limit;
+        if (!r.granted) recentRows = undefined;
+        else if (!bucket && !document.hidden && galleryOffset <= warmCount) {
+          recentRows = { at: performance.now(), items: gallery.items.slice(0, warmCount) };
+        }
+        if (galleryMore && galleryOffset < warmCount) {
+          galleryMore = false;
+          galleryLimit = galleryOffset === firstPage ? 24 : Math.min(warmCount, galleryOffset + pageSize);
+          requestAnimationFrame(() => {
+            if (request === galleryRequest && attachmentMedia && bucket === album) void galleryLoad();
+          });
+        }
+        galleryLoaded = true;
+        if (!r.granted && !galleryPermissionAttempted) void galleryAsk();
+      }
+    } catch {
+      if (request === galleryRequest && attachmentMedia) {
+        gallery = { state: "none", items: [] };
+        galleryLoaded = true;
+      }
+    } finally {
+      if (request === galleryRequest && !askingGallery) galleryBusy = false;
+    }
   }
   async function albumsLoad() {
     try {
@@ -762,15 +1039,20 @@
       albums = (await invoke<{ albums: GalAlbum[] }>("gallery_albums")).albums ?? [];
     } catch { albums = []; }
   }
+  function toggleAlbums() {
+    albumMenu = !albumMenu;
+    if (albumMenu && !albums.length) void albumsLoad();
+  }
   function pickAlbum(id: string) {
     albumMenu = false;
     if (id === album) return;
     album = id;
+    galleryLoaded = false;
+    galleryLimit = firstPage;
     gallery = { ...gallery, items: [] };
     void galleryLoad();
   }
-  // ---- The sheet follows the finger: pull up to fill the screen, down to
-  // close. Only transforms move (no relayout), so it stays smooth. ----
+  // Pull the handle to resize the attachment sheet.
   let sheetFull = $state(false);
   /** Opened with text typed: low, above the message field (its height: `cmpH`). */
   let sheetAbove = $state(false);
@@ -786,8 +1068,7 @@
   function sheetMove(e: PointerEvent) {
     if (!sheetDrag) return;
     const dy = e.clientY - sheetDrag.y0;
-    // Up past the full height only gives a little (rubber band).
-    sheetDy = dy < 0 && sheetFull ? dy / 5 : dy;
+    sheetDy = Math.max(sheetFull ? 0 : -innerHeight, dy);
   }
   function sheetUp(e: PointerEvent) {
     if (!sheetDrag) return;
@@ -795,26 +1076,197 @@
     const v = dy / Math.max(1, performance.now() - sheetDrag.t0);
     sheetDrag = null;
     sheetDy = 0;
-    if (dy < -50 || v < -0.5) sheetFull = true;
-    else if (dy > 50 || v > 0.5) {
+    if (e.type === "pointercancel") return;
+    if (dy < -50 || (dy < -18 && v < -0.5)) sheetFull = true;
+    else if (dy > 50 || (dy > 18 && v > 0.5)) {
       if (sheetFull && dy < 320) sheetFull = false;
       else closeSheet();
     }
   }
-  function closeSheet() {
-    if (!phoneUI) { attachMenuOpen = false; return; }
+  let galleryEl = $state<HTMLDivElement>();
+  let galleryStart: { x: number; y: number } | null = null;
+  function gallerySwipeStart(e: TouchEvent) {
+    const touch = e.touches[0];
+    galleryStart = !sheetFull && e.touches.length === 1 && touch
+      ? { x: touch.clientX, y: touch.clientY } : null;
+  }
+  function gallerySwipeEnd(e: TouchEvent) {
+    const start = galleryStart;
+    galleryStart = null;
+    const touch = e.changedTouches[0];
+    if (!start || !touch || e.touches.length) return;
+    const up = start.y - touch.clientY;
+    if (up > 55 && up > Math.abs(touch.clientX - start.x) * 1.4) sheetFull = true;
+  }
+  function toggleAttachmentSheet() {
     if (sheetClosing) return;
-    sheetClosing = true;
+    clearTimeout(attachHoverTimer);
+    if (hoverAttachment && attachMenuOpen) { hoverAttachment = false; return; }
+    if (attachMenuOpen) { closeSheet(); return; }
+    if (phoneUI && document.activeElement instanceof HTMLElement && composerBox?.contains(document.activeElement)) {
+      document.activeElement.blur();
+    }
+    if (phoneUI) sheetFull = $attachFullscreen;
+    attachMenuOpen = true;
+  }
+  let attachHoverTimer: ReturnType<typeof setTimeout>;
+  let hoverAttachment = false;
+  function attachHover(open: boolean) {
+    if (!HOVER_UI || phoneUI) return;
+    clearTimeout(attachHoverTimer);
+    if (open && !attachMenuOpen) {
+      attachHoverTimer = setTimeout(() => { hoverAttachment = true; attachMenuOpen = true; }, 160);
+    } else if (!open && hoverAttachment) {
+      attachHoverTimer = setTimeout(() => { hoverAttachment = false; attachMenuOpen = false; }, 140);
+    }
+  }
+  $effect(() => { if (!attachMenuOpen) hoverAttachment = false; });
+  $effect(() => () => clearTimeout(attachHoverTimer));
+
+  function attachSectionLabel(section: string): string {
+    return $attachBots.find((b) => `bot:${b.bot}` === section)?.title
+      || $pluginButtons.find((pb) => `plugin:${pb.plugin}:${pb.id}` === section)?.label
+      || tr(ATTACH_ITEMS.find((item) => item.id === section)?.label ?? "Attach");
+  }
+  function openAttachSection(section: string) {
+    const bot = $attachBots.find((b) => `bot:${b.bot}` === section);
+    if (bot) {
+      attachMenuOpen = false;
+      openMiniApp({ bot: bot.bot, url: bot.url, from: "menu" });
+      return;
+    }
+    const plugin = $pluginButtons.find((pb) => `plugin:${pb.plugin}:${pb.id}` === section);
+    if (plugin && $activeChat) {
+      attachMenuOpen = false;
+      pressPluginButton(plugin, $activeChat.id);
+      return;
+    }
+    const item = ATTACH_ITEMS.find((it) => it.id === section);
+    if (item) runAttach(item.id);
+  }
+  function chooseAttachSection(section: string | undefined) {
+    if (!section || section === attachSection) return;
+    attachSection = section;
     albumMenu = false;
-    setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, 260);
+  }
+  async function expandArticle() {
+    const chat = $activeChat;
+    if (!chat) return;
+    attachMenuOpen = false;
+    await tick(); // Flush the inline draft before the standalone editor reads it.
+    openArticleComposer(chat.id);
+  }
+  function attachTab(e: MouseEvent, section: string) {
+    const button = e.currentTarget as HTMLButtonElement;
+    const track = button.parentElement;
+    if (!track) return;
+    if (section === "article" && attachSection === section) { void expandArticle(); return; }
+    chooseAttachSection(section);
+    track.scrollTo({ left: button.offsetLeft + (button.offsetWidth - track.clientWidth) / 2,
+      behavior: compositedMotionMs(100) ? "smooth" : "instant" });
+  }
+  function attachCarousel(node: HTMLElement) {
+    if (!phoneUI) return;
+    let timer: ReturnType<typeof setTimeout>;
+    let selected: HTMLElement | undefined;
+    let touching = false;
+    let motionFrame = 0;
+    const resetMotion = () => {
+      cancelAnimationFrame(motionFrame);
+      motionFrame = 0;
+      for (const button of node.querySelectorAll<HTMLElement>("button[style*='--near']")) button.style.removeProperty("--near");
+    };
+    function animateMotion() {
+      motionFrame = 0;
+
+      const centerX = node.scrollLeft + node.clientWidth / 2;
+      const nearby = [...node.querySelectorAll<HTMLElement>(".ap-item")].map((item) => {
+        const width = item.offsetWidth;
+        const dist = Math.abs(centerX - item.offsetLeft - width / 2);
+        return { item, near: Math.max(0, 1 - dist / Math.max(1, width)) };
+      });
+      for (const { item, near } of nearby) {
+        if (near > 0) item.style.setProperty("--near", near.toFixed(2));
+        else if (item.style.getPropertyValue("--near")) item.style.removeProperty("--near");
+      }
+    }
+    const center = (item: HTMLElement) => item.offsetLeft + (item.offsetWidth - node.clientWidth) / 2;
+    function markCenter(initial = false) {
+      const buttons = [...node.querySelectorAll<HTMLButtonElement>("button")];
+      const size = buttons.length / 3;
+      if (size < 1 || !Number.isInteger(size)) return;
+      let index = size;
+      if (initial) {
+        const primary = buttons.slice(size, size * 2).findIndex((button) => button.dataset.section === attachSection);
+        if (primary >= 0) index += primary;
+      } else {
+        let distance = Infinity;
+        for (const [i, button] of buttons.entries()) {
+          const gap = Math.abs(center(button) - node.scrollLeft);
+          if (gap < distance) { index = i; distance = gap; }
+        }
+      }
+      const middleIndex = index % size + size;
+      if (initial || middleIndex !== index) {
+        node.scrollLeft = center(buttons[middleIndex]);
+        index = middleIndex;
+      }
+      const nearest = buttons[index];
+      animateMotion();
+      if (nearest === selected) return;
+      selected?.removeAttribute("data-centered");
+      selected = nearest;
+      selected?.setAttribute("data-centered", "");
+      chooseAttachSection(nearest.dataset.section);
+    }
+    const onScroll = () => {
+      if (!motionFrame) motionFrame = requestAnimationFrame(animateMotion);
+      clearTimeout(timer);
+      if (!touching) timer = setTimeout(markCenter, 45);
+    };
+    const startTouch = () => { touching = true; clearTimeout(timer); };
+    const endTouch = (e: TouchEvent) => { touching = e.touches.length > 0; onScroll(); };
+    const frame = requestAnimationFrame(() => markCenter(true));
+    node.addEventListener("scroll", onScroll, { passive: true });
+    node.addEventListener("touchstart", startTouch, { passive: true });
+    node.addEventListener("touchend", endTouch, { passive: true });
+    node.addEventListener("touchcancel", endTouch, { passive: true });
+    return {
+      destroy() {
+        cancelAnimationFrame(frame);
+        resetMotion();
+        clearTimeout(timer);
+        node.removeEventListener("scroll", onScroll);
+        node.removeEventListener("touchstart", startTouch);
+        node.removeEventListener("touchend", endTouch);
+        node.removeEventListener("touchcancel", endTouch);
+      },
+    };
+  }
+  function closeSheet() {
+    if (sheetClosing) return;
+    albumMenu = false;
+    const duration = phoneUI ? (IS_MOBILE ? compositedMotionMs(230) : motionMs(260)) : 0;
+    if (!duration) { attachMenuOpen = false; return; }
+    sheetClosing = true;
+    setTimeout(() => { attachMenuOpen = false; sheetClosing = false; }, duration);
   }
   async function galleryAsk() {
-    try { const { invoke } = await import("@tauri-apps/api/core"); await invoke("gallery_ask"); } catch { /* not here */ }
-    // The system dialog answers asynchronously: look again a few times.
-    for (const ms of [800, 1800, 3500]) { await new Promise((r) => setTimeout(r, ms)); await galleryLoad(); if (gallery.state === "ok") break; }
+    if (askingGallery) return;
+    galleryPermissionAttempted = true;
+    try { localStorage.setItem("aqua.gallery.permission.v1", "1"); } catch { /* private storage */ }
+    askingGallery = true;
+    galleryBusy = true;
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const permission = await invoke<{ granted: boolean }>("gallery_ask");
+      if (permission.granted && attachmentMedia) await galleryLoad();
+      else if (permission.granted) galleryLoaded = false;
+    } catch { /* the system picker stays usable without library access */ }
+    finally { askingGallery = false; galleryBusy = false; }
   }
   /** A gallery tile tapped: look at it full screen (the circle selects). */
-  let pickedPreview = $state<{ uri: string; video: boolean; thumb: string; url: string; loading: boolean } | null>(null);
+  let pickedPreview = $state<{ uri: string; video: boolean; mime: string; thumb: string; url: string; loading: boolean } | null>(null);
   let previewRequest = 0;
   const galleryCopies = new Map<string, Promise<string>>();
 
@@ -823,11 +1275,37 @@
     pickedPreview = null;
   }
 
+  import { renderPng, copyPng } from "../imageClipboard";
+  async function copyPhoto(path: string) {
+    closeMenu();
+    if (protectedChat) return;
+    try {
+      const png = renderPng(assetUrl(path), 0);
+      await copyPng(png);
+      showToast(tr("Image copied"));
+    } catch { showToast(tr("Could not copy image")); }
+  }
+
+  let previewTouch: Touch | undefined;
+  function previewSwipe(e: TouchEvent) {
+    const from = previewTouch, to = e.changedTouches[0];
+    previewTouch = undefined;
+    if (!from || !to || !pickedPreview) return;
+    const dx = to.clientX - from.clientX;
+    if (Math.abs(dx) < Math.max(42, 1.5 * Math.abs(to.clientY - from.clientY))) return;
+    const index = gallery.items.findIndex(it => it.uri === pickedPreview?.uri);
+    const next = index + (dx < 0 ? 1 : -1);
+    if (index < 0 || !gallery.items[next]) return;
+    void galleryPeek(next);
+    const ms = compositedMotionMs(220);
+    if (ms) (e.currentTarget as HTMLElement).animate([{transform: 'translate3d(' + (dx < 0 ? 64 : -64) + 'px,0,0)'}, {transform:'none'}], {duration:ms, easing:'ease-out'});
+  }
   async function galleryPeek(i: number) {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     const item = gallery.items[i];
     if (!item) return;
     const requestId = ++previewRequest;
-    pickedPreview = { uri: item.uri, video: item.video, thumb: item.thumb, url: "", loading: true };
+    pickedPreview = { uri: item.uri, video: item.video, mime: item.mime, thumb: item.thumb, url: "", loading: true };
     let copy = galleryCopies.get(item.uri);
     if (!copy) {
       copy = api.pickedMediaPath(item.uri);
@@ -853,8 +1331,6 @@
       galleryCopies.clear();
     }
   });
-  let checkDown: { x: number; y: number; uri: string } | null = null;
-  let checkFired = false;
   function galleryToggle(uri: string) {
     if (gallerySel.includes(uri)) {
       gallerySel = gallerySel.filter((u) => u !== uri);
@@ -866,15 +1342,45 @@
   }
   /** Caption typed under the picked photos (Telegram: right in the sheet). */
   let galCap = $state("");
-  async function gallerySend() {
+  async function editGalleryMedia(item: { uri: string; video: boolean; mime: string }) {
     const chat = $activeChat;
-    const pick = gallerySel.map((uri) => galleryCopies.get(uri)?.catch(() => uri) ?? uri);
-    const cap = galCap.trim() || text.trim();
-    if (!galCap.trim() && text.trim()) text = "";
-    attachMenuOpen = false;
-    gallerySel = [];
-    galCap = "";
-    if (chat && pick.length) await sendFiles(chat.id, await Promise.all(pick), "media", { caption: cap });
+    if (!chat) return;
+    const draft = text.trim();
+    const caption = galCap.trim() || draft;
+    const wasDraft = !galCap.trim();
+    try {
+      const pendingCopy = galleryCopies.get(item.uri);
+      attachMenuOpen = false;
+      closePickedPreview();
+      const sent = item.video
+        ? await editPickedVideo(chat.id, await pendingCopy?.catch(() => item.uri) ?? item.uri, caption)
+        : (await maybeEditThenSend(chat.id, item.uri, caption, item.mime)) === "sent";
+      if (sent && wasDraft && $activeChat?.id === chat.id && text.trim() === draft) text = "";
+    } catch (error) {
+      showToast(`${tr("Could not open video")}: ${error}`);
+    }
+  }
+  let reviewing = $state(false);
+  async function reviewGallery() {
+    const chat = $activeChat;
+    if (!chat || !gallerySel.length || reviewing) return;
+    reviewing = true;
+    try {
+      const selected = [...gallerySel];
+      const pick = await Promise.all(selected.map(uri => galleryCopies.get(uri)?.catch(() => uri) ?? uri));
+      if (!attachMenuOpen || chat.id !== $activeChat?.id) return;
+      const draft = text.trim();
+      const previews: Record<string, { thumb: string; video: boolean }> = {};
+      selected.forEach((uri, i) => {
+        const item = gallery.items.find(g => g.uri === uri);
+        if (item?.thumb) previews[pick[i]] = { thumb: item.thumb, video: item.video };
+      });
+      const choice = await askSend(pick, "media", galCap.trim() || draft, previews);
+      if (!choice || chat.id !== $activeChat?.id) return;
+      attachMenuOpen = false;
+      gallerySel = [];
+      await sendFiles(chat.id, pick, "media", { choice, draft: galCap.trim() ? "" : draft });
+    } finally { reviewing = false; }
   }
   // The camera tile shows the live camera, like Telegram: started with the
   // sheet (if the camera is allowed), stopped as it closes.
@@ -889,7 +1395,7 @@
     const gen = ++camPeekGen;
     try {
       const st = await navigator.permissions?.query({ name: "camera" as PermissionName }).catch(() => null);
-      if (st?.state === "denied" || gen !== camPeekGen) return;
+      if (st?.state !== "granted" || gen !== camPeekGen) return;
       const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 480 }, height: { ideal: 480 } }, audio: false });
       if (gen !== camPeekGen) { s.getTracks().forEach((t) => t.stop()); return; }
       camPeek = s;
@@ -901,32 +1407,111 @@
     return { update(n: MediaStream) { v.srcObject = n; } };
   }
   $effect(() => {
-    if (!(attachMenuOpen && phoneUI)) return;
+    if (!attachmentMedia || pickedPreviewOpen || !galleryLoaded) return;
     // Give the sheet its slide-in first: the camera opening is heavy.
-    const t = setTimeout(() => void startCamPeek(), 180);
+    const t = setTimeout(() => void startCamPeek(), 500);
     return () => { clearTimeout(t); stopCamPeek(); };
   });
   function fmtDur(ms: number) { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; }
   $effect(() => {
     if (attachMenuOpen && phoneUI) {
-      // Owner (20.11): as it was — the whole screen, the actions at the
-      // bottom. Only with text typed it opens low, above the field (which
-      // stays in view, like the comments panel), the actions floating on
-      // top; pulled up or scrolled it fills the screen.
+      // In compact mode, leave room for a draft beneath the attachment sheet.
       const typed = untrack(() => text.trim().length > 0);
       sheetAbove = typed;
-      cmpH = typed ? Math.round(document.querySelector(".main-pane .composer")?.getBoundingClientRect().height ?? 0) : 0;
-      gallerySel = []; galCap = ""; sheetFull = !typed; sheetDy = 0; albumMenu = false; album = "";
-      void galleryLoad(); void albumsLoad();
+      cmpH = typed ? Math.round(composerBox?.getBoundingClientRect().height ?? 0) : 0;
+      gallerySel = []; galCap = ""; sheetFull = untrack(() => $attachFullscreen); sheetDy = 0; albumMenu = false; album = "";
+      attachSection = "media";
+      attachmentFileQuery = "";
+      documentDraft = { title: "", body: "" };
+      boardDraft = { title: "", cards: "", columns: ["", "", ""] };
+      attachmentMusicRequest++;
+      attachmentMusicQuery = "";
+      attachmentMusicSource = "";
+      attachmentSongs = [];
+      attachmentMusicSearched = false;
+      attachmentMusicBusy = false;
+      galleryLimit = firstPage;
+      galleryLoaded = false;
+      gallery = recentRows && performance.now() - recentRows.at < 60000
+        ? { state: "ok", items: recentRows.items }
+        : { state: "idle", items: [] };
+      albums = [];
     }
   });
-  // Video messages, like Telegram: a silent loop until tapped; a tap plays
-  // it with sound from the start, the next tap pauses (before, a tap only
-  // toggled the sound and the circle never stopped), at the end it goes
-  // back to the silent loop. One circle sounds at a time.
+  $effect(() => {
+    if (!attachmentMedia) return;
+    untrack(() => { if (!galleryLoaded && !askingGallery) void galleryLoad(); });
+    return () => { galleryRequest++; galleryBusy = false; };
+  });
+  // Keep one decoder playing round videos at a time. History can contain
+  // dozens of mounted videos outside the scroll viewport.
+  const visibleCircles = new Set<HTMLVideoElement>();
+  let circleObserver: IntersectionObserver | undefined;
+  let autoCircle: HTMLVideoElement | undefined;
+  let manualCircle: HTMLVideoElement | undefined;
+  let circleAutoplay = false;
+
+  function updateCircleAutoplay() {
+    const visible = autoCircle && visibleCircles.has(autoCircle) ? autoCircle : visibleCircles.values().next().value;
+    const next = circleAutoplay && !manualCircle && !document.hidden
+      ? visible
+      : undefined;
+    if (next === autoCircle) return;
+    autoCircle?.pause();
+    autoCircle = next;
+    if (next?.hasAttribute("src")) void next.play().catch(() => {});
+  }
+
+  const galleryOpen = $derived(!!$viewerGallery);
+  $effect(() => {
+    circleAutoplay = $power.videos && !galleryOpen && !pickedPreviewOpen;
+    updateCircleAutoplay();
+  });
+  $effect(() => {
+    document.addEventListener("visibilitychange", updateCircleAutoplay);
+    return () => {
+      document.removeEventListener("visibilitychange", updateCircleAutoplay);
+      circleObserver?.disconnect();
+    };
+  });
+
+  function observeCircle(video: HTMLVideoElement, url: string) {
+    const source = streamSrc(video, url, () => {
+      if (autoCircle === video || (manualCircle === video && !video.paused)) {
+        void video.play().catch(() => {});
+      }
+    });
+    if (typeof IntersectionObserver !== "function") return source;
+    circleObserver ??= new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        const target = entry.target as HTMLVideoElement;
+        if (target.isConnected && entry.isIntersecting && entry.intersectionRatio >= 0.5) visibleCircles.add(target);
+        else visibleCircles.delete(target);
+      }
+      updateCircleAutoplay();
+    }, { threshold: 0.5 });
+    circleObserver.observe(video);
+    return {
+      update: source.update,
+      destroy() {
+        source.destroy();
+        circleObserver?.unobserve(video);
+        visibleCircles.delete(video);
+        if (manualCircle === video) {
+          video.pause();
+          manualCircle = undefined;
+        }
+        updateCircleAutoplay();
+      },
+    };
+  }
+
   function circleTap(v: HTMLVideoElement) {
     if (v.muted) {
-      for (const o of document.querySelectorAll<HTMLVideoElement>("video.circle-vid.live")) if (o !== v) circleDone(o);
+      const previous = manualCircle;
+      manualCircle = v;
+      if (previous) circleDone(previous);
+      updateCircleAutoplay();
       v.muted = false; v.loop = false; v.currentTime = 0;
       v.classList.add("live");
       void v.play().catch(() => {});
@@ -939,7 +1524,9 @@
   function circleDone(v: HTMLVideoElement) {
     v.classList.remove("live");
     v.muted = true; v.loop = true;
-    if ($power.videos) void v.play().catch(() => {}); else v.pause();
+    v.pause();
+    if (manualCircle === v) manualCircle = undefined;
+    updateCircleAutoplay();
   }
   let mediaMode = $state<"voice" | "circle">("voice");
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1037,22 +1624,28 @@
   // Special case: a single image → the PhotoEditor modal opens first.
   // The user can rotate / tweak / "Send original" / "Send edited".
   // "Send original" falls through to the normal attach pipeline.
-  async function sendFiles(peerId: string, paths: string[], preset?: SendMode, direct?: { caption: string }) {
+  async function sendFiles(peerId: string, paths: string[], preset?: SendMode, review?: { choice: NonNullable<Awaited<ReturnType<typeof askSend>>>; draft: string }) {
     if (!paths.length) return;
     // Telegram-style sheet: previews + "as photo/video" or "as file". What
     // was already typed in the chat comes along as the caption (before, it
     // stayed in the chat's field and the sheet's caption started empty).
-    const draft = direct ? "" : text.trim();
-    const choice = direct
-      ? { mode: "media" as SendMode, caption: direct.caption, edit: false, paths, live: undefined }
-      : await askSend(paths, preset, draft);
+    const draft = review?.draft ?? text.trim();
+    const choice = review?.choice ?? await askSend(paths, preset, draft);
     if (!choice) return;
-    if (draft && $activeChat?.id === peerId) text = "";
+    const clearDraft = () => { if (draft && $activeChat?.id === peerId && text.trim() === draft) text = ""; };
     paths = choice.paths?.length ? choice.paths : paths;
-    if (choice.edit && !choice.live && paths.length === 1 && isImagePath(paths[0])) {
-      const edited = await maybeEditThenSend(peerId, paths[0]);
-      if (edited) { if (choice.caption) await sendCurrent(choice.caption); return; }
+    if (choice.edit && !choice.live && paths.length === 1) {
+      try {
+        const sent = "editVideo" in choice && choice.editVideo
+          ? await editPickedVideo(peerId, paths[0], choice.caption)
+          : (await maybeEditThenSend(peerId, paths[0], choice.caption)) === "sent";
+        if (sent) clearDraft();
+      } catch (error) {
+        showToast(`${tr("Could not open video")}: ${error}`);
+      }
+      return;
     }
+    clearDraft();
     let ok = 0;
     let fail = 0;
     let lastErr = "";
@@ -1146,20 +1739,25 @@
     return /\.(png|jpe?g|webp|bmp|gif)$/i.test(p);
   }
 
-  async function maybeEditThenSend(peerId: string, path: string): Promise<boolean> {
+  async function editPickedVideo(peerId: string, source: string, caption: string) {
+    const path = /^(content|file):\/\//i.test(source) ? await api.pickedMediaPath(source) : source;
+    return editVideoAndSend({ peerId, path, url: assetUrl(path), caption });
+  }
+
+  async function maybeEditThenSend(peerId: string, path: string, caption = "", pickedMime?: string) {
+    let bytes: number[];
     try {
-      const bytes = await api.readUserImage(path);
-      const name  = path.split(/[\\/]/).pop() ?? "image.png";
-      const lower = path.toLowerCase();
-      const mime  = lower.endsWith(".png") ? "image/png"
-                  : lower.endsWith(".webp") ? "image/webp"
-                  : lower.endsWith(".bmp") ? "image/bmp"
-                  : "image/jpeg";
-      return await editAndSend({ path, bytes, mime, name, peerId });
-    } catch (e) {
-      console.warn("photo editor skipped", e);
-      return false;
+      bytes = await api.readUserImage(path);
+    } catch (error) {
+      showToast(tr("Couldn't open this image"));
+      console.warn("photo editor could not read image", error);
+      return "unavailable";
     }
+    const name = path.split(/[\\/]/).pop() ?? "photo";
+    const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+    const mime = isPng ? "image/png" : pickedMime || "application/octet-stream";
+    const sent = await editAndSend({ path, bytes, mime, name, peerId, caption });
+    return sent ? "sent" : "cancelled";
   }
 
   // Drag-and-drop: Tauri 2 delivers OS file drops through its own
@@ -1193,7 +1791,7 @@
     sub.then((u) => { unsub = u; });
 
     // Window-level listeners for context menu + drag-select.
-    const onDown = () => { if (menu.open) closeMenu(); if (attachMenuOpen) attachMenuOpen = false; };
+    const onDown = () => { if (menu.open) closeMenu(); if (attachMenuOpen && !reviewing) attachMenuOpen = false; };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         if (menu.open) closeMenu();
@@ -1337,8 +1935,10 @@
     if (!el || !id || id === lastShownChat) return;
     const first = !lastShownChat;
     lastShownChat = id;
-    if (first || matchMedia("(prefers-reduced-motion: reduce)").matches || document.documentElement.classList.contains("soft-render") || document.documentElement.classList.contains("wk-lowfx")) return;
-    el.animate([{ opacity: 0, transform: "translateY(10px)" }, { opacity: 1, transform: "none" }], { duration: 240, easing: "cubic-bezier(.2,.8,.2,1)" });
+    const duration = IS_MOBILE ? compositedMotionMs(210) : motionMs(240);
+    if (first || !duration) return;
+    const change = el.animate([{ opacity: .68 }, { opacity: 1 }], { duration, easing: "cubic-bezier(.2,.8,.2,1)" });
+    return () => change.cancel();
   });
   let composerEl: RichComposer | undefined = $state();
   // Telegram's smiley: emoji, stickers and GIFs live behind it.
@@ -1367,6 +1967,7 @@
       text = $drafts[c.id] ?? "";
       prevId = c.id;
       scrolledUp = false;
+      followsLatest = true;
       queueMicrotask(() => autoresize());
       queueScrollBottom();
     }
@@ -1376,7 +1977,7 @@
   // person has scrolled up to read older ones — the ↓ button is there).
   $effect(() => {
     void $activeMessages.length;
-    if (!untrack(() => scrolledUp)) queueScrollBottom();
+    if (followsLatest) queueScrollBottom();
   });
 
   /** Stay pinned to the bottom for a moment: pictures, videos, link previews
@@ -1384,44 +1985,115 @@
    *  to open in the middle (or near the top). Any scrolling by the person
    *  lets go at once. */
   let stickUntil = 0;
+  let followsLatest = true;
+  const NEAR_BOTTOM = 40;
+  let pinFrame = 0;
+  let watchPin: (() => void) | undefined;
+  let stopPinWatch: (() => void) | undefined;
   function pinBottom() {
-    if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+    if (pinFrame) return;
+    const pane = messagesEl;
+    pinFrame = requestAnimationFrame(() => {
+      pinFrame = 0;
+      if (pane && pane === messagesEl && performance.now() < stickUntil) pane.scrollTop = pane.scrollHeight;
+    });
   }
   function queueScrollBottom() {
     stickUntil = performance.now() + 3000;
+    watchPin?.();
     tick().then(pinBottom);
   }
-  const letGo = () => { stickUntil = 0; };
+  const letGo = () => { stickUntil = 0; stopPinWatch?.(); };
   $effect(() => {
     const el = messagesEl;
     if (!el) return;
-    const ro = new ResizeObserver(() => { if (performance.now() < stickUntil) pinBottom(); });
-    const watch = () => { for (const c of el.children) ro.observe(c); };
-    watch();
-    const mo = new MutationObserver(() => { watch(); if (performance.now() < stickUntil) pinBottom(); });
-    mo.observe(el, { childList: true });
+    let observing = false;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    const ro = new ResizeObserver(pinBottom);
+    const watch = (node: Node) => {
+      if (node instanceof Element && node.parentElement === el && !node.classList.contains("quick-react")) ro.observe(node);
+    };
+    const mo = new MutationObserver((records) => {
+      for (const record of records) {
+        for (const node of record.removedNodes) if (node instanceof Element) ro.unobserve(node);
+        for (const node of record.addedNodes) watch(node);
+      }
+      pinBottom();
+    });
+    const stop = () => {
+      if (!observing) return;
+      observing = false;
+      clearTimeout(expiry);
+      ro.disconnect();
+      mo.disconnect();
+    };
+    const start = () => {
+      const remaining = stickUntil - performance.now();
+      if (remaining <= 0) return;
+      if (!observing) {
+        observing = true;
+        for (const child of el.children) watch(child);
+        mo.observe(el, { childList: true });
+      }
+      clearTimeout(expiry);
+      expiry = setTimeout(stop, remaining);
+    };
+    watchPin = start;
+    stopPinWatch = stop;
+    start();
+    const grabScrollbar = (event: PointerEvent) => { if (event.target === el || event.button === 1) letGo(); };
+    el.addEventListener("pointerdown", grabScrollbar);
     el.addEventListener("wheel", letGo, { passive: true });
     el.addEventListener("touchstart", letGo, { passive: true });
     el.addEventListener("keydown", letGo);
-    return () => { ro.disconnect(); mo.disconnect(); el.removeEventListener("wheel", letGo); el.removeEventListener("touchstart", letGo); el.removeEventListener("keydown", letGo); };
+    return () => {
+      stop();
+      watchPin = stopPinWatch = undefined;
+      cancelAnimationFrame(scrollFrame);
+      cancelAnimationFrame(pinFrame);
+      scrollFrame = pinFrame = 0;
+      lastScrollAt = -Infinity;
+      fastUntil = 0;
+      clearTimeout(trimTimer);
+      el.removeEventListener("pointerdown", grabScrollbar);
+      el.removeEventListener("wheel", letGo);
+      el.removeEventListener("touchstart", letGo);
+      el.removeEventListener("keydown", letGo);
+    };
   });
 
   /** Scroll a long way up → show a floating "jump to bottom" button.
    *  Threshold is "more than one viewport away from the bottom". */
   let scrolledUp = $state(false);
+  let scrollFrame = 0;
+  // Plain timestamps avoid rerendering the message list on every frame.
+  let lastScrollAt = -Infinity, lastScrollTop = 0, fastUntil = 0;
   function onMessagesScroll() {
-    if (!messagesEl) return;
-    const dist = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
-    scrolledUp = dist > messagesEl.clientHeight * 0.9;
-    clearTimeout(trimTimer);
-    if (dist <= 40 && shownCount > WINDOW_STEP + WINDOW_FIRST) trimTimer = setTimeout(() => void trimOlder(), 1500);
-    // Not while it's still settling at the bottom: the first paint starts at
-    // the top, and loading older messages there pulled the chat up.
-    if (performance.now() >= stickUntil && messagesEl.scrollTop < 600) void showOlder();
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      const el = messagesEl;
+      if (!el) return;
+      const top = el.scrollTop, height = el.clientHeight;
+      const now = performance.now();
+      const elapsed = now - lastScrollAt;
+      if (elapsed < 100 && Math.abs(top - lastScrollTop) > Math.max(8, elapsed * 1.2)) {
+        fastUntil = now + 120;
+      }
+      lastScrollAt = now;
+      lastScrollTop = top;
+      const dist = el.scrollHeight - top - height;
+      scrolledUp = dist > height * 0.9;
+      if (performance.now() < stickUntil) return;
+      followsLatest = dist <= NEAR_BOTTOM;
+      clearTimeout(trimTimer);
+      if (followsLatest && shownCount > WINDOW_STEP + WINDOW_FIRST) trimTimer = setTimeout(() => void trimOlder(), 1500);
+      if (!followsLatest && top < 600) void showOlder();
+    });
   }
   function jumpToBottom() {
     if (!messagesEl) return;
-    messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: "smooth" });
+    messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: compositedMotionMs(100) ? "smooth" : "instant" });
   }
 
   /** The rich composer grows on its own (CSS max-height); kept so the
@@ -1724,7 +2396,7 @@
       return;
     }
     if (e.key !== "Enter") return;
-    if ($settings.enterToSend) {
+    if (!IS_MOBILE && $settings.enterToSend) {
       // Enter sends; Shift+Enter is a newline.
       if (!e.shiftKey) { e.preventDefault(); submit(); }
     } else {
@@ -2420,6 +3092,15 @@
   const isRoomMuted = (r: Room) => !!activeGroup && !!roomMuted[`${activeGroup.id}/${r.id}`];
   const roomUnread = (r: Room) => activeGroup && !isRoomMuted(r) ? Math.max(0, (roomCounts[r.id] ?? 0) - (roomSeen[activeGroup.id]?.[r.id] ?? roomCounts[r.id] ?? 0)) : 0;
   let roomsOpen = $state(false);
+  let roomOverlayNow = $state(matchMedia("(max-width: 760px)").matches);
+  onMount(() => {
+    const mq = matchMedia("(max-width: 760px)");
+    const change = () => { roomOverlayNow = mq.matches; if (!mq.matches) roomsOpen = false; };
+    mq.addEventListener("change", change);
+    return () => mq.removeEventListener("change", change);
+  });
+  $effect(() => { if (roomsOpen) return onBack(() => (roomsOpen = false)); });
+  $effect(() => { void $activeChat?.id; roomsOpen = false; });
   // ---- room context menu (right click) ----
   let roomMenu = $state<{ r: Room; x: number; y: number } | null>(null);
   const canEditRooms = $derived(!!activeGroup && (can(activeGroup, myUsername, "change_info") || hasPerm(activeGroup, myUsername, "manage_rooms")));
@@ -2535,13 +3216,10 @@
   let flowMessages = $derived(roomMessages.some(isComment) ? roomMessages.filter((m) => !isComment(m)) : roomMessages);
   let rows = $derived(computeRows(flowMessages, myUsername, $lang));
 
-  // ---- Windowed rendering: only the newest WINDOW_STEP rows are in the
-  // DOM; scrolling near the top reveals the next page (scroll position
-  // kept). Long chats stay as light as short ones.
-  // A chat opens with the newest WINDOW_FIRST rows (a few screens) — the
-  // first layout is the expensive part of opening a chat in WebKitGTK.
-  const WINDOW_FIRST = 40;
-  const WINDOW_STEP = 80;
+  // Keep history prepends small so a fast scroll doesn't mount a large batch
+  // of bubbles and media in a single frame.
+  const WINDOW_FIRST = IS_ANDROID ? 24 : 40;
+  const WINDOW_STEP = 32;
   let shownCount = $state(WINDOW_FIRST);
   // This chat's own look (chatTheme.ts): CSS variables on <main>.
   let themeFor = $state<string | null>(null);
@@ -2570,12 +3248,19 @@
   });
   let growing = false;
   async function showOlder() {
-    if (growing || !messagesEl || shownCount >= rows.length) return;
+    const el = messagesEl, peer = $activeChat?.id;
+    if (growing || !el || shownCount >= rows.length) return;
     growing = true;
-    const h0 = messagesEl.scrollHeight, top0 = messagesEl.scrollTop;
-    shownCount += WINDOW_STEP;
+    const h0 = el.scrollHeight;
+    // Keep history mounts within the frame budget during a fling.
+    shownCount += performance.now() < fastUntil ? 16 : WINDOW_STEP;
     await tick();
-    if (messagesEl) messagesEl.scrollTop = top0 + (messagesEl.scrollHeight - h0);
+    if (el === messagesEl && peer === $activeChat?.id) {
+      // A prepend shifts the scroll origin without moving the reader.
+      const shift = el.scrollHeight - h0;
+      lastScrollTop += shift;
+      el.scrollTop += shift;
+    }
     growing = false;
   }
   /** Rows pile up while reading back. Once the person rests at the bottom
@@ -2583,13 +3268,13 @@
    *  layout slow on phones. Not while searching or selecting. */
   let trimTimer: ReturnType<typeof setTimeout> | undefined;
   async function trimOlder() {
-    const el = messagesEl;
+    const el = messagesEl, peer = $activeChat?.id;
     if (growing || !el || searchOpen || selecting) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight > 40) return;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > NEAR_BOTTOM) return;
     growing = true;
-    shownCount = WINDOW_STEP;
+    shownCount = Math.max(WINDOW_FIRST, WINDOW_STEP);
     await tick();
-    el.scrollTop = el.scrollHeight;
+    if (el === messagesEl && peer === $activeChat?.id) el.scrollTop = el.scrollHeight;
     growing = false;
   }
   /** Make sure a row is rendered before scrolling to it. */
@@ -2715,7 +3400,10 @@
   function albumable(r: Row): boolean {
     if (r.kind.type !== "file") return false;
     const c = r.kind.content;
-    return !c.caption && renderKind(c) === "image" && !!c.saved_at;
+    return renderKind(c) === "image" && !!c.saved_at;
+  }
+  function albumCaption(r: Row) {
+    return r.kind.type === "file" ? r.kind.content.caption : null;
   }
   function photoAlbums(rows: Row[]): Row[] {
     const out: Row[] = [];
@@ -2723,7 +3411,7 @@
       const r = rows[i];
       if (!albumable(r)) { out.push(r); continue; }
       let j = i;
-      while (j + 1 < rows.length && albumable(rows[j + 1]) && rows[j + 1].from === r.from
+      while (j + 1 < rows.length && albumable(rows[j + 1]) && !albumCaption(rows[j + 1]) && rows[j + 1].from === r.from
         && rows[j + 1].time.slice(0, 5) === r.time.slice(0, 5) && j + 1 - i < 10) j++;
       if (j === i) { out.push(r); continue; }
       const run = rows.slice(i, j + 1);
@@ -2781,7 +3469,7 @@
     return $nsfwOf(path) !== "clean";
   }
   // Custom (non-Chromium) context menu.
-  let menu = $state<{ open: boolean; x: number; y: number; row: Row | null; touch?: boolean }>({ open: false, x: 0, y: 0, row: null });
+  let menu = $state<{ open: boolean; x: number; y: number; row: Row | null; media?: Row; touch?: boolean }>({ open: false, x: 0, y: 0, row: null });
 
   // Back (phone button / gesture) closes these, newest first (lib/back.ts).
   $effect(() => { if (attachMenuOpen) return onBack(() => closeSheet()); });
@@ -2869,7 +3557,7 @@
         // inside — still not over the message (unless it fills the screen).
         const below = vh - (r.bottom + 6), above = r.top - 6 - 8;
         const room = Math.max(below, above);
-        if (room < 160) return;
+        if (room < Math.min(h, 320)) return;
         el.style.maxHeight = `${room}px`; el.style.overflowY = "auto";
         top = below >= above ? r.bottom + 6 : 8;
       }
@@ -2953,7 +3641,8 @@
     menuQuote = selectedIn(row);
     // Clamp so the menu stays on screen (approx 190x220).
     const x = e.clientX, y = e.clientY; // keepOnScreen pulls it back inside
-    menu = { open: true, x, y, row };
+    const id = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-album-id]")?.dataset.albumId : undefined;
+    menu = { open: true, x, y, row, media: row.album?.find((item) => item.id === id) };
   }
   // ---- Quote: reply with just the selected part of a message ----
   let menuQuote = $state("");
@@ -3100,7 +3789,7 @@
     const id = searchHits[searchIdx];
     if (!id || !messagesEl) return;
     await ensureShown(id);
-    messagesEl.querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    messagesEl.querySelector(`[data-id="${id}"]`)?.scrollIntoView({ block: "center", behavior: compositedMotionMs(100) ? "smooth" : "instant" });
   }
   function searchNext() {
     if (searchHits.length === 0) return;
@@ -3467,17 +4156,15 @@
     anchorId = id;
   }
   // ---- Phones: Telegram's swipes ----
-  // A message pulled to the left → reply to it; the chat pulled to the
-  // right → back to the list. Touch events, so a vertical scroll is never
-  // hijacked: the direction is decided after the first few pixels.
+  // A left swipe on a message replies. Swipes in empty space or in the right
+  // gutter move the whole chat. The system owns the outermost screen edges.
   const SWIPE_REPLY = 64, SWIPE_BACK = 90;
   let chatRoot = $state<HTMLElement | null>(null);
   $effect(() => {
     const el = messagesEl;
-    const root = chatRoot;
-    if (!el || !root) return;
+    if (!el) return;
     const isPhone = () => matchMedia("(max-width: 720px)").matches;
-    let g: { x0: number; y0: number; t0: number; dir: 0 | 1 | 2 | -1; dx: number; rowEl: HTMLElement | null; id: string | null; buzzed: boolean } | null = null;
+    let g: { x0: number; y0: number; t0: number; dir: 0 | 1 | 2 | -1; backSide: -1 | 1; dx: number; rowEl: HTMLElement | null; id: string | null; buzzed: boolean } | null = null;
     const reset = (node: HTMLElement | null, prop: "transform") => {
       if (!node) return;
       node.style.transition = "transform .22s cubic-bezier(.22,1,.36,1)";
@@ -3494,7 +4181,7 @@
       // Sliders, players, text fields and things that scroll sideways keep the finger.
       if (target.closest("input, textarea, [contenteditable], .ctl, .reactions-row, .carousel, pre, .hscroll")) { g = null; return; }
       const rowEl = target.closest<HTMLElement>(".msg[data-id]");
-      g = { x0: t.clientX, y0: t.clientY, t0: performance.now(), dir: 0, dx: 0, rowEl, id: rowEl?.dataset.id ?? null, buzzed: false };
+      g = { x0: t.clientX, y0: t.clientY, t0: performance.now(), dir: 0, backSide: 1, dx: 0, rowEl, id: rowEl?.dataset.id ?? null, buzzed: false };
     };
     const move = (e: TouchEvent) => {
       if (!g || g.dir === -1) return;
@@ -3503,8 +4190,9 @@
       if (g.dir === 0) {
         if (Math.hypot(dx, dy) < 10) return;
         if (Math.abs(dx) < Math.abs(dy) * 1.4) { g.dir = -1; return; }   // a scroll
-        g.dir = dx < 0 ? (g.rowEl && $activeChat?.live ? 1 : -1) : 2;
-        if (g.dir === -1) return;
+        const rightGutter = window.innerWidth - g.x0 < 58;
+        g.backSide = dx < 0 ? -1 : 1;
+        g.dir = dx < 0 && !rightGutter && g.rowEl && $activeChat?.live ? 1 : 2;
         getSelection()?.removeAllRanges();
       }
       e.preventDefault();
@@ -3516,7 +4204,7 @@
         g.rowEl.style.setProperty("--sw", String(Math.min(1, -d / SWIPE_REPLY)));
         if (!g.buzzed && -d >= SWIPE_REPLY) { g.buzzed = true; try { navigator.vibrate?.(10); } catch { /* none */ } }
       } else if (g.dir === 2) {
-        root.style.transform = `translateX(${Math.max(0, dx)}px)`;
+        dragChatBack(g.backSide * Math.max(0, dx * g.backSide), g.backSide);
       }
     };
     /** The system took the gesture (no touchend / touchcancel came): put things back. */
@@ -3525,22 +4213,20 @@
       const { dir, rowEl } = g;
       g = null;
       if (dir === 1) reset(rowEl, "transform");
-      else if (dir === 2) reset(root, "transform");
+      else if (dir === 2) cancelChatBackDrag();
     };
     const end = () => {
       if (!g) return;
-      const { dir, dx, rowEl, id, t0 } = g;
+      const { dir, dx, rowEl, id, t0, backSide } = g;
       g = null;
       if (dir === 1) {
         reset(rowEl, "transform");
         if (-dx >= SWIPE_REPLY && id) { const r = rows.find((x) => String(x.id) === id); if (r) replyRow(r); }
       } else if (dir === 2) {
-        const fast = dx > 40 && dx / Math.max(1, performance.now() - t0) > 0.6;
-        if (dx >= SWIPE_BACK || fast) {
-          root.style.transition = "transform .2s ease-out";
-          root.style.transform = "translateX(100%)";
-          setTimeout(() => { backToList(); root.style.transition = ""; root.style.transform = ""; }, 190);
-        } else reset(root, "transform");
+        const distance = dx * backSide;
+        const fast = distance > 40 && distance / Math.max(1, performance.now() - t0) > 0.6;
+        if (distance >= SWIPE_BACK || fast) backToList(backSide);
+        else cancelChatBackDrag();
       }
     };
     el.addEventListener("touchstart", start, { passive: true });
@@ -3717,58 +4403,75 @@
     return `${author}:${hashContent(reactionContent(m))}`;
   }
   let quickTarget = $state<{ row: Row; left: number; top: number } | null>(null);
-  let quickIndex = $state(0);
-  let quickWheelUntil = 0;
+  const QUICK_VISIBLE = 5;
+  const QUICK_CELL = 32;
   let quickHideTimer: ReturnType<typeof setTimeout> | undefined;
-  const nearReactions = $derived((allowedReactions ?? quickReactions($reactionPack.items)).slice(0, 10));
+  const nearReactions = $derived([...new Set(allowedReactions ?? quickReactions($reactionPack.items))].slice(0, 10));
+
+  function cancelQuickHide() {
+    clearTimeout(quickHideTimer);
+    quickHideTimer = undefined;
+  }
 
   function clearQuick() {
-    clearTimeout(quickHideTimer);
+    cancelQuickHide();
     quickTarget = null;
-    quickIndex = 0;
-    quickWheelUntil = 0;
   }
 
-  function moveQuick(direction: number) {
-    quickIndex = Math.max(0, Math.min(nearReactions.length - 3, quickIndex + direction));
+  function scrollQuick(node: HTMLElement) {
+    const wheel = (event: WheelEvent) => {
+      if (event.ctrlKey || event.metaKey || node.scrollWidth <= node.clientWidth) return;
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      if (!delta) return;
+      event.preventDefault();
+      event.stopPropagation();
+      node.scrollLeft += event.deltaMode ? Math.sign(delta) * QUICK_CELL : delta;
+    };
+    node.addEventListener("wheel", wheel, { passive: false });
+    return { destroy: () => node.removeEventListener("wheel", wheel) };
   }
 
-  function wheelQuick(event: WheelEvent) {
-    if (!event.deltaY || event.ctrlKey) return;
+  function focusQuick(event: KeyboardEvent) {
+    const button = event.currentTarget as HTMLButtonElement;
+    const next = event.key === "ArrowLeft" || event.key === "ArrowUp" ? button.previousElementSibling
+      : event.key === "ArrowRight" || event.key === "ArrowDown" ? button.nextElementSibling : null;
+    if (!(next instanceof HTMLButtonElement)) return;
     event.preventDefault();
-    event.stopPropagation();
-    if (performance.now() < quickWheelUntil) return;
-    quickWheelUntil = performance.now() + 85;
-    moveQuick(event.deltaY < 0 ? 1 : -1);
+    next.focus({ preventScroll: true });
+    next.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function hideQuick() {
-    clearTimeout(quickHideTimer);
+    if (!quickTarget || quickHideTimer !== undefined) return;
     quickHideTimer = setTimeout(clearQuick, 160);
   }
 
   function hoverMessage(e: PointerEvent) {
     if (e.pointerType !== "mouse" || IS_MOBILE || e.buttons || selecting || menu.open || !nearReactions.length) return;
+    if (performance.now() < fastUntil || document.documentElement.classList.contains("autoscrolling")) return;
     const target = e.target as Element;
+    if (target.closest(".quick-react")) return;
     const bubble = target.closest<HTMLElement>(".bubble, .circle-wrap, .sticker-wrap");
     const id = bubble?.closest<HTMLElement>("[data-msg-id]")?.dataset.msgId;
     if (!bubble || !id || !messagesEl || !messagesEl.contains(bubble)) {
       if (quickTarget) hideQuick();
       return;
     }
-    clearTimeout(quickHideTimer);
+    cancelQuickHide();
     if (quickTarget?.row.id === id) return;
     const row = shownRows.find((message) => message.id === id);
     if (!row || row.kind.type === "system" || row.kind.type === "date_separator") { clearQuick(); return; }
 
     const rect = bubble.getBoundingClientRect();
     const room = messagesEl.getBoundingClientRect();
-    const width = 8 + Math.min(3, nearReactions.length) * 32;
+    const width = 8 + Math.min(QUICK_VISIBLE, nearReactions.length) * QUICK_CELL;
     const left = Math.max(room.left + 4, Math.min(rect.right - width, room.right - width - 4));
     const top = rect.top - 37 >= room.top ? rect.top - 37 : rect.bottom - 4;
-    quickIndex = 0;
-    quickWheelUntil = 0;
-    quickTarget = { row, left, top: Math.min(top, room.bottom - 38) };
+    quickTarget = {
+      row,
+      left: left - room.left,
+      top: Math.min(top, room.bottom - 38) - room.top + messagesEl.scrollTop,
+    };
   }
   $effect(() => {
     void $activeChat?.id;
@@ -3815,13 +4518,13 @@
   let reactionUnicode = $state<string[]>([]);
   let reactionPage = $state(100);
   $effect(() => {
-    if (reactAll && !reactionUnicode.length)
+    if (reactAll && reactTab === "__unicode__" && !reactionUnicode.length)
       void import("../emojiData").then((m) => { reactionUnicode = m.EMOJI_CATS.flatMap((cat) => cat[2].map((item) => item[0])); });
   });
   $effect(() => { void reactTab; reactionPage = 100; });
   $effect(() => { if (!menu.open) { reactAll = false; reactTab = ""; stopReactionPreview(); reactionHeld = false; } });
   let reactTokens = $derived(
-    !reactAll ? quickReactions($reactionPack.items)
+    !reactAll ? (allowedReactions?.slice(0, 8) ?? quickReactions($reactionPack.items))
       : reactTab === "__unicode__" ? reactionUnicode.slice(0, reactionPage)
       : reactTab ? ($emojiPacks.find((p) => p.name === reactTab)?.items.map((i) => i.token) ?? [])
       : allowedReactions ?? ($reactionPack.items.length ? $reactionPack.items.map((i) => i.token) : quickReactions()),
@@ -3960,7 +4663,7 @@
       if (!id || !messagesEl) return;
       await ensureShown(id);
       const el = messagesEl.querySelector(`[data-id="${id}"]`) as HTMLElement | null;
-      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+      el?.scrollIntoView({ behavior: compositedMotionMs(100) ? "smooth" : "instant", block: "center" });
       el?.classList.add("flash");
       setTimeout(() => el?.classList.remove("flash"), 1400);
     };
@@ -3972,7 +4675,7 @@
     if (!pinned || !messagesEl) return;
     await ensureShown(pinned.id);
     const el = messagesEl.querySelector(`[data-id="${pinned.id}"]`);
-    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    el?.scrollIntoView({ behavior: compositedMotionMs(100) ? "smooth" : "instant", block: "center" });
     // Show which one it was, like Telegram: a short glow on it.
     el?.classList.remove("flash");
     void (el as HTMLElement | null)?.offsetWidth;
@@ -4191,9 +4894,9 @@
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="rooms-veil" onclick={() => (roomsOpen = false)}></div>
       {/if}
-      <nav class="rooms" class:open={roomsOpen} aria-label={$t("Rooms")}>
-        <button class="rooms-head" onclick={() => openGroupPanel(activeGroup!.id)} title={$t("Group settings")}>
-          {#if $avatars[activeGroup.id]}<img src={$avatars[activeGroup.id]} alt="" />{:else}<span class="rh-ava" style:background={activeGroup.gradient}>{activeGroup.title.charAt(0).toUpperCase()}</span>{/if}
+      <nav class="rooms" class:open={roomsOpen} inert={!roomsOpen && !!roomOverlayNow} aria-label={$t("Rooms")}>
+        <button class="rooms-head" onclick={() => { roomsOpen = false; openChatInfo(); }} title={$t("Group settings")}>
+          {#if $avatars[activeGroup.id]}<ProfileMedia class="rh-ava" url={$avatars[activeGroup.id]} />{:else}<span class="rh-ava" style:background={activeGroup.gradient}>{activeGroup.title.charAt(0).toUpperCase()}</span>{/if}
           <span class="rh-name">{activeGroup.title}</span>
           <span class="rh-chev">⌄</span>
         </button>
@@ -4271,10 +4974,10 @@
         // The whole bar opens the chat / channel / profile info, except
         // the action buttons on the right and other real controls.
         const t = e.target as HTMLElement;
-        if (t.closest(".chat-actions, .back-btn, .verified-btn, .e2ee-btn, a")) return;
+        if (t.closest(".chat-actions, .hm-drop, .back-btn, .verified-btn, .e2ee-btn, a")) return;
         openChatInfo();
       }}
-      title={$activeChat.id === "__saved__" ? "" : isGroup ? "Info & settings" : "Profile & privacy"}
+      title={$t(isGroup || $activeChat.id.startsWith("__") ? "Info & settings" : "Profile & privacy")}
     >
       <button class="back-btn" onclick={() => backToList()} title={$t("Back")} aria-label={$t("Back to chats")}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
@@ -4283,19 +4986,19 @@
       {#if isGroup && activeGroup}
         <button class="avatar sz-40 avatar-btn" class:ava-grp={!$activeChat.channel} class:ava-chan={$activeChat.channel} style="--gradient: {$activeChat.gradient}" title="Group info & settings">
           {$activeChat.letter}
-          {#if $avatars[$activeChat.id]}<img class="ava-img" src={$avatars[$activeChat.id]} alt="" />{/if}
+          {#if $avatars[$activeChat.id]}<ProfileMedia class="ava-img" url={$avatars[$activeChat.id]} />{/if}
         </button>
       {:else}
-        <div class="avatar sz-40" class:online={chatOnline($activeChat, $peerPresence, $presenceNow)} style="--gradient: {$activeChat.gradient}">
+        <button type="button" class="avatar sz-40 avatar-btn" aria-label={$t("Info & settings")} class:online={chatOnline($activeChat, $peerPresence, $presenceNow)} style="--gradient: {$activeChat.gradient}">
           {$activeChat.letter}
-          {#if $avatars[$activeChat.id]}<img class="ava-img" src={$avatars[$activeChat.id]} alt="" />{/if}
-        </div>
+          {#if $avatars[$activeChat.id]}<ProfileMedia class="ava-img" url={$avatars[$activeChat.id]} />{/if}
+        </button>
       {/if}
       <div class="peer-info">
         <h1 class="peer-name">
           {#if isGroup && activeGroup}
             {#if activeRoom}
-              <button class="room-switch" onclick={(e) => { e.stopPropagation(); roomsOpen = !roomsOpen; }} oncontextmenu={(e) => { e.stopPropagation(); openRoomMenu(e, activeRoom!); }} title={activeRoom.topic ?? $t("Rooms")}>{activeRoom.emoji ?? "#"} {activeRoom.name}</button>
+              <button class="room-switch" aria-expanded={roomOverlayNow ? roomsOpen : undefined} onclick={(e) => { e.stopPropagation(); roomsOpen = !roomsOpen; }} oncontextmenu={(e) => { e.stopPropagation(); openRoomMenu(e, activeRoom!); }} title={activeRoom.topic ?? $t("Rooms")}>{activeRoom.emoji ?? "#"} {activeRoom.name}</button>
             {/if}
             <span class="group-name-btn" class:dim={!!activeRoom}>{$activeChat.name}</span>
           {:else}
@@ -4385,7 +5088,7 @@
       </div>
       </div>
       <div class="chat-actions">
-        {#if feedAllowed && $activeChat}
+        {#if feedAllowed && $activeChat && !phoneUI}
           <!-- Feed / chat view of a channel in one tap (exteraGram's "Feed"); phones, subscribers only. -->
           <button class="icon-btn" class:active={feedView} title={$t(feedView ? "Chat view" : "Feed view")} aria-pressed={feedView}
             onclick={() => $activeChat && setFeedView($activeChat.id, !feedView)}>
@@ -4397,8 +5100,8 @@
         {/if}
         {#if callChoices.length}
           <div class="ttl-wrap hdr-menu">
-            <button class="icon-btn call-btn" class:active={callMenu} class:live={callChoices.some((c) => c.on)} title={$t("Call")} aria-haspopup="menu" aria-expanded={callMenu}
-              onclick={() => { callMenu = !callMenu; toolsMenu = false; ttlMenu = false; }}>{@html icons.phone}<span class="hm-caret"></span></button>
+            <button class="icon-btn call-btn" class:active={callMenu} class:live={callChoices.some((c) => c.on)} title={$t("Call")} aria-label={$t("Call")} aria-haspopup="menu" aria-expanded={callMenu}
+              onclick={() => { callMenu = !callMenu; toolsMenu = false; ttlMenu = false; }}>{@html icons.phone}{#if !phoneUI}<span class="hm-caret"></span>{/if}</button>
             {#if callMenu && !phoneUI}
               <div class="ttl-pop hm-pop" role="menu" tabindex="-1">
                 {#each callChoices as c (c.id)}
@@ -4411,9 +5114,13 @@
         {#if toolItems.length}
           {@const cid = $activeChat.id}
           <div class="ttl-wrap hdr-menu">
-            <button class="icon-btn ttl-btn" class:active={toolsMenu || ttlMenu} class:on={chatTtl > 0} title={$t("Tools")} aria-haspopup="menu" aria-expanded={toolsMenu}
+            <button class="icon-btn ttl-btn" class:active={toolsMenu || ttlMenu} class:on={chatTtl > 0} title={$t(phoneUI ? "More" : "Tools")} aria-label={$t(phoneUI ? "More" : "Tools")} aria-haspopup="menu" aria-expanded={toolsMenu}
               onclick={() => { if (ttlMenu) { ttlMenu = false; return; } toolsMenu = !toolsMenu; callMenu = false; }}>
-              {@html IC.tools}
+              {#if phoneUI}
+                <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="12" cy="19" r="1.7"/></svg>
+              {:else}
+                {@html IC.tools}
+              {/if}
               {#if chatTtl}<span class="ttl-badge">{ttlShort(chatTtl)}</span>{/if}
             </button>
             {#if toolsMenu && !phoneUI}
@@ -4435,6 +5142,17 @@
           <button class="icon-btn" title={$t("Shared media & files")} onclick={toggleSharedMedia}>{@html icons.info}</button>
         {/if}
       </div>
+      {#if phoneUI && (callMenu || toolsMenu || ttlMenu)}
+        <div class="ttl-wrap hm-drop" role="menu" tabindex="-1" data-motion transition:fade={{ duration: compositedMotionMs(120) }}>
+          {#if ttlMenu}
+            <div class="hm-drop-ttl">{@render ttlPanel($activeChat.id)}</div>
+          {:else}
+            {#each callMenu ? callChoices : toolItems as it (it.id)}
+              <button class="hm-item" class:on={it.on} role="menuitem" onclick={() => { callMenu = false; toolsMenu = false; it.run(); }}><span class="hm-ic">{@html it.icon}</span><span class="hm-tx"><b>{it.label}</b>{#if it.sub}<small>{it.sub}</small>{/if}</span></button>
+            {/each}
+          {/if}
+        </div>
+      {/if}
     </header>
     {#if thread && !lockedNow}
       {@const th = thread}
@@ -4456,20 +5174,6 @@
         onAs={(gid) => { if ($activeChat) setSendAs($activeChat.id, gid); }}
       />
       {/key}
-    {/if}
-    {#if phoneUI && (callMenu || toolsMenu || ttlMenu)}
-      <!-- Phones: the header menus open under the header and push the room
-           tabs and the pinned message down (like the search bar), instead of
-           floating over them; they fold back up when closed. -->
-      <div class="ttl-wrap hm-drop" role="menu" tabindex="-1" transition:slide={{ duration: 170 }}>
-        {#if ttlMenu}
-          <div class="hm-drop-ttl">{@render ttlPanel($activeChat.id)}</div>
-        {:else}
-          {#each callMenu ? callChoices : toolItems as it (it.id)}
-            <button class="hm-item" class:on={it.on} role="menuitem" onclick={() => { callMenu = false; toolsMenu = false; it.run(); }}><span class="hm-ic">{@html it.icon}</span><span class="hm-tx"><b>{it.label}</b>{#if it.sub}<small>{it.sub}</small>{/if}</span></button>
-          {/each}
-        {/if}
-      </div>
     {/if}
     {#if phoneUI && rooms.length > 1 && activeGroup}
       <!-- Phones: every room of the server as tabs under the header (like
@@ -4516,7 +5220,7 @@
         <div class="sb-reacts" role="toolbar" aria-label={$t("Find by reaction")}>
           <span class="sb-rl">{$t("By reaction")}</span>
           {#each chatReactions as r (r.emoji)}
-            {@const ru = reactionUrl(r.emoji, $reactionPack.items)}
+            {@const ru = reactionUrl(r.emoji, $reactionPack.items, $emojiStyle)}
             <button class="sb-react" class:on={searchReact === r.emoji} title={parseReaction(r.emoji).emoji}
               onclick={() => { searchReact = searchReact === r.emoji ? "" : r.emoji; searchIdx = Math.max(0, searchHits.length - 1); void tick().then(scrollToHit); }}>
               {#if ru}<span class="sbr-media"><AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r.emoji).emoji} play="hover" /></span>{:else}{parseReaction(r.emoji).emoji}{/if}
@@ -4642,7 +5346,7 @@
 
 {#snippet chipRow(m: any, chips: ReturnType<typeof reactionChips>)}
   {#each chips as chip (chip.emoji)}
-                      {@const ru = reactionUrl(chip.emoji, $reactionPack.items)}
+                      {@const ru = reactionUrl(chip.emoji, $reactionPack.items, $emojiStyle)}
                       {@const src = reactionSource(chip.emoji)}
                       <button class="reaction-chip" class:mine={chip.mine} onclick={() => toggleChipReaction(m, chip.emoji)} oncontextmenu={(e) => reactionInfo(e, chip.emoji)} title={src ? tr("From “{title}” — right-click for the pack", { title: src.title }) : parseReaction(chip.emoji).emoji} in:scaleIn={{ start: 0.3, duration: motionMs(280), easing: backOut }}>
                         {#if ru}<span class="rc-media"><AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(chip.emoji).emoji} play="auto" /></span>{:else}{parseReaction(chip.emoji).emoji}{/if}{#if chip.count > 1}{#key chip.count}<span class="rc-count" in:scaleIn={{ start: 0.5, duration: motionMs(220), easing: backOut }}>{chip.count}</span>{/key}{/if}
@@ -4665,7 +5369,7 @@
       class:selecting
       class:dragging
       bind:this={messagesEl}
-      onscroll={() => { onMessagesScroll(); if (quickTarget) clearQuick(); }}
+      onscroll={(event) => { if (event.target === event.currentTarget) { onMessagesScroll(); if (quickTarget) clearQuick(); } }}
       onpointerover={hoverMessage}
       onpointerleave={hideQuick}
       onpointermove={onMessagesPointerMove}
@@ -4721,17 +5425,19 @@
                 {#if selected.has(m.id)}{@html icons.check}{/if}
               </span>
             {/if}
-            {#if sa}
-              <!-- Sent as a group / channel (checked, sendAs.ts): its face, not the person's. -->
-              <div class="avatar sz-34 msg-avatar" style="--gradient: {$groupMap[sa.gid]?.gradient ?? chatGradient(sa.gid)}">
-                {(sa.title || "?").charAt(0).toUpperCase()}
-                {#if $avatars[sa.gid]}<img class="ava-img" src={$avatars[sa.gid]} alt="" loading="lazy" />{/if}
+            {#if isGroup && !isChannel && !m.outgoing}
+              {#if sa}
+                <!-- Sent as a group / channel (checked, sendAs.ts): its face, not the person's. -->
+                <div class="avatar sz-34 msg-avatar" style="--gradient: {$groupMap[sa.gid]?.gradient ?? chatGradient(sa.gid)}">
+                  {(sa.title || "?").charAt(0).toUpperCase()}
+                  {#if $avatars[sa.gid]}<img class="ava-img" src={$avatars[sa.gid]} alt="" loading="lazy" />{/if}
+                </div>
+              {:else}
+              <div class="avatar sz-34 msg-avatar" style="--gradient: {chatGradient(m.from)}">
+                {firstLetter(m.from)}
+                {#if $avatars[avatarKey(m.from)]}<img class="ava-img" src={$avatars[avatarKey(m.from)]} alt="" loading="lazy" />{/if}
               </div>
-            {:else}
-            <div class="avatar sz-34 msg-avatar" style="--gradient: {chatGradient(m.from)}">
-              {firstLetter(m.from)}
-              {#if $avatars[avatarKey(m.from)]}<img class="ava-img" src={$avatars[avatarKey(m.from)]} alt="" loading="lazy" />{/if}
-            </div>
+              {/if}
             {/if}
             <div class="msg-col" class:post={isGroup && commentsAllowed && activeGroup?.kind === "channel"}>
               <!-- A chat of two: whose message it is goes without saying (Telegram) — no name, no avatar. -->
@@ -4776,7 +5482,7 @@
                       <span class="once-ic">{#if seen}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5 9-10"/></svg>{:else}<b>1</b>{/if}</span>
                       <span class="once-tx">
                         <b>{$t(vid ? "Video" : "Photo")}</b>
-                        <small>{seen ? $t("Opened") : m.outgoing ? $t("View once") : $t("View once — tap to open")}</small>
+                        <small>{seen ? $t("Opened") : content.view_seconds ? $t("{n} s", { n: content.view_seconds }) : m.outgoing ? $t("View once") : $t("View once — tap to open")}</small>
                       </span>
                     </button>
                     {#if content.caption}<div class="once-cap">{content.caption}</div>{/if}
@@ -4809,7 +5515,8 @@
                     </span>
                   </div>
                 {:else if m.album}
-                  <div class="bubble media-bubble album" class:a2={m.album.length === 2} class:a3={m.album.length >= 3}>
+                  {@const caption = albumCaption(m.album[0])}
+                  <div class="bubble media-bubble album" class:a2={m.album.length === 2} class:a3={m.album.length === 3 || m.album.length >= 5}>
                     {#each m.album as a (a.id)}
                       {#if a.kind.type === "file"}
                         {@const ac = a.kind.content}
@@ -4823,11 +5530,17 @@
                             {#if $nsfwOf(ac.saved_at) === "explicit"}<span class="m18"><b>18+</b></span>{/if}
                           </button>
                         {:else}
-                          <button class="media-img-btn alb-cell" onclick={() => openInGallery(ac.saved_at)} title={$t("Open")}><img class="media-img" src={au} alt={ac.name} onerror={() => failedPhotos.add(key)} /></button>
+                          <button class="media-img-btn alb-cell" data-album-id={a.id} onclick={() => openInGallery(ac.saved_at)} title={$t("Open")}><img class="media-img" src={au} alt={ac.name} onerror={() => failedPhotos.add(key)} /></button>
                         {/if}
                       {/if}
                     {/each}
-                    <span class="photo-meta">{m.time}{@render statusTick(m.outgoing, m.id, m)}</span>
+                    {#if caption}
+                      <div class="media-caption"><Markup src={caption} resolveEmoji={(k) => emojiMap[k]} compact />
+                        <span class="bubble-meta inline-meta">{m.time}{@render statusTick(m.outgoing, m.id, m)}</span>
+                      </div>
+                    {:else}
+                      <span class="photo-meta">{m.time}{@render statusTick(m.outgoing, m.id, m)}</span>
+                    {/if}
                   </div>
                 {:else if rk === "gif" || rk === "image"}
                   {@const key = photoKey(m.id, url)}
@@ -4884,7 +5597,7 @@
                   <div class="circle-wrap">
                     {#if url}
                       <!-- svelte-ignore a11y_media_has_caption -->
-                      <video class="circle-vid" use:streamSrc={url} loop playsinline autoplay={$power.videos} muted
+                      <video class="circle-vid" use:observeCircle={url} loop playsinline preload="metadata" muted
                         onclick={(e) => circleTap(e.currentTarget as HTMLVideoElement)}
                         onended={(e) => circleDone(e.currentTarget as HTMLVideoElement)}
                         title={$t("Tap: play with sound / pause")}></video>
@@ -4934,6 +5647,8 @@
                         onRetry={() => { if ($activeChat) void streamFallback($activeChat.id, m.id); }} />
                     {:else if url}
                       <MediaPlayer src={url} kind="video" name={content.name} size={content.size} onExpand={() => openInGallery(content.saved_at)} />
+                    {:else if loadingInlineMedia.has(m.id)}
+                      <div class="media-placeholder" role="status" style="aspect-ratio:16/9">{$t("Downloading…")}</div>
                     {:else if content.chunk && !m.outgoing && $activeChat}
                       {@const cid = $activeChat.id}
                       <button class="media-placeholder stream-play" style="aspect-ratio: 16/9;" onclick={() => { streamTapped = [...streamTapped, m.id]; void startStream(cid, m.id); }} title={$t("Play")}>
@@ -5217,32 +5932,31 @@
           </div>
         {/if}
       {/each}
-    </div>
-    </div>
 
     {#if quickTarget && !menu.open && nearReactions.length}
       {@const target = quickTarget}
+      {@const playback = calm() ? "never" : "hover"}
       <div class="quick-react" role="group" aria-label={$t("Reactions")}
         style:left="{target.left}px" style:top="{target.top}px"
-        onwheel={wheelQuick}
-        onpointerenter={() => clearTimeout(quickHideTimer)} onpointerleave={hideQuick}
-        onfocusin={() => clearTimeout(quickHideTimer)} onfocusout={(event) => {
+        onpointerenter={cancelQuickHide} onpointerleave={hideQuick}
+        onfocusin={cancelQuickHide} onfocusout={(event) => {
           if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) hideQuick();
         }}>
-        {#each nearReactions.slice(quickIndex, quickIndex + 3) as reaction, index (index)}
-          {@const emoji = parseReaction(reaction).emoji}
-          <button aria-label={$t("React with {emoji}", { emoji })} title={emoji}
-            onkeydown={(event) => {
-              if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-              event.preventDefault();
-              moveQuick(event.key === "ArrowUp" ? 1 : -1);
-            }}
-            onclick={() => { reactTo(target.row, reaction); clearQuick(); }}>
-            {#key reaction}<EmojiArt token={reaction} play="hover" />{/key}
-          </button>
-        {/each}
+        {#key target.row.id}
+          <div class="quick-reaction-scroll" style:width="{Math.min(QUICK_VISIBLE, nearReactions.length) * QUICK_CELL}px" use:scrollQuick>
+            {#each nearReactions as reaction (reaction)}
+              {@const emoji = parseReaction(reaction).emoji}
+              <button aria-label={$t("React with {emoji}", { emoji })} title={emoji} onkeydown={focusQuick}
+                onclick={() => { reactTo(target.row, reaction); clearQuick(); }}>
+                <EmojiArt token={reaction} play={playback} />
+              </button>
+            {/each}
+          </div>
+        {/key}
       </div>
     {/if}
+    </div>
+    </div>
 
     {#if scrolledUp}
       <button class="jump-btn" style:bottom="{jumpBottom}px" onclick={jumpToBottom} title={$t("Jump to latest")} aria-label={$t("Scroll to bottom")}>
@@ -5254,6 +5968,7 @@
 
     {#if menu.open && menu.row}
       {@const row = menu.row}
+      {@const mediaRow = menu.media ?? row}
       {@const canFwd = !protectedChat && !(row.kind.type === "file" && renderKind(row.kind.content) === "once")}
       {@const canCopy = textOf(row) != null && !protectedChat}
       {@const canDel = row.outgoing || !isGroup || can(activeGroup, myUsername, "delete_messages")}
@@ -5275,31 +5990,33 @@
               {#each $emojiPacks.filter((p, i, all) => all.findIndex((q) => q.name === p.name) === i) as p (p.name)}<button class:on={reactTab === p.name} onclick={() => (reactTab = p.name)} title={p.title}>{p.title}</button>{/each}
             </div>
           {/if}
+          {#key reactAll ? reactTab : null}
           <div class="ctx-reaction-scroll" class:expanded={reactAll} use:wheelSideways
             onscroll={(e) => {
               const el = e.currentTarget;
-              if (reactTab === "__unicode__" && el.scrollTop + el.clientHeight >= el.scrollHeight - 100)
+              if (reactAll && reactTab === "__unicode__" && el.scrollTop + el.clientHeight >= el.scrollHeight - 100)
                 reactionPage = Math.min(reactionPage + 100, reactionUnicode.length);
             }}>
           {#if favEmoji && !reactAll && $activeChat?.id !== "__saved__"}
             <button class="ctx-emoji fav" onclick={() => reactTo(row, favEmoji)} title={$t("Save to Saved Messages (only you see this mark)")}>{favEmoji}</button>
           {/if}
           {#each [...new Set(filterReactions(reactTokens))].filter((r) => r !== favEmoji) as r (r)}
-            {@const ru = reactionUrl(r, $reactionPack.items)}
+            {@const ru = reactionUrl(r, $reactionPack.items, $emojiStyle)}
             <button class="ctx-emoji" class:pack={!!ru} onclick={() => chooseReaction(row, r)}
               onpointerdown={(e) => startReactionPreview(e, r)} onpointermove={moveReactionPreview}
               onpointerup={stopReactionPreview} onpointercancel={stopReactionPreview} onpointerleave={stopReactionPreview}
               title={`React ${parseReaction(r).emoji}`}>
-              {#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play={reactAll ? "hover" : "auto"} />{:else}{r}{/if}
+              {#if ru}<AnimatedMedia emoji lazy src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="hover" />{:else}{r}{/if}
             </button>
           {/each}
           </div>
+          {/key}
           {#if allowedReactions === null || (allowedReactions?.length ?? 0) > 8}
             <button class="ctx-emoji more" onclick={() => (reactAll = !reactAll)} aria-label={$t(reactAll ? "Fewer" : "All reactions")} title={$t(reactAll ? "Fewer" : "All reactions")}>{reactAll ? "−" : "+"}</button>
           {/if}
         </div>
         {#if reactionPreview}
-          {@const media = reactionUrl(reactionPreview.token, $reactionPack.items)}
+          {@const media = reactionUrl(reactionPreview.token, $reactionPack.items, $emojiStyle)}
           <div class="reaction-preview" style:left={`${reactionPreview.x}px`} style:top={`${reactionPreview.y}px`} aria-hidden="true">
             {#if media}<AnimatedMedia src={media.url} mime={media.mime} alt="" play="auto" />{:else}{parseReaction(reactionPreview.token).emoji}{/if}
           </div>
@@ -5328,12 +6045,15 @@
         {#if textOf(row) != null && /\[ce:[^\]]+\]/.test(textOf(row) ?? "")}
           {@render item(icons.smile, $t("Add these emoji to my collection"), () => saveEmojiFromRow(row))}
         {/if}
-        {#if !protectedChat && row.kind.type === "file" && row.kind.content.saved_at && renderKind(row.kind.content) !== "once"}
-          {@const fc = row.kind.content}
+        {#if !protectedChat && mediaRow.kind.type === "file" && mediaRow.kind.content.saved_at && renderKind(mediaRow.kind.content) !== "once"}
+          {@const fc = mediaRow.kind.content}
+          {#if renderKind(fc) === "image"}
+            {@render item(icons.copy, $t("Copy image"), () => void copyPhoto(fc.saved_at!))}
+          {/if}
           {@render item(icons.download, $t("Save as…"), () => { closeMenu(); void saveFileAs(fc.saved_at, fc.name); })}
         {/if}
-        {#if DESKTOP_APP && !protectedChat && row.kind.type === "file" && row.kind.content.saved_at && renderKind(row.kind.content) !== "once"}
-          {@const bp = row.kind.content.saved_at}
+        {#if DESKTOP_APP && !protectedChat && mediaRow.kind.type === "file" && mediaRow.kind.content.saved_at && renderKind(mediaRow.kind.content) !== "once"}
+          {@const bp = mediaRow.kind.content.saved_at}
           {@render item(icons.bluetooth, $t("Send via Bluetooth"), () => { closeMenu(); btSheet.set([bp]); })}
         {/if}
         {#if $processing.translation && !protectedChat && textOf(row)}
@@ -5419,11 +6139,12 @@
             <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
           {/if}
         </button>
+        <button class="rec-review" onclick={stopToText} title={$t("Turn into text")} aria-label={$t("Turn into text")}>Tₜ</button>
         <button class="rec-review" onclick={stopToReview} title={$t("Stop to listen or turn into text")} aria-label={$t("Stop to listen or turn into text")}>
           <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
         </button>
-        <button class="rec-send" onclick={toggleRecord} title="Stop &amp; send">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+        <button class="rec-send" onclick={toggleRecord} title={$t("Send voice message")} aria-label={$t("Send voice message")}>
+          {@html icons.send}
         </button>
       </div>
     {/if}
@@ -5438,15 +6159,15 @@
           <button class="vd-tt" onclick={draftToText} disabled={draftBusy} title={$t("Turn into text")}>
             {#if draftBusy}<span class="vd-spin"></span>{#if $sttProgress != null}<span class="vd-pct">{Math.round($sttProgress * 100)}%</span>{/if}{:else}{$t("To text")}{/if}
           </button>
-          <button class="rec-send" onclick={sendDraftVoice} title={$t("Send voice message")}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+          <button class="rec-send" onclick={sendDraftVoice} disabled={draftBusy} title={$t("Send voice message")}>
+            {@html icons.send}
           </button>
         {:else}
           <textarea class="vd-text" bind:value={draftText} rows="3" placeholder={$t("No speech recognized.")}></textarea>
           <div class="vd-acts">
             <button class="vd-back" onclick={() => (draftText = null)} title={$t("Back to the voice message")}>{$t("Voice")}</button>
             <button class="rec-send" onclick={sendDraftText} disabled={!draftText.trim()} title={$t("Send as text")}>
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+              {@html icons.send}
             </button>
           </div>
         {/if}
@@ -5524,11 +6245,11 @@
         </button>
       {/if}
       {#if isGroup && liveChat && asChoices.length && $activeChat}
-        {@const photo = asPicked ? $avatars[asPicked.id] : $myProfile.avatar_url}
+        {@const photo = asPicked ? $avatars[asPicked.id] : $ownAvatar}
         {@const initial = (asPicked?.title || $myProfile.display_name || myUsername || "?").charAt(0).toUpperCase()}
         <button class="as-btn" onclick={() => openIdentity($activeChat!.id)} title={$t("Send message as…")}
           aria-label={$t("Send message as…")} aria-haspopup="dialog" style:--gradient={asPicked?.gradient}>
-          {#if photo}<img src={photo} alt="" />{:else}{initial}{/if}
+          {#if photo}<ProfileMedia url={photo} />{:else}{initial}{/if}
         </button>
       {/if}
       {#if botMenu}
@@ -5544,7 +6265,7 @@
       {/if}
       <!-- Attach popup (Media / Article / Poll) -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="attach-wrap" onmousedown={(e) => e.stopPropagation()}>
+      <div class="attach-wrap" onpointerenter={(e) => { if (e.pointerType === "mouse" && liveChat) attachHover(true); }} onpointerleave={() => attachHover(false)} onmousedown={(e) => e.stopPropagation()}>
         {#if attachMenuOpen}
           {#if phoneUI}
             <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
@@ -5562,11 +6283,15 @@
                   <button class="ap-close" onclick={closeSheet} aria-label={$t("Close")}>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
                   </button>
-                  <button class="ap-album" class:open={albumMenu} disabled={albums.length < 2} onclick={() => (albumMenu = !albumMenu)}>
+                  {#if attachmentMedia}
+                  <button class="ap-album" class:open={albumMenu} disabled={gallery.state !== "ok"} onclick={toggleAlbums}>
                     <span>{albumName(album)}</span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
                   </button>
                   {#if gallerySel.length}<span class="ap-count">{$t("{n} selected", { n: gallerySel.length })}</span>{/if}
+                  {:else}
+                    <span class="ap-section-title">{attachSectionLabel(attachSection)}</span>
+                  {/if}
                 </div>
               </div>
               {#if albumMenu}
@@ -5582,8 +6307,9 @@
                   {/each}
                 </div>
               {/if}
-              {#if !(IS_MOBILE && $attachDock)}<div class="ap-inline">{@render attachActions()}</div>{/if}
-              <div class="ap-gallery" onscroll={(e) => { if (!sheetFull && !sheetDrag && (e.currentTarget as HTMLElement).scrollTop > 24) sheetFull = true; }}>
+              {#if attachmentMedia}
+              <!-- svelte-ignore a11y_no_static_element_interactions -->
+              <div class="ap-gallery" bind:this={galleryEl} ontouchstart={gallerySwipeStart} ontouchend={gallerySwipeEnd} ontouchcancel={() => (galleryStart = null)}>
                 <button class="ap-tile ap-pick ap-cam" class:live={!!camPeek} onclick={() => void shoot()}>
                   {#if camPeek}<video class="ap-cam-live" muted playsinline use:camVideo={camPeek}></video>{/if}
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 7h-3l-2-3H9L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2z"/><circle cx="12" cy="13" r="3.6"/></svg>
@@ -5594,42 +6320,144 @@
                   <span>{$t("Gallery")}</span>
                 </button>
                 {#if gallery.state === "denied"}
-                  <button class="ap-tile ap-allow" onclick={galleryAsk}><span>{$t("Allow access to photos")}</span></button>
+                  <button class="ap-tile ap-allow" disabled={galleryBusy} onclick={galleryAsk}><span>{$t("Allow access to photos")}</span></button>
+                {:else if galleryBusy && !gallery.items.length}
+                  <p class="ap-gallery-note" role="status">{$t("Loading…")}</p>
+                {:else if !gallery.items.length && gallery.state === "ok"}
+                  <p class="ap-gallery-note">{$t("No photos or videos here")}</p>
+                {/if}
+                {#if gallery.items.length}
+                  <p class="ap-gallery-note">{$t("Tap a photo to preview. Tap its circle to select.")}</p>
                 {/if}
                 {#each gallery.items as g, gi (g.uri)}
                   {@const n = gallerySel.indexOf(g.uri)}
-                  <!-- Telegram: the photo opens big, the circle selects it. -->
-                  <div class="ap-tile" class:on={n >= 0} role="button" tabindex="0"
-                    onclick={() => galleryPeek(gi)} onkeydown={(e) => { if (e.key === "Enter") galleryPeek(gi); }}>
-                    {#if g.thumb}<img src={g.thumb} alt="" loading="lazy" decoding="async" />{/if}
-                    {#if g.video}<span class="ap-dur">{fmtDur(g.duration)}</span>{/if}
-                    <!-- A finger-sized zone around the circle; the tap counts on release unless
-                         the finger really scrolled (a slight move made Android drop the click). -->
-                    <button class="ap-check-hit" aria-label={$t("Select")}
-                      onpointerdown={(e) => { e.stopPropagation(); checkDown = { x: e.clientX, y: e.clientY, uri: g.uri }; }}
-                      onpointerup={(e) => { e.stopPropagation(); if (checkDown?.uri === g.uri && Math.hypot(e.clientX - checkDown.x, e.clientY - checkDown.y) < 14) { checkFired = true; galleryToggle(g.uri); } checkDown = null; }}
-                      onclick={(e) => { e.stopPropagation(); if (checkFired) { checkFired = false; return; } galleryToggle(g.uri); }}>
-                      <span class="ap-check">{n >= 0 ? n + 1 : ""}</span>
+                  <div class="ap-tile" class:on={n >= 0}>
+                    <button type="button" class="ap-preview-tile" aria-label={$t(g.video ? "Preview video" : "Preview photo")}
+                      onclick={() => galleryPeek(gi)}>
+                      {#if g.thumb}<img src={g.thumb} alt="" loading={gi < firstPage ? "eager" : "lazy"} decoding="async" />{/if}
+                      {#if g.video}<span class="ap-dur">{fmtDur(g.duration)}</span>{/if}
+                    </button>
+                    <button type="button" class="ap-check-hit" aria-label={$t(g.video ? "Select video" : "Select photo")}
+                      aria-pressed={n >= 0} onclick={() => galleryToggle(g.uri)}>
+                      {@render selectionMark(n)}
                     </button>
                   </div>
                 {/each}
+                {#if gallery.state === "ok" && galleryMore && !galleryBusy}
+                  <div use:morePhotos aria-hidden="true" style="height:1px;grid-column:1/-1"></div>
+                {/if}
+              </div>
+              {:else if attachSection === "file"}
+                <div class="ap-section">
+                  {#if androidFiles}
+                    <button class="ap-section-action" disabled={pickingStorage} onclick={() => browseAttachmentStorage("primary")}>
+                      {@render attachIcon("file")}{$t("Internal storage")}
+                    </button>
+                    {#each attachmentVolumes.filter((volume) => !volume.primary) as volume (volume.id)}
+                      <button class="ap-file-row" disabled={pickingStorage} onclick={() => browseAttachmentStorage(volume.id)}>
+                        {@render attachIcon("file")}<span>{volume.label}</span>
+                      </button>
+                    {/each}
+                  {/if}
+                  <button class="ap-file-row" disabled={pickingStorage} onclick={() => browseAttachmentStorage()}>
+                    {@html icons.attach}{$t("Browse device files")}
+                  </button>
+                  {#if recentAttachFiles.length}
+                    <div class="ap-editor">
+                      <label>{$t("Files from this chat")}<input type="search" bind:value={attachmentFileQuery} placeholder={$t("Search")} /></label>
+                    </div>
+                    {#each filteredAttachFiles as file (file.path)}
+                      <button class="ap-file-row" onclick={() => pickRecentFile(file.path)}>{@render attachIcon("document")}<span>{file.name}</span></button>
+                    {:else}
+                      <p>{$t("Nothing found")}</p>
+                    {/each}
+                  {/if}
+                </div>
+              {:else if attachSection === "poll"}
+                <div class="ap-section ap-poll">
+                  {#if canSendKind(activeGroup, myUsername, "poll")}
+                    <PollComposer inline onclose={closeSheet} />
+                  {:else}
+                    <p>{$t("Only admins can create polls here")}</p>
+                  {/if}
+                </div>
+              {:else if (attachSection === "event" || attachSection === "checklist") && $activeChat}
+                <div class="ap-section ap-poll">
+                  {#key attachSection}
+                    <PlannerComposer embedded={{ kind: attachSection === "event" ? "event" : "tasks", chat: $activeChat.id }} onclose={closeSheet} />
+                  {/key}
+                </div>
+              {:else if attachSection === "sealed" && $activeChat}
+                <div class="ap-section ap-poll"><CapsuleComposer embeddedPeer={$activeChat.id} onclose={closeSheet} /></div>
+              {:else if attachSection === "article" && $activeChat}
+                <div class="ap-section ap-poll">
+                  <button class="ap-section-action" onclick={expandArticle}>{$t("Open full editor")}</button>
+                  {#await import("./ArticleComposer.svelte") then { default: ArticleEditor }}
+                    <ArticleEditor embedded={{ peerId: $activeChat.id }} onclose={closeSheet} />
+                  {:catch}
+                    <button class="ap-section-action" onclick={() => runAttach("article")}>{$t("Write an article")}</button>
+                  {/await}
+                </div>
+              {:else if attachSection === "document" || attachSection === "board"}
+                {@const kind = attachSection}
+                <div class="ap-section">
+                  <form class="ap-editor" onsubmit={(e) => { e.preventDefault(); void sendWorkspaceAttachment(kind); }}>
+                    {#if kind === "document"}
+                      <label>{$t("Title")}<input bind:value={documentDraft.title} required maxlength={120} /></label>
+                      <label>{$t("Document")}<textarea bind:value={documentDraft.body} rows={8} maxlength={20000}></textarea></label>
+                    {:else}
+                      <label>{$t("Title")}<input bind:value={boardDraft.title} required maxlength={120} /></label>
+                      {#each ["To do", "Doing", "Done"] as placeholder, i (i)}
+                        <label>{$t("Column {n}", { n: i + 1 })}<input bind:value={boardDraft.columns[i]} placeholder={$t(placeholder)} maxlength={60} /></label>
+                      {/each}
+                      <label>{$t("One card per line")}<textarea bind:value={boardDraft.cards} rows={4}></textarea></label>
+                    {/if}
+                    <button type="submit" class="ap-section-action" disabled={attachmentSending}>{$t("Send")}</button>
+                  </form>
+                </div>
+              {:else if attachSection === "music"}
+                <div class="ap-section">
+                  <button class="ap-section-action" disabled={pickingStorage} onclick={() => browseAttachmentStorage("", true)}>
+                    {@render attachIcon("music")}{$t("Audio files on this device")}
+                  </button>
+                  {#if $musicOn}
+                    <button class="ap-file-row" onclick={() => runAttach("music")}>{$t("Open music library")}</button>
+                    <form class="ap-editor" onsubmit={(e) => { e.preventDefault(); void findAttachmentMusic(); }}>
+                    <label>{$t("Search music")}<input type="search" bind:value={attachmentMusicQuery} required /></label>
+                    {#if $musicSources.length > 1}
+                      <label>{$t("Source")}<Select label={$t("Source")} bind:value={attachmentMusicSource} options={$musicSources.map(source => ({value:source,label:$t(source === "own" ? "Your library" : "Server")}))} /></label>
+                    {/if}
+                    <button type="submit" class="ap-section-action" disabled={attachmentMusicBusy || !$musicSources.length}>{$t("Search")}</button>
+                  </form>
+                  {#if attachmentMusicSearched && !attachmentSongs.length}<p>{$t("Nothing found")}</p>{/if}
+                  {#each attachmentSongs as song (song.src + ":" + song.id + ":" + (song.nd ?? ""))}
+                    <button class="ap-file-row" disabled={attachmentSending} onclick={() => sendAttachmentMusic(song)}>
+                      {@render attachIcon("music")}<span>{song.title}{song.artist ? ` · ${song.artist}` : ""}</span>
+                    </button>
+                  {/each}
+                  {/if}
+                </div>
+              {:else}
+                <div class="ap-section">
+                  <button class="ap-section-action" onclick={() => openAttachSection(attachSection)}>{$t("Open")} · {attachSectionLabel(attachSection)}</button>
+                </div>
+              {/if}
+              <div class="ap-bottom">
+                {#if attachmentMedia && gallerySel.length}{@render galBar()}{/if}
+                <div class="ap-dock" class:floating={IS_MOBILE && $attachDock}>{@render attachActions()}</div>
               </div>
             {:else}
               {@render attachActions()}
             {/if}
           </div>
-          {#if phoneUI && IS_MOBILE && $attachDock}
-            <!-- Phones: the actions as a floating tab bar, the send button above it. -->
-            <div class="ap-dock" class:closing={sheetClosing} class:low={sheetAbove && !sheetFull} class:dragging={!!sheetDrag} style:--dy={`${sheetDy}px`} style:--cmp-h="{cmpH}px">{@render attachActions()}</div>
-          {/if}
-          {#if phoneUI && gallerySel.length}{@render galBar()}{/if}
         {/if}
         {#snippet galBar()}
           <!-- Picked in the gallery: a caption and the send button, like Telegram. -->
-          <div class="ap-capbar" class:closing={sheetClosing} class:docked={IS_MOBILE && $attachDock}>
-            <input class="ap-cap" placeholder={$t("Add a caption…")} bind:value={galCap} onkeydown={(e) => { if (e.key === "Enter") { e.preventDefault(); void gallerySend(); } }} />
-            <button class="ap-go" onclick={gallerySend} aria-label={$t("Send {n}", { n: gallerySel.length })} title={$t("Send {n}", { n: gallerySel.length })}>
-              {@html icons.send}<span class="ap-go-n">{gallerySel.length}</span>
+          <div class="ap-capbar">
+            <input class="ap-cap" placeholder={$t("Add a caption…")} bind:value={galCap}
+              onkeydown={e => { if (!IS_MOBILE && e.key === "Enter" && !e.isComposing) { e.preventDefault(); void reviewGallery(); } }} />
+            <button class="ap-go" disabled={reviewing} onclick={reviewGallery}>
+              {$t("Next")} <span class="ap-go-n">{gallerySel.length}</span>
             </button>
           </div>
         {/snippet}
@@ -5654,29 +6482,31 @@
             {@const avail = ATTACH_ITEMS.filter((it) => attachAvailable(it.id) && !$attachHidden.includes(it.id))}
             {@const front = $attachFront.map((id) => avail.find((it) => it.id === id)).filter((it) => !!it)}
             {@const rest = avail.filter((it) => !$attachFront.includes(it.id))}
-            <div class="ap-items">
+            <div class="ap-items" data-hscroll={phoneUI ? "" : undefined} use:attachCarousel>
+            {#each (phoneUI ? [-1, 0, 1] : [0]) as copy (copy)}
             {#each (attachMore ? [...front, ...rest] : front) as it (it.id)}
-              <button class="ap-item" onclick={() => runAttach(it.id)}>{@render attachIcon(it.id)}<span>{$t(it.label)}</span></button>
+              <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item" data-section={it.id} style:--ap-color={phoneUI ? $settings.customColors?.[attachColorKey(it.id)] : undefined} onclick={(e) => phoneUI ? attachTab(e, it.id) : runAttach(it.id)}>{@render attachIcon(it.id)}<span>{$t(it.label)}</span></button>
             {/each}
             {#each $attachBots as b (b.bot)}
                 <!-- A bot's mini app (added from its chat), like Telegram's attachment-menu bots. -->
-                <button class="ap-item ap-bot" title={"@" + b.bot} onclick={() => { attachMenuOpen = false; openMiniApp({ bot: b.bot, url: b.url, from: "menu" }); }}>
+                <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item ap-bot" data-section={`bot:${b.bot}`} title={"@" + b.bot} onclick={(e) => phoneUI ? attachTab(e, `bot:${b.bot}`) : openAttachSection(`bot:${b.bot}`)}>
                   <span class="ap-bot-ava" style:background-image={$avatars[b.bot] ? `url("${$avatars[b.bot]}")` : undefined}>{$avatars[b.bot] ? "" : (b.title || b.bot).charAt(0).toUpperCase()}</span>
                   <span>{b.title || b.bot}</span>
                 </button>
             {/each}
             {#each $pluginButtons as pb (pb.plugin + ":" + pb.id)}
                 <!-- A plugin's own item (aqua.button, lib/plugins.ts). -->
-                <button class="ap-item" title={"🧩 " + pb.plugin} onclick={() => { attachMenuOpen = false; if ($activeChat) pressPluginButton(pb, $activeChat.id); }}>
+                <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item" data-section={`plugin:${pb.plugin}:${pb.id}`} title={"🧩 " + pb.plugin} onclick={(e) => phoneUI ? attachTab(e, `plugin:${pb.plugin}:${pb.id}`) : openAttachSection(`plugin:${pb.plugin}:${pb.id}`)}>
                   <span class="ap-emoji">{pb.icon}</span><span>{pb.label}</span>
                 </button>
             {/each}
             {#if rest.length && !attachMore}
-              <button class="ap-item more" onclick={() => (attachMore = true)}>
+              <button tabindex={copy === 0 ? undefined : -1} aria-hidden={copy === 0 ? undefined : true} class="ap-item more" onclick={() => (attachMore = true)}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/></svg>
                 <span>{$t("More")} · {rest.length}</span>
               </button>
             {/if}
+            {/each}
             </div>
         {/snippet}
         <button
@@ -5685,7 +6515,7 @@
           class:disabled={!liveChat}
           class:open={attachMenuOpen}
           title={$t(liveChat ? "Attach — media, article, poll" : "Start a real chat first")}
-          onclick={() => liveChat && (attachMenuOpen = !attachMenuOpen)}
+          onclick={() => liveChat && toggleAttachmentSheet()}
         >{@html icons.attach}</button>
       </div>
       <div class="input-wrap">
@@ -5779,15 +6609,29 @@
     </div>
     {/if}
   {/if}
+  {#snippet selectionMark(index: number)}
+          <span class="ap-check" class:chosen={index >= 0} aria-hidden="true">
+            {#if index >= 0}
+              {#if gallerySel.length === 1}{@html icons.check}{:else}{index + 1}{/if}
+            {/if}
+          </span>
+        {/snippet}
   {#if pickedPreview}
     {@const preview = pickedPreview}
-    <div class="picked-preview" data-own-back role="dialog" aria-modal="true" aria-label={$t(preview.video ? "Video" : "Photo")} tabindex="-1"
+    <div class="picked-preview" data-own-back
+      ontouchstart={e => previewTouch = e.touches.length === 1 && !(e.target as Element).closest("button,input,[role=slider]") ? e.touches[0] : undefined}
+      ontouchend={previewSwipe} ontouchcancel={() => previewTouch = undefined} role="dialog" aria-modal="true" aria-label={$t(preview.video ? "Video" : "Photo")} tabindex="-1"
       onmousedown={(event) => event.stopPropagation()}>
       <header><button data-x data-keep-x onclick={closePickedPreview} aria-label={$t("Back")}>←</button>
-        <button onclick={() => galleryToggle(preview.uri)} aria-pressed={gallerySel.includes(preview.uri)}>{$t(gallerySel.includes(preview.uri) ? "Selected" : "Select")}</button></header>
+        {#if preview.video || (preview.mime.startsWith("image/") && preview.mime !== "image/gif")}
+          <button onclick={() => void editGalleryMedia(preview)}>{$t("Edit")}</button>
+        {/if}
+        <button class="preview-selection" onclick={() => galleryToggle(preview.uri)}
+          aria-label={$t(preview.video ? "Select video" : "Select photo")} aria-pressed={gallerySel.includes(preview.uri)}>
+          {@render selectionMark(gallerySel.indexOf(preview.uri))}
+        </button></header>
       {#if preview.video && preview.url}
-        <!-- svelte-ignore a11y_media_has_caption -->
-        <video use:streamSrc={preview.url} controls playsinline poster={preview.thumb || undefined}></video>
+        <div class="picked-player"><MediaPlayer src={preview.url} kind="video" autoplay /></div>
       {:else if preview.url || preview.thumb}
         <img src={preview.url || preview.thumb} alt="" />
       {/if}
@@ -5831,14 +6675,27 @@
   {#if onceView}
     {@const ov = onceView}
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="once-view" data-phone-full role="dialog" aria-modal="true" data-own-back aria-label={$t("View once")} onclick={() => void closeOnce()} oncontextmenu={(e) => e.preventDefault()}>
+    <div class="once-view" tabindex="-1" data-phone-full role="dialog" aria-modal="true" data-own-back aria-label={$t("View once")} onclick={() => void closeOnce()} oncontextmenu={(e) => e.preventDefault()}>
       {#if ov.video}
         <!-- svelte-ignore a11y_media_has_caption -->
         <video use:streamSrc={ov.url} autoplay playsinline controlslist="nodownload noplaybackrate" disablepictureinpicture onended={() => void closeOnce()} onclick={(e) => e.stopPropagation()}></video>
       {:else}
-        <img src={ov.url} alt="" draggable="false" />
+        <img src={ov.url} alt="" draggable="false" onload={startOnceTimer} onerror={() => void closeOnce()} />
       {/if}
       <div class="once-hint">① {$t("View once — tap to close; it's gone after that")}</div>
+    </div>
+  {/if}
+  {#if systemInfo && $activeChat?.id === systemInfo}
+    <div class="system-details" data-phone-full data-own-back tabindex="-1" role="dialog" aria-modal="true" aria-label={$activeChat.name}>
+      <header>
+        <button onclick={() => (systemInfo = "")} aria-label={$t("Back")}>{@html icons.back}</button>
+        <strong>{$activeChat.name}</strong>
+      </header>
+      <div class="system-details-body">
+        <div class="system-hero"><span class="avatar" style:--gradient={$activeChat.gradient}>{$activeChat.letter}</span><h2>{$activeChat.name}</h2></div>
+        <ChatDetailActions actions={detailActions(systemInfo)} onchoose={(action) => { systemInfo = ""; action.run(); }} />
+        <SharedMedia peerId={systemInfo} title={$activeChat.name} />
+      </div>
     </div>
   {/if}
   {#if themeFor}<ChatThemeSheet chat={themeFor} name={$activeChat?.name ?? ""} onclose={() => (themeFor = null)} />{/if}
@@ -5855,7 +6712,7 @@
     <div class="as-options">
       <label class="as-option">
         <span class="as-av" aria-hidden="true">
-          {#if $myProfile.avatar_url}<img src={$myProfile.avatar_url} alt="" />{:else}{($myProfile.display_name || myUsername || "?").charAt(0).toUpperCase()}{/if}
+          {#if $ownAvatar}<img src={$ownAvatar} alt="" />{:else}{($myProfile.display_name || myUsername || "?").charAt(0).toUpperCase()}{/if}
         </span>
         <span class="as-tx"><b>{$myProfile.display_name || myUsername}</b><small>{$t("personal account")}</small></span>
         <input type="radio" name="identity" value="" bind:group={asDraft} />
@@ -6000,7 +6857,13 @@
   .bot-menu-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .bot-menu-btn svg { width: 16px; height: 16px; flex-shrink: 0; }
   .ttl-wrap { position: relative; display: inline-flex; }
-  .hm-drop { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--bg-list); flex-shrink: 0; overflow: hidden; }
+  .chat-header:has(.hm-drop) { z-index: 6; }
+  .ttl-wrap.hm-drop {
+    position: absolute; inset: calc(100% + 6px) 0 auto; display: flex; flex-direction: column; gap: 2px;
+    max-height: 55dvh; overflow-y: auto; padding: 6px 8px; border: 1px solid var(--border);
+    border-radius: calc(14px * var(--rk, 1));
+    background: linear-gradient(var(--bg-surface), var(--bg-surface)), var(--bg-shell);
+  }
   .hm-drop .hm-item { padding: 10px; }
   .hm-drop-ttl { padding: 6px 6px 4px; }
   .hm-pop { width: 270px; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
@@ -6109,7 +6972,6 @@
   }
   .e2ee-btn { background: none; border: none; padding: 0; font: inherit; color: inherit; cursor: pointer; }
   .e2ee-btn:hover { text-decoration: underline; }
-  .key-shield { width: 15px; height: 15px; color: var(--fg-dim); opacity: .8; }
   /* The CeZeOs sun: the theme's accent; dim until the code is compared. */
   .key-sun svg { width: 17px; height: 17px; display: block; }
   /* The CeZeOs sun is always its own dark green, whatever the theme (owner). */
@@ -6119,8 +6981,6 @@
   .sun-mine svg, .sun-both svg { color: var(--sun); }
   .sun-both svg { filter: drop-shadow(0 0 4px color-mix(in srgb, var(--sun) 55%, transparent)); }
   .sun-changed svg { color: var(--warn, #F0B232); }
-  .verified-btn:hover .key-shield { color: var(--accent); opacity: 1; }
-  .key-changed .key-shield { color: #F0B232; opacity: 1; }
   .verified-btn {
     background: transparent;
     border: none;
@@ -6264,6 +7124,7 @@
     z-index: 1;
     min-height: 0;
     overscroll-behavior: contain;
+    overflow-anchor: none; /* History prepends restore the position explicitly. */
   }
   /* isolate: the wallpaper / messages z-order stays inside this box, so the
      composer's popups (attach menu, mentions…) still draw above the messages. */
@@ -6282,8 +7143,8 @@
        hide them. */
     :global(html:is(:not(.glass), .wk-lowfx)) .active-chat.phone > :global(:is(.rec-bar, .room-tabs, .rkb, .channel-locked, .not-live-banner, .sb-reacts, .noshare-bar, .pin-bar, .mp)[data-gf]) { background-color: var(--bg-list); }
     :global(html.glass) .hm-drop {
-      margin: 0 8px 6px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent); border-radius: calc(18px * var(--rk, 1));
-      background: var(--bg-surface, #12151d); box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
+      border-color: color-mix(in srgb, var(--fg) 16%, transparent); border-radius: calc(18px * var(--rk, 1));
+      box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
     }
     :global(html.glass) .chat-header, :global(html.glass) .composer {
       margin: 6px 8px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
@@ -6308,10 +7169,6 @@
     :global(html.glass.panels-square) .chat-header, :global(html.glass.panels-square) .composer { border-radius: calc(8px * var(--rk, 1)); }
     :global(html.panels-square) .input-wrap { border-radius: calc(6px * var(--rk, 1)); }
     :global(html.panels-square) .send-btn { border-radius: calc(8px * var(--rk, 1)); }
-    :global(html.glass) .ap-dock .ap-items {
-      background: color-mix(in srgb, var(--bg-surface-2, #1a1e29) var(--glass-a, 62%), transparent);
-      backdrop-filter: blur(var(--glass-blur, 20px)) saturate(1.6); -webkit-backdrop-filter: blur(var(--glass-blur, 20px)) saturate(1.6);
-    }
   }
   .chat-wall {
     position: absolute; inset: 0; z-index: 0; pointer-events: none;
@@ -6662,7 +7519,7 @@
   }
   .msg.out .sticker-meta { color: var(--accent); opacity: 0.85; }
   .gif-still { position: relative; }
-  .react-tabs { flex: 1 0 100%; display: flex; gap: 4px; overflow-x: auto; padding: 0 0 6px; scrollbar-width: none; }
+  .react-tabs { flex: 1 1 0; min-width: 0; display: flex; gap: 4px; overflow-x: auto; scrollbar-width: none; }
   .react-tabs button {
     flex: 0 0 auto; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--fg-muted);
@@ -6732,14 +7589,18 @@
   .bubble.media-bubble {
     position: relative;
     width: fit-content;
-    padding: 2px; /* a hairline frame around photos/videos, like Telegram */
+    padding: 0; border: 0; box-shadow: none;
     overflow: hidden;
     display: flex;
     flex-direction: column;
     gap: 0;
     max-width: var(--media-max, 360px);
-    min-width: 180px;
+    min-width: 0;
   }
+  .bubble.media-bubble:not(.album):has(.media-img-btn) .media-caption {
+    contain: inline-size; width: 100%; box-sizing: border-box;
+  }
+  .bubble.media-bubble:not(.album) .media-img-btn { align-self: center; max-width: 100%; }
   .media-img-btn {
     border: none; padding: 0; margin: 0; background: transparent;
     cursor: zoom-in; display: block; border-radius: calc(10px * var(--rk, 1)); overflow: hidden;
@@ -6769,10 +7630,15 @@
     animation: shimmer 1.4s linear infinite;
     display: grid; place-items: center;
   }
+  :global(html.wk-lowfx) :is(.circle-placeholder, .sticker-placeholder, .media-placeholder) {
+    animation: none;
+    background: var(--bg-input);
+  }
   .picked-preview { position: fixed; inset: 0; z-index: 280; display: flex; flex-direction: column; align-items: center; background: var(--bg-shell); padding: var(--sat, 0px) 0 var(--sab, 0px); }
   .picked-preview header { align-self: stretch; display: flex; justify-content: space-between; padding: 8px; }
   .picked-preview button { min-height: 44px; padding: 8px 16px; border: 0; border-radius: calc(12px * var(--rk, 1)); color: var(--accent); background: var(--bg-input); font: inherit; }
-  .picked-preview img, .picked-preview video { width: 100%; flex: 1; min-height: 0; object-fit: contain; }
+  .picked-player { width: 100%; flex: 1; min-height: 0; display: grid; place-items: center; }
+  .picked-preview img { width: 100%; flex: 1; min-height: 0; object-fit: contain; }
   .missing-photo {
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     gap: 6px; width: 100%; aspect-ratio: 4/3; padding: 8px; box-sizing: border-box;
@@ -6900,7 +7766,7 @@
     display: grid; place-items: center;
     border-radius: 50%; cursor: pointer; border: none;
   }
-  .rec-trash svg, .rec-pause svg, .rec-send svg { width: 17px; height: 17px; }
+  .rec-trash svg, .rec-pause svg, .rec-send :global(svg) { width: 17px; height: 17px; }
   .rec-trash { background: transparent; border: 1px solid var(--border-strong); color: var(--fg-muted); }
   .rec-trash:hover { color: var(--danger); border-color: var(--danger); }
   .rec-pause { background: var(--bg-input); border: 1px solid var(--border-strong); color: var(--fg); }
@@ -6937,34 +7803,25 @@
   .ap-scrim.closing { opacity: 0; }
   /* Text typed: the field under the sheet stays usable. */
   .ap-scrim.above { bottom: var(--cmp-h, 0px); }
-  /* Low above the field: its own height (not the full sheet pushed down —
-     that would lie behind the field). */
-  .attach-pop.sheet.above { bottom: var(--cmp-h, 0px); height: var(--h-half); transform: translateY(var(--dy, 0px)); }
-  .attach-pop.sheet.above .ap-gallery { padding-bottom: 8px; }
   @keyframes ap-fade { from { opacity: 0; } }
-  /* The sheet is always full height; the half-open state is a transform, so
-     opening, dragging and closing never re-lay out the grid. */
   .attach-pop.sheet {
-    --h-full: calc(100dvh - 28px - var(--sat, env(safe-area-inset-top, 0px)));
-    /* Low: the grab bar and title + about 2.5 rows of photos. */
-    --h-half: min(calc(64px + (100vw - 12px) / 3 * 2.5), 60dvh);
-    --rest: calc(var(--h-full) - var(--h-half));
-    position: fixed; left: 0; right: 0; bottom: 0; top: auto; z-index: 71;
-    height: var(--h-full); min-width: 0; padding: 0;
+    --sheet-bottom: var(--kb, 0px);
+    --h-full: max(0px, calc(100dvh - 16px - var(--sat, env(safe-area-inset-top, 0px)) - var(--sheet-bottom)));
+    --h-half: min(clamp(220px, var(--kb-last, 38dvh), 54dvh), var(--h-full));
+    --sheet-height: var(--h-half);
+    position: fixed; left: 0; right: 0; bottom: var(--sheet-bottom); top: auto; z-index: 71;
+    height: clamp(min(120px, var(--h-full)), calc(var(--sheet-height) - var(--dy, 0px)), var(--h-full));
+    min-width: 0; padding: 0;
     border-radius: 26px 26px 0 0; border-left: none; border-right: none; border-bottom: none;
     display: flex; flex-direction: column; overflow: hidden;
-    /* Frosted glass always (see-through menus make it lighter still). */
-    background: color-mix(in srgb, var(--bg-shell) 84%, transparent);
-    backdrop-filter: blur(26px) saturate(1.5); -webkit-backdrop-filter: blur(26px) saturate(1.5);
-    transform: translateY(calc(var(--rest) + var(--dy, 0px)));
-    transition: transform .42s cubic-bezier(.22,1,.36,1);
-    animation: ap-up .42s cubic-bezier(.22,1,.36,1);
-    will-change: transform;
-    touch-action: pan-y;
+    background: var(--bg-shell);
+    transition: height var(--motion-screen) var(--ease-out), bottom var(--motion-screen) var(--ease-out), transform var(--motion-quick) var(--ease-out);
+    animation: ap-up var(--motion-screen) var(--ease-out);
   }
-  .attach-pop.sheet.full { transform: translateY(var(--dy, 0px)); }
+  .attach-pop.sheet.above { --sheet-bottom: calc(var(--cmp-h, 0px) + var(--kb, 0px)); }
+  .attach-pop.sheet.full { --sheet-height: var(--h-full); }
   .attach-pop.sheet.dragging { transition: none; }
-  .attach-pop.sheet.closing { transform: translateY(100%); transition: transform .26s cubic-bezier(.4,0,1,1); }
+  .attach-pop.sheet.closing { transform: translateY(calc(100% + var(--sheet-bottom))); }
   @keyframes ap-up { from { transform: translateY(100%); } }
   .ap-head { flex-shrink: 0; touch-action: none; cursor: grab; }
   .ap-grab { width: 40px; height: 4px; border-radius: 2px; background: var(--border-strong); margin: 8px auto 4px; }
@@ -6995,10 +7852,32 @@
   /* Square tiles. The rows are sized by the tiles (max-content): with "auto"
      rows a too-short container squeezed them into overlapping strips. */
   .ap-gallery { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); justify-items: stretch;
-    grid-auto-rows: max-content; gap: 3px; padding: 0 3px calc(92px + var(--sab, env(safe-area-inset-bottom, 0px)) + var(--rest)); align-content: start; }
-  .ap-dock.low ~ .ap-capbar { bottom: calc(10px + var(--sab, env(safe-area-inset-bottom, 0px))); }
-  .attach-pop.sheet.full .ap-gallery { padding-bottom: calc(92px + var(--sab, env(safe-area-inset-bottom, 0px))); }
+    grid-auto-rows: max-content; gap: 6px; padding: 4px 8px 12px; align-content: start; touch-action: pan-y; }
+  .ap-section { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px 12px; overscroll-behavior: contain; }
+  .ap-editor { display: grid; gap: 12px; }
+  .ap-editor label { display: grid; gap: 4px; font-size: 13px; color: var(--fg-muted); }
+  .ap-editor :is(input, textarea, select) {
+    min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg-surface); color: var(--fg); font: inherit; font-size: 16px;
+  }
+  .ap-section.ap-poll { padding: 0; }
+  .ap-section:not(.ap-poll) > * + * { margin-top: 10px; }
+  .ap-section > * { box-sizing: border-box; max-width: 100%; min-width: 0; }
+  .ap-file-row > * { min-width: 0; }
+  .ap-section button { overflow-wrap: anywhere; }
+  .ap-section :is(input,textarea,select) { box-sizing: border-box; max-width: 100%; }
+  .ap-section-title { flex: 1; text-align: center; font-weight: 650; }
+  .ap-section-action, .ap-file-row, .ap-load {
+    display: flex; align-items: center; gap: 8px; width: 100%; min-height: 40px;
+    padding: 12px 14px; border: 0; border-radius: 14px; cursor: pointer;
+    background: var(--bg-surface); color: var(--fg); text-align: left; font: inherit;
+  }
+  .ap-section-action { justify-content: center; color: var(--accent); }
+  .ap-file-row span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .ap-section :global(svg) { width: 18px; height: 18px; flex-shrink: 0; }
+  .ap-load { grid-column: 1 / -1; justify-content: center; }
   .ap-tile { position: relative; aspect-ratio: 1 / 1; width: 100%; height: auto; min-height: 0; min-width: 0; box-sizing: border-box; display: block; border: none; padding: 0; overflow: hidden; background: var(--bg-surface-2); color: var(--fg-muted); border-radius: calc(4px * var(--rk, 1)); }
+  .ap-preview-tile { position: absolute; inset: 0; width: 100%; padding: 0; border: 0; background: transparent; cursor: pointer; }
   .ap-tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; transition: transform .22s cubic-bezier(.22,1,.36,1), border-radius .22s ease; }
   .ap-tile.on img { transform: scale(.86); border-radius: calc(8px * var(--rk, 1)); }
   .ap-pick, .ap-allow { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; font-size: 13px; font-weight: 600; }
@@ -7009,57 +7888,73 @@
   .ap-cam.live span { display: none; }
   .ap-allow { color: var(--accent); padding: 8px; text-align: center; }
   .ap-check-hit { position: absolute; top: 0; right: 0; width: 48px; height: 48px; padding: 0; border: none; background: none; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
-  .ap-check { pointer-events: none; padding: 0; color: #fff; font: 700 12px var(--font-ui, inherit); }
-  .ap-check { position: absolute; top: 7px; right: 7px; width: 24px; height: 24px; box-sizing: border-box; border-radius: 50%; border: 2px solid #fff; background: rgba(0,0,0,.25);
-    display: grid; place-items: center; font-size: 12.5px; font-weight: 800; color: #06070c; box-shadow: 0 1px 4px rgba(0,0,0,.4); }
-  .ap-tile.on .ap-check { background: var(--accent); border-color: var(--accent); }
+  .ap-check { pointer-events: none; width: 24px; height: 24px; box-sizing: border-box; border-radius: 50%;
+    border: 2px solid #fff; background: #1118; display: grid; place-items: center;
+    color: #fff; font: 700 12px/1 var(--font-ui, inherit); box-shadow: 0 1px 4px #0006; }
+  .ap-check-hit .ap-check { position: absolute; top: 7px; right: 7px; }
+  .ap-check.chosen { background: var(--accent); border-color: var(--accent); color: #080c11; }
+  .ap-check :global(svg) { width: 15px; height: 15px; }
+  .picked-preview .preview-selection { min-width: 44px; padding: 0; display: grid; place-items: center; background: transparent; }
   .ap-dur { position: absolute; left: 6px; bottom: 6px; font-size: 11px; font-weight: 700; color: #fff; background: rgba(0,0,0,.5); padding: 1px 6px; border-radius: calc(8px * var(--rk, 1)); }
-  .ap-capbar { position: fixed; left: 10px; right: 10px; bottom: calc(10px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 73; display: flex; align-items: center; gap: 8px;
-    padding: 5px 5px 5px 16px; border-radius: calc(24px * var(--rk, 1)); border: 1px solid var(--border-strong);
-    background: color-mix(in srgb, var(--bg-surface-2) 82%, transparent); backdrop-filter: blur(20px) saturate(1.6); -webkit-backdrop-filter: blur(20px) saturate(1.6);
-    box-shadow: 0 14px 34px -14px rgba(0,0,0,.8); animation: ap-cap-in .28s cubic-bezier(.22,1,.36,1); transition: opacity .2s ease, transform .2s ease; }
-  .ap-capbar.docked { bottom: calc(84px + var(--sab, env(safe-area-inset-bottom, 0px))); }
-  .ap-capbar.closing { opacity: 0; transform: translateY(20px); }
-  @keyframes ap-cap-in { from { opacity: 0; transform: translateY(16px) scale(.97); } }
+  .ap-bottom { flex: none; padding: 4px 0 var(--sab, env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--border); }
+  .sheet.above .ap-bottom, :global(html.kb-open) .ap-bottom { padding-bottom: 4px; }
+  .ap-capbar {
+    display: flex; align-items: center; gap: 8px; margin: 0 10px 4px;
+    padding: 4px 5px 4px 14px; border-radius: calc(24px * var(--rk, 1));
+    border: 1px solid var(--border-strong); background: var(--bg-surface-2);
+  }
   .ap-cap { flex: 1; min-width: 0; height: 40px; border: none; outline: none; background: transparent; color: var(--fg); font: 15px var(--font-ui, inherit); }
   .ap-cap::placeholder { color: var(--fg-dim); }
   .ap-go { position: relative; width: 42px; height: 42px; flex-shrink: 0; border: none; border-radius: 50%; display: grid; place-items: center; color: #06070c;
     background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 8px 20px -10px var(--accent-glow); transition: transform .15s ease; }
   .ap-go:active { transform: scale(.92); }
-  .ap-go :global(svg) { width: 20px; height: 20px; margin-left: 2px; }
+  .ap-go { width: auto; padding: 0 17px; border-radius: 22px; font: 600 14px var(--font-ui); }
   .ap-go-n { position: absolute; top: -5px; right: -5px; min-width: 19px; height: 19px; padding: 0 5px; box-sizing: border-box; border-radius: 10px;
     background: var(--bg-shell); color: var(--accent); border: 1.5px solid var(--accent); font: 800 11px/16px var(--font-ui, inherit); text-align: center; }
-  /* Floating bar switched off: the actions sit in the sheet, under the gallery. */
-  .ap-inline { border-bottom: 1px solid var(--border); padding: 4px 4px 8px; flex-shrink: 0; }
-  .ap-inline .ap-items { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
-  .ap-inline .ap-item { flex-direction: column; justify-content: center; gap: 4px; padding: 8px 2px; min-width: 0; font-size: 11.5px; text-align: center; border-radius: calc(14px * var(--rk, 1)); }
-  .ap-inline .ap-item > span:last-child { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ap-inline .ap-item :global(svg) { width: 22px; height: 22px; }
-  .ap-bot-ava { width: 26px; height: 26px; border-radius: var(--ava-r, 50%); background: var(--accent-soft) center/cover; color: var(--accent);
+  .ap-bot-ava { width: 24px; height: 24px; border-radius: var(--ava-r, 50%); background: var(--accent-soft) center/cover; color: var(--accent);
     display: grid; place-items: center; font-weight: 800; font-size: 13px; }
-  .ap-dock { position: fixed; left: 12px; right: 12px; bottom: calc(12px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 72;
-    animation: ap-dock-in .42s cubic-bezier(.22,1,.36,1); transition: transform .26s cubic-bezier(.4,0,1,1), opacity .26s ease; }
-  /* Sheet low: the actions float right on top of it (Telegram); full: at the bottom. */
-  .ap-dock { --h-half: min(calc(64px + (100vw - 12px) / 3 * 2.5), 60dvh); transition: bottom .42s cubic-bezier(.22,1,.36,1), transform .26s cubic-bezier(.4,0,1,1), opacity .26s ease; }
-  .ap-dock.low { bottom: calc(var(--cmp-h, 0px) + var(--h-half) + 8px); transform: translateY(max(0px, var(--dy, 0px))); }
-  .ap-dock.low.dragging { transition: none; }
-  .ap-dock.closing { transform: translateY(140%); opacity: 0; }
-  .ap-dock.low.closing { transform: translateY(calc(var(--h-half) + 140%)); }
-  @keyframes ap-dock-in { from { transform: translateY(140%); } }
-  .ap-dock .ap-items {
-    display: flex; gap: 0; overflow-x: auto; scrollbar-width: none; padding: 5px; border-radius: calc(26px * var(--rk, 1));
-    background: color-mix(in srgb, var(--bg-surface-2) 62%, transparent); border: 1px solid var(--border-strong);
-    backdrop-filter: blur(20px) saturate(1.6); -webkit-backdrop-filter: blur(20px) saturate(1.6); box-shadow: 0 14px 34px -14px rgba(0,0,0,.8);
-    overscroll-behavior-x: contain;
+  :global(html.phone) .ap-scrim { animation: aq-fade var(--motion-quick) var(--ease-out); transition: opacity var(--motion-quick) var(--ease-out); }
+  :global(html.phone) .ap-albums { animation: aq-rise var(--motion-screen) var(--ease-out); }
+  .ap-dock { --slot: clamp(72px, 23vw, 92px); position: relative; margin: 0 8px 4px; }
+  .ap-dock::before {
+    content: ""; position: absolute; pointer-events: none; inset-block: 3px;
+    inset-inline-start: 50%; transform: translateX(-50%);
+    width: var(--slot); border-radius: calc(19px * var(--rk, 1));
+    background: color-mix(in srgb, #34cd78 16%, transparent);
   }
+  .ap-gallery-note { grid-column: 1 / -1; margin: 14px 12px; color: var(--fg-muted); font-size: 13px; }
+  .ap-dock.floating {
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface-2);
+    border-radius: calc(24px * var(--rk, 1));
+  }
+  .ap-dock .ap-items {
+    position: relative; display: flex; overflow: auto hidden; scrollbar-width: none;
+    overscroll-behavior-x: contain; scroll-snap-type: x mandatory;
+    touch-action: pan-x; padding-block: 3px; border-radius: inherit;
+  }
+  .ap-dock .ap-items::before, .ap-dock .ap-items::after { content: ""; flex: 0 0 calc((100% - var(--slot)) / 2); }
   .ap-dock .ap-items::-webkit-scrollbar { display: none; }
-  /* Evenly across the bar (they were packed to the left, names cut). */
-  .ap-dock .ap-items { justify-content: space-between; }
-  .ap-dock .ap-item { flex: 1 0 62px; width: auto; min-width: 62px; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 2px; border-radius: calc(20px * var(--rk, 1)); font-size: 10.5px; text-align: center; }
+  .ap-dock .ap-item {
+    flex: 0 0 var(--slot); min-width: 0; min-height: 44px; width: auto;
+    flex-direction: column; justify-content: center; gap: 2px; padding: 5px 2px;
+    border-radius: calc(19px * var(--rk, 1)); font-size: 10.5px; text-align: center;
+    scroll-snap-align: center;
+    color: color-mix(in srgb, #34cd78 calc(var(--near, 0) * 100%), var(--ap-color, var(--fg)));
+    transition: none;
+  }
   .ap-dock .ap-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
   .ap-dock .ap-item :global(svg) { width: 21px; height: 21px; }
-  .ap-dock .ap-item:hover { background: transparent; color: inherit; }
-  .ap-dock .ap-item:active { background: var(--accent-soft); color: var(--accent); }
+  .ap-dock .ap-item:global([data-centered]), .ap-dock .ap-item:active {
+    background: transparent;
+  }
+  .ap-dock .ap-item > :global(*) {
+    transform: translateY(calc(-2px * var(--near, 0))) scale(calc(1 + .06 * var(--near, 0)));
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .ap-dock .ap-item > :global(*) { transform: none; }
+  }
+  .ap-dock .ap-item:hover { background: transparent; }
   .ap-item {
     display: flex; align-items: center; gap: 10px; width: 100%;
     padding: 9px 12px; border: none; background: transparent;
@@ -7088,6 +7983,7 @@
     color: #06070C;
     box-shadow: 0 4px 10px -3px var(--accent-glow);
   }
+  .audio-body:only-child { grid-column: 1 / -1; }
   .audio-body { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
   .bg-play {
     display: inline-flex; align-items: center; gap: 6px;
@@ -7262,25 +8158,28 @@
   .ctx-menu {
     position: fixed;
     z-index: 120;
-    width: 236px;
+    width: min(254px, calc(100vw - 24px));
     display: flex; flex-direction: column; gap: 8px;
     animation: ctx-in 0.1s ease-out;
   }
   .ctx-menu.touch { width: min(320px, calc(100vw - 24px)); }
   .quick-react {
-    position: fixed; z-index: 25; display: flex; padding: 3px;
+    position: absolute; z-index: 25; display: flex; padding: 3px;
     background: var(--bg-surface-2); border: 1px solid var(--border-strong);
     border-radius: 999px; box-shadow: 0 4px 14px #0004;
     animation: quick-in 160ms var(--ease-out);
   }
+  .quick-reaction-scroll { display: flex; overflow: auto hidden; overscroll-behavior: contain; scrollbar-width: none; }
+  .quick-reaction-scroll::-webkit-scrollbar { display: none; }
   .quick-react button {
-    display: grid; place-items: center; width: 32px; height: 30px; padding: 4px;
+    display: grid; place-items: center; flex: 0 0 32px; width: 32px; height: 30px; padding: 4px;
     border: 0; background: transparent; color: var(--fg); border-radius: 50%;
     cursor: pointer; font-size: 19px; transition: background-color 150ms ease, transform 170ms var(--ease-out);
   }
   .quick-react button:hover, .quick-react button:focus-visible { background: var(--bg-hover); transform: scale(1.08); }
   .quick-react button > :global(span) { animation: quick-in 140ms var(--ease-out); }
   :global(html.wk-lowfx) .quick-react, :global(html.wk-lowfx) .quick-react button > :global(span) { animation: none; }
+  :global(html.phone.wk-lowfx) .quick-react { animation: aq-rise var(--motion-quick) var(--ease-out); }
   @keyframes quick-in { from { opacity: 0; transform: translateY(3px); } }
   .ctx-card, .ctx-reactions {
     background: color-mix(in srgb, var(--bg-surface-2) 94%, transparent);
@@ -7307,12 +8206,11 @@
   .ctx-menu.touch :global(.ctx-item) { min-height: 50px; font-size: 16px; }
   /* Compact: one small plate — the reaction strip on top as wide as it, a
      hairline, then short text lines (no icons). */
-  .ctx-menu.compact { width: 212px; gap: 0; }
+  .ctx-menu.compact { width: min(244px, calc(100vw - 24px)); gap: 0; }
   .ctx-menu.compact.touch { width: min(320px, calc(100vw - 24px)); }
   .ctx-menu.compact .ctx-reactions { border-radius: calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)) 0 0; border-bottom: none; box-shadow: none; padding: 4px 6px; }
   .ctx-menu.compact .ctx-reactions.expanded { border-radius: calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)) 0 0; }
   .ctx-menu.compact .ctx-card { border-radius: 0 0 calc(12px * var(--rk, 1)) calc(12px * var(--rk, 1)); padding: 3px 0 5px; }
-  .ctx-menu.compact .ctx-emoji { width: 38px; height: 38px; font-size: 26px; }
   .ctx-menu.compact :global(.ci-ic) { display: none; }
   .ctx-menu.compact :global(.ctx-item) { min-height: 31px; padding: 0 14px; gap: 0; font-size: 13.5px; font-weight: 600; }
   .ctx-menu.compact.touch :global(.ctx-item) { min-height: 40px; font-size: 15px; }
@@ -7363,17 +8261,23 @@
     display: flex; gap: 2px; padding: 6px 8px; align-items: center;
     min-width: 0; border-radius: calc(26px * var(--rk, 1));
   }
-  .ctx-reaction-scroll { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; }
+  .ctx-reaction-scroll { display: flex; align-items: center; gap: 2px; min-width: 0; flex: 1; overflow-x: auto; scrollbar-width: none; overscroll-behavior: contain; scroll-snap-type: x proximity; }
   .ctx-reaction-scroll::-webkit-scrollbar { display: none; }
   .ctx-emoji {
-    flex-shrink: 0; width: 42px; height: 42px; border: none; background: transparent;
-    border-radius: 50%; font-size: 30px; cursor: pointer; line-height: 1;
+    flex-shrink: 0; width: 32px; height: 32px; border: none; background: transparent;
+    border-radius: 8px; font-size: 22px; cursor: pointer; line-height: 1; padding: 0; display: grid; place-items: center;
+    transition: background-color var(--motion-quick) var(--ease-out);
   }
-  .ctx-emoji:hover { background: var(--bg-hover); transform: scale(1.15); }
-  .ctx-emoji.pack { padding: 2px; }
+  .ctx-emoji:hover { background: var(--bg-hover); }
+  .ctx-emoji.pack > :global(.am) { width: 24px; height: 24px; max-width: 100%; }
+  .ctx-reaction-scroll > .ctx-emoji { flex-basis: calc((100% - 8px) / 5); width: auto; min-width: 0; scroll-snap-align: start; }
   .ctx-emoji.more { font-size: 18px; color: var(--fg-muted); font-weight: 700; }
   .ctx-reactions.expanded { flex-wrap: wrap; border-radius: calc(16px * var(--rk, 1)); }
-  .ctx-reaction-scroll.expanded { flex-wrap: wrap; max-height: min(32vh, 260px); overflow-y: auto; overflow-x: hidden; align-content: flex-start; }
+  .ctx-reactions.expanded > .more { order: 1; }
+  .ctx-reaction-scroll.expanded {
+    order: 2; flex: 1 0 100%; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); grid-auto-rows: 32px;
+    max-height: min(26vh, 134px); overflow-y: auto; overflow-x: hidden; align-content: start; scroll-snap-type: none;
+  }
   .reaction-preview { position: fixed; z-index: 150; width: 96px; height: 96px; display: grid; place-items: center; pointer-events: none; background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: calc(20px * var(--rk, 1)); box-shadow: 0 8px 24px #0006; font-size: 68px; }
   .reaction-preview :global(.am) { width: 80px; height: 80px; }
   .rc-media { width: 18px; height: 18px; display: inline-block; vertical-align: middle; }
@@ -7420,6 +8324,7 @@
   /* Album: photos sent together, in a grid like Telegram's. */
   .media-bubble.album { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; width: min(var(--media-max, 360px), 100%); }
   .media-bubble.album.a3 { grid-template-columns: 1fr 1fr 1fr; }
+  .media-bubble.album .media-caption { grid-column: 1 / -1; }
   .media-bubble.album .alb-cell { position: relative; aspect-ratio: 1; overflow: hidden; padding: 0; border: none; background: var(--bg-input); }
   /* Pinned to the whole cell: "height: 100%" against an aspect-ratio box
      resolved to the picture's own height in WebKit, and it came out squashed. */
@@ -7434,9 +8339,7 @@
   .messages.chan.selecting .msg { padding-left: 34px; }
   .messages.chan .msg-col { grid-column: 1; }
   /* A chat of two: no avatar column — the bubbles take the room. */
-  .messages.dm .msg { grid-template-columns: 1fr; }
-  .messages.dm .msg-avatar { display: none; }
-  .messages.dm .msg-col { grid-column: 1; }
+  .messages.dm .msg { display: block; }
   /* Feed view of a channel: one centred column of full-width posts. */
   .messages.feed .msg-avatar { display: none; }
   .messages.feed .msg { display: flex; justify-content: center; }
@@ -7497,7 +8400,7 @@
   .rooms-head { display: flex; align-items: center; gap: 10px; height: 64px; padding: 0 14px; border: none; border-bottom: 1px solid var(--border);
     background: transparent; color: var(--fg); cursor: pointer; text-align: left; }
   .rooms-head:hover { background: var(--bg-hover); }
-  .rooms-head img, .rh-ava { width: 30px; height: 30px; border-radius: calc(9px * var(--rk, 1)); object-fit: cover; display: grid; place-items: center; font-weight: 800; color: #06070c; flex-shrink: 0; }
+  .rooms-head :global(.rh-ava), .rh-ava { width: 30px; height: 30px; border-radius: calc(9px * var(--rk, 1)); object-fit: cover; display: grid; place-items: center; font-weight: 800; color: #06070c; flex-shrink: 0; }
   .rh-name { flex: 1; font-weight: 800; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .rh-chev { color: var(--fg-dim); }
   .rooms-list { flex: 1; overflow-y: auto; padding: 8px; }
@@ -7551,8 +8454,10 @@
   @media (min-width: 761px) { .room-switch { pointer-events: none; } }
   @media (max-width: 760px) {
     .active-chat.with-rooms { padding-left: 0; }
-    .rooms { width: min(280px, 82vw); transform: translateX(-102%); transition: transform .3s var(--ease-out, ease); box-shadow: 0 0 40px rgba(0,0,0,.5); z-index: 30; animation: none; }
-    .rooms.open { transform: none; }
+    .rooms { left: auto; right: 0; width: min(280px, 82vw); transform: translateX(102%);
+      visibility: hidden; transition: transform var(--motion-quick, 180ms) var(--ease-out, ease), visibility 0s linear var(--motion-quick, 180ms);
+      box-shadow: -8px 0 32px #0006; z-index: 30; animation: none; }
+    .rooms.open { transform: none; visibility: visible; transition-delay: 0s; }
     /* Tap anywhere outside the drawer to close it. */
     .rooms-veil { display: block; position: absolute; inset: 0; z-index: 29; background: rgba(4, 6, 12, .45); animation: rv-in .2s ease-out; }
   }
@@ -7606,21 +8511,30 @@
   .phone .peer-name { white-space: nowrap; overflow: hidden; }
   .phone .peer-name :is(.pn-text, .group-name-btn, .room-switch) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .phone .peer-name > :global(:not(.pn-text):not(.group-name-btn):not(.room-switch)) { flex-shrink: 0; }
-  /* Phones: the header is three separate pieces, like the bottom bar — back,
-     the name, the actions: round, or square with "Panel shape → square".
-     Always the same height: the name and one line of status. */
-  .active-chat.phone .chat-header { margin: 6px 0 0; padding: 0 8px; gap: 6px; background: transparent; border: 0; box-shadow: none; border-radius: 0; }
-  .active-chat.phone .chat-header::before { display: none; }
-  .active-chat.phone .chat-header.clickable:hover { background: transparent; }
-  .active-chat.phone .chat-header.clickable:hover .peer-name { color: var(--fg); }
-  .active-chat.phone .chat-header :is(.back-btn, .chat-identity, .chat-actions) {
-    box-sizing: border-box; height: 46px; border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
-    background: var(--bg-surface); border-radius: calc(23px * var(--rk, 1));
+  @media (max-width: 720px) {
+    .active-chat .chat-identity { display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; }
   }
-  .active-chat.phone .chat-header .back-btn { width: 46px; }
-  .active-chat.phone .chat-header .chat-identity { padding: 0 10px 0 2px; overflow: hidden; }
-  .active-chat.phone .chat-header .chat-actions { padding: 0 3px; align-items: center; }
-  .active-chat.phone .chat-header .chat-actions .icon-btn { width: 40px; height: 40px; border-radius: calc(20px * var(--rk, 1)); }
+  .active-chat.phone .chat-header {
+    margin: 0; padding: 4px 8px 4px 4px; gap: 4px;
+    background: var(--bg-surface); border: 0; border-bottom: 1px solid var(--border);
+    border-radius: 0; box-shadow: none;
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+  }
+  .active-chat.phone .chat-header::before { display: none; }
+  .active-chat.phone .chat-header.clickable:hover { background: var(--bg-surface); }
+  .active-chat.phone .chat-header.clickable:hover .peer-name { color: var(--fg); }
+  .active-chat.phone .chat-header .back-btn,
+  .active-chat.phone .chat-header .chat-actions .icon-btn {
+    box-sizing: border-box; width: 44px; height: 44px; color: var(--fg-muted);
+    border: 0; background: transparent; border-radius: 8px;
+  }
+  .active-chat.phone .chat-header :is(.back-btn, .icon-btn):is(:active, :focus-visible, .active) {
+    color: var(--accent); background: var(--bg-hover);
+  }
+  .active-chat.phone .chat-header .chat-actions .call-btn.live { color: var(--accent); }
+  .active-chat.phone .chat-header .chat-identity { min-height: 44px; overflow: hidden; }
+  .active-chat.phone .chat-header .chat-identity .avatar { width: 36px; height: 36px; flex: 0 0 36px; }
+  .active-chat.phone .chat-header .chat-actions { align-items: center; }
   .active-chat.phone .peer-info > :is(.now-playing, .peer-custom-status, .peer-status) {
     margin-top: 1px; max-width: 100%; line-height: 16px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
@@ -7637,38 +8551,44 @@
   }
   :global(html.glass) .phone .pin-bar { margin: 0 8px 6px; padding: 5px 8px; }
   :global(html.glass.panels-square) .phone .pin-bar { border-radius: calc(8px * var(--rk, 1)); }
-  :global(html.panels-square) .active-chat.phone .chat-header :is(.back-btn, .chat-identity, .chat-actions, .chat-actions .icon-btn) {
-    border-radius: calc(8px * var(--rk, 1));
+  /* The tools and growing field share one surface across mobile chat types. */
+  .active-chat.phone .composer {
+    background: var(--bg-surface); border: 1px solid var(--border); box-shadow: none;
+    border-radius: calc(14px * var(--rk, 1)); margin: 0 8px 8px; padding: 3px 6px;
+    gap: 2px; align-items: flex-end;
   }
-
-  /* Phones: not one solid bar — 📎, the field and the voice / send button
-     each stand on their own: circles, or squares with "Panel shape → square"
-     (the owner's layout). */
-  .active-chat.phone .composer { background: transparent; border: none; box-shadow: none; border-radius: 0;
-    margin: 0 0 6px; padding: 4px 8px; gap: 6px; align-items: flex-end; }
   .active-chat.phone .composer::before { display: none; }
-  .active-chat.phone .composer :is(.attach-btn, .input-wrap, .input-wrap:focus-within, .cb-bell) {
-    background: var(--bg-surface);
-    border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
-    box-shadow: none;
+  .active-chat.phone .composer :is(.attach-wrap, .input-wrap, .as-btn, .cb-bell, .send-btn) { order: initial; }
+  .active-chat.phone .composer :is(.attach-btn, .cb-bell, .send-btn, .as-btn) {
+    box-sizing: border-box; width: 40px; height: 40px; margin: 0;
+    flex-shrink: 0; align-self: flex-end; border: 0; border-radius: 10px; background: transparent; box-shadow: none;
   }
-  .active-chat.phone .composer :is(.attach-btn, .send-btn, .cb-bell) { box-sizing: border-box; width: 46px; height: 46px;
-    flex-shrink: 0; border-radius: calc(23px * var(--rk, 1)); }
-  /* A growing message: the field grows upwards, the buttons inside and
-     beside it stay on the last line (Telegram). */
-  .active-chat.phone .composer :is(.input-wrap, .input-wrap:focus-within) { box-sizing: border-box; min-height: 46px; align-items: flex-end;
-    padding: 6px 6px 6px 12px; border-radius: calc(23px * var(--rk, 1)); }
-  .active-chat.phone .composer .emoji-in { margin-bottom: 0; }
-  .active-chat.phone .composer .compose-expand { right: 8px; }
-  .active-chat.phone .composer .input-wrap:has(> .compose-expand):has(> .emoji-in) :global(.rich) { padding-right: 4px; }
-  :global(html.panels-square) .active-chat.phone .composer :is(.attach-btn, .input-wrap, .send-btn, .cb-bell) {
-    border-radius: calc(8px * var(--rk, 1)); }
-
-  /* "Glass": the separate pieces are see-through and blur what runs under
-     them — only where blur is on (without it the text would show through). */
-  :global(html.glass:not(.wk-lowfx)) .active-chat.phone :is(.chat-header :is(.back-btn, .chat-identity, .chat-actions), .composer :is(.attach-btn, .input-wrap, .input-wrap:focus-within, .cb-bell)) {
-    background: color-mix(in srgb, var(--bg-surface) var(--glass-a, 55%), transparent);
-    backdrop-filter: blur(var(--glass-blur, 12px)) saturate(1.5); -webkit-backdrop-filter: blur(var(--glass-blur, 12px)) saturate(1.5);
+  .active-chat.phone .composer :is(.attach-btn, .cb-bell, .send-btn.media-btn) { color: var(--fg-muted); }
+  .active-chat.phone .composer .attach-btn.open { color: var(--accent); background: var(--accent-soft); }
+  .active-chat.phone .composer .send-btn:not(.media-btn) { background: var(--accent); color: var(--accent-fg, #10141a); }
+  .active-chat.phone .composer .send-btn.ready:hover { background: var(--accent); transform: none; }
+  .active-chat.phone .composer .send-btn.media-btn.recording { background: var(--danger); color: white; }
+  .active-chat.phone .composer :is(.input-wrap, .input-wrap:focus-within) {
+    min-height: 40px; min-width: 0; align-items: flex-end; background: transparent; border: 0; box-shadow: none !important;
+    padding: 0;
+  }
+  .active-chat.phone .composer .input-wrap :global(.rich) { min-height: 40px; padding-block: 10px; }
+  .active-chat.phone .composer .emoji-in { width: 40px; height: 40px; margin: 0; color: var(--fg-muted); }
+  .active-chat.phone .composer .attach-btn :global(svg),
+  .active-chat.phone .composer .emoji-in :global(svg),
+  .active-chat.phone .composer .send-btn :global(svg) { width: 20px; height: 20px; }
+  .active-chat.phone .composer .compose-expand { position: static; flex-shrink: 0; align-self: flex-end; margin-block-end: 4px; }
+  .active-chat.phone .composer .input-wrap:has(> .compose-expand) :global(.rich) { padding-right: 4px; }
+  .active-chat.phone .composer .as-btn { width: 32px; height: 32px; margin-bottom: 4px; }
+  :global(html.panels-square) .active-chat.phone .composer { border-radius: calc(8px * var(--rk, 1)); }
+  @media (max-width: 360px) {
+    .active-chat.phone .composer :is(.cb-bell, .attach-btn, .send-btn) { width: 36px; }
+  }
+  :global(html.classic-chat) .active-chat { background: var(--bg-shell); }
+  :global(html.classic-chat) .chat-header { background: var(--bg-surface); }
+  :global(html.classic-chat) .msg .bubble { box-shadow: none; border-color: transparent; }
+  :global(html.classic-chat) .msg.out .bubble {
+    background: var(--bubble-out, color-mix(in srgb, var(--accent) 22%, var(--bg-bubble-in)));
   }
   /* The "to the bottom" button sits above everything that floats below. */
   .active-chat.phone .jump-btn { bottom: calc(var(--below-h, 0px) + 10px) !important; }
@@ -7784,7 +8704,7 @@
   }
   .as-btn { align-self: center; width: 34px; height: 34px; padding: 0; border: 1px solid var(--border-strong); cursor: pointer; }
   .chan-bar .as-btn { order: 0; margin-inline: 2px; }
-  .as-btn img, .as-av img { width: 100%; height: 100%; object-fit: cover; }
+  .as-av img { width: 100%; height: 100%; object-fit: cover; }
   .as-dialog {
     width: min(360px, calc(100% - 32px)); max-height: min(520px, calc(100dvh - 32px));
     box-sizing: border-box; padding: 0; border: 1px solid var(--border-strong);
@@ -7915,6 +8835,7 @@
   }
   .send-btn:hover { background: var(--bg-hover); }
   .send-btn.ready { color: var(--accent); animation: send-pop .22s cubic-bezier(.2,.9,.3,1.4); }
+  :global(html.phone) .send-btn.ready { animation: aq-reveal var(--motion-quick) var(--ease-out); }
   .send-btn.ready:hover { background: var(--accent-soft); transform: translateX(1px); }
   @keyframes send-pop { from { transform: scale(.5) rotate(-25deg); opacity: 0; } }
   .send-btn :global(svg) { width: 22px; height: 22px; }
@@ -7943,6 +8864,15 @@
   .once-tx small { font-size: 12px; color: var(--fg-muted); }
   .once-cap { font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
   .once-meta { align-self: flex-end; display: inline-flex; align-items: center; gap: 3px; font-size: 11px; color: var(--fg-dim); }
+  .system-details { position: fixed; inset: 0; z-index: 125; display: flex; flex-direction: column; background: var(--bg-shell); color: var(--fg);
+    padding: var(--sat, 0px) 0 var(--sab, 0px); box-sizing: border-box; }
+  .system-details header { display: flex; align-items: center; gap: 10px; padding: 4px 12px; border-bottom: 1px solid var(--border); }
+  .system-details header button { width: 44px; height: 44px; display: grid; place-items: center; background: transparent; border: 0; color: inherit; }
+  .system-details header :global(svg) { width: 22px; height: 22px; }
+  .system-details-body { width: min(560px, 100%); align-self: center; overflow: auto; overscroll-behavior: contain; padding: 16px; box-sizing: border-box; }
+  .system-hero { display: grid; justify-items: center; margin-bottom: 16px; }
+  .system-hero .avatar { width: 84px; height: 84px; font-size: 32px; }
+  .system-hero h2 { margin: 10px 0 0; }
   .once-view { position: fixed; inset: 0; z-index: 10096; background: #000; display: grid; place-items: center; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
   .once-view img, .once-view video { max-width: 100vw; max-height: 100dvh; object-fit: contain; pointer-events: none; }
   .once-view video { pointer-events: auto; }
@@ -7998,6 +8928,16 @@
   .rec-review svg { width: 14px; height: 14px; }
   .voice-draft { gap: 8px; }
   .voice-draft.has-text { align-items: flex-end; }
+  @media (max-width: 720px) {
+    .active-chat .rec-bar { margin: 0 6px 6px; padding: 6px; gap: 4px; }
+    .active-chat .rec-label { min-width: 0; font-size: 12px; }
+    .active-chat .rec-dot { display: none; }
+    .active-chat .rec-send { width: 38px; height: 38px; border-radius: 12px; background: var(--accent); box-shadow: none; }
+    .active-chat .rec-send :global(svg) { width: 20px; height: 20px; }
+    .active-chat .voice-draft:not(.has-text) { display:grid; grid-template-columns:auto minmax(0,1fr) auto; }
+    .voice-draft .vd-player { grid-column:1/-1; grid-row:1; }
+    .active-chat .bubble.audio-bubble { min-width: min(260px, 72vw); max-width: min(380px, 79vw); box-sizing: border-box; }
+  }
   .vd-player { flex: 1; min-width: 0; }
   .vd-tt { height: 32px; padding: 0 12px; border: none; border-radius: calc(16px * var(--rk, 1)); background: var(--accent-soft); color: var(--accent); font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
   .vd-tt:disabled { cursor: progress; }

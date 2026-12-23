@@ -58,6 +58,9 @@ if ($mt -notmatch 'dataExtractionRules') {
 
 # 1c. MainActivity that asks for local-network access on Android 17+.
 $x = [IO.File]::ReadAllText($m)
+if ($x -notmatch 'android:enableOnBackInvokedCallback') {
+  $x = ([regex]'<application').Replace($x, '<application android:enableOnBackInvokedCallback="true"', 1)
+}
 foreach ($permission in @('ACCESS_NETWORK_STATE', 'BLUETOOTH_ADVERTISE')) {
   $name = "android.permission.$permission"
   if (-not $x.Contains($name)) {
@@ -69,6 +72,7 @@ foreach ($permission in @('ACCESS_NETWORK_STATE', 'BLUETOOTH_ADVERTISE')) {
 $ma = Get-ChildItem -Path (Join-Path $app 'src\main\java') -Recurse -Filter MainActivity.kt | Select-Object -First 1
 if ($ma) {
   Copy-Item (Join-Path $PSScriptRoot 'MainActivity.kt') $ma.FullName -Force
+  Copy-Item (Join-Path $PSScriptRoot 'AquaFilesPlugin.java') (Join-Path $ma.DirectoryName 'AquaFilesPlugin.java') -Force
   Write-Host '[patch] MainActivity requests local network access'
 }
 # 1c'. Nearby delivery over Bluetooth (crates\aqua-client-ui\src\mesh_android.rs).

@@ -605,7 +605,7 @@ impl MediaKind {
             _ => None,
         }
     }
-    fn is_avatar(self) -> bool { matches!(self, Self::Avatar | Self::Avatar2 | Self::Avatar3 | Self::Avatar4 | Self::Avatar5) }
+    pub(crate) fn is_avatar(self) -> bool { matches!(self, Self::Avatar | Self::Avatar2 | Self::Avatar3 | Self::Avatar4 | Self::Avatar5) }
     fn is_banner(self) -> bool { matches!(self, Self::Banner | Self::Banner2 | Self::Banner3) }
 }
 
@@ -1458,6 +1458,13 @@ impl Directory {
     }
 
     // ---- profile images (avatar / banner) ----
+
+    pub(crate) fn authenticated_uid(&self, username: &str, dh: &[u8; 32]) -> Result<Option<String>, DirError> {
+        let username = username.trim().to_lowercase();
+        let db = self.db.lock().unwrap();
+        Self::check_owner(&db, &username, dh)?;
+        Ok(db.query_row("SELECT uid FROM users WHERE username=?1", [&username], |r| r.get(0)).optional()?)
+    }
 
     /// Store the owner's avatar or banner. Returns the new version number.
     /// Images are public: anyone can fetch them, like the rest of the card.

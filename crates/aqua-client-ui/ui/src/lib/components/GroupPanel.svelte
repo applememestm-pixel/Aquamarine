@@ -6,6 +6,8 @@
 </script>
 
 <script lang="ts">
+  import ChatDetailActions, { type DetailAction } from "./ChatDetailActions.svelte";
+  import ProfileMedia, { isProfileVideo } from "./ProfileMedia.svelte";
   import Select from "./Select.svelte";
   import ColorInput from "./ColorInput.svelte";
   import { t, tr, tn } from "../i18n";
@@ -20,9 +22,8 @@
   import { groupMap, groupMedia, refreshGroups, requestJoinGroup } from "../groups";
   import { openFileDialog } from "../dialog";
   import { cropImage } from "./ImageCropper.svelte";
-  import { streamSrc } from "../media";
   import { askConfirm } from "./Confirm.svelte";
-  import { activeChat, activeMessages } from "../stores";
+  import { activeChat, activeMessages, activeTab } from "../stores";
   import type { ChatMessage } from "../types";
   import { info, selectChat, backToList } from "../stores";
   import { api } from "../tauri";
@@ -30,17 +31,21 @@
   import { profile, updateProfile } from "../profile";
   import { publishMyProfile, avatars } from "../people";
   import { openLightbox } from "./Lightbox.svelte";
-  import { mutedChats, setMuted } from "../chatPrefs";
+  import { markedUnread, mutedChats, setMarkedUnread, setMuted } from "../chatPrefs";
   import { reactionPack, quickReactions, reactionUrl, parseReaction } from "../reactionPack";
   import { CLAN_BADGES, CLAN_COLORS, badgeSvg } from "../clanBadges";
   import { memberOf, isAdmin, isOwner, can, tagOf, shareLink, ALL_RIGHTS, DEFAULT_ROOMS } from "../groupRules";
   import type { Room } from "../types";
   import { rolesOn, rolesOf, memberRoles, memberRoleIds, roleColor, hasPerm, canManageRole, outranks, rank, everyoneRole, PERM_GROUPS, ROLE_COLORS, ROOM_PERMS, type Role, type PermKey } from "../roles";
   import AnimatedMedia from "./AnimatedMedia.svelte";
+  import SharedMedia from "./SharedMedia.svelte";
+  import { isAnimatedWebp } from "../media";
+  import { joinGroupCall } from "../groupCall";
+  import { pins, pinnedIds, pinScope } from "../messageMeta";
   import ClanTag from "./ClanTag.svelte";
   import type { AdminRights, Group, GroupMember, Perm, LinkedChat } from "../types";
 
-  type Page = "room-edit" | "roles" | "role-edit" | "room-perms" | "rooms" | "info" | "manage" | "type" | "perms" | "reactions" | "admins" | "admin-edit" | "members" | "banned" | "requests" | "clan" | "log" | "chats-add" | "suggested";
+  type Page = "media" | "pinned" | "polls" | "room-edit" | "roles" | "role-edit" | "room-perms" | "rooms" | "info" | "manage" | "type" | "perms" | "reactions" | "admins" | "admin-edit" | "members" | "banned" | "requests" | "clan" | "log" | "chats-add" | "suggested";
   let page = $state<Page>("info");
   let stack: Page[] = [];
   let editUser = $state("");
@@ -101,18 +106,20 @@
   let dTitle = $state(""), dDesc = $state(""), dLink = $state("");
   let dRules = $state(""), dWelcome = $state(""), dAccent = $state("");
   let lastId = "";
+  let detailActions = $state.raw<DetailAction[]>([]);
   $effect(() => {
     const g = group;
-    if (!$groupPanelId) { lastId = ""; page = "info"; stack = []; return; }
+    if (!$groupPanelId) { lastId = ""; page = "info"; stack = []; detailActions = []; return; }
     if (g && g.id !== lastId) {
       lastId = g.id;
       page = "info"; stack = [];
       resetDrafts(g);
       const st = get(groupPanelStart);
+      detailActions = st?.actions ?? [];
       if (st) {
         groupPanelStart.set(null);
         if (st.room) { editRoomId = st.room; permRoomId = st.room; }
-        stack = st.page === "rooms" ? ["info"] : ["info", "rooms"];
+        stack = st.page === "info" ? [] : st.page === "rooms" ? ["info"] : ["info", "rooms"];
         page = st.page as Page;
       }
     }
@@ -219,42 +226,39 @@
 
   // ---- photo & banner --------------------------------------------------
   let uploading = $state<"" | "photo" | "banner">("");
-  const isVid = (u: string) => /\.(webm|mp4|mov|mkv|m4v)(\?|$)/i.test(u);
+  const isVid = isProfileVideo;
   async function pickGroupImage(kind: "photo" | "banner") {
-    if (!group) return;
+    if (!group || uploading) return;
+    const gid = group.id;
+    uploading = kind;
     try {
       const result = await openFileDialog({
         multiple: false, directory: false, title: tr(kind === "photo" ? "Pick a photo" : "Pick a banner"),
-        filters: kind === "banner"
-          ? [{ name: tr("Images, GIFs, short videos"), extensions: ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov", "mkv", "m4v"] }]
-          : [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }],
+        filters: [{ name: tr("Images, GIFs, short videos"), extensions: ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov", "mkv", "m4v"] }],
       });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
+      const path = Array.isArray(result) ? result[0] : result;
       if (!path) return;
-      let file = path;
-      let keep = false;
-      const animated = /\.(gif|mp4|webm|mov|mkv|m4v)$/i.test(path);
-      if (kind === "banner" && animated) {
-        // GIFs and clips become a silent 3:1 WebM loop (≤ 8 s, ≤ 4 MB).
-        uploading = kind;
-        file = await api.prepareBannerVideo(path);
-        keep = true;
-      } else if (kind === "photo" && animated && !path.toLowerCase().endsWith(".gif")) {
-        showToast(tr("A group photo can be a picture or a GIF"));
-        return;
-      } else if (!animated) {
-        // Animated GIFs go as they are; stills are cropped and re-encoded.
-        const raw = await api.readUserImage(path);
-        const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-        const blob = await cropImage(src, kind === "photo"
-          ? { aspect: 1, round: true, outWidth: 512, title: tr("Position the photo") }
-          : { aspect: 3, outWidth: 1500, title: tr("Position the banner") });
-        URL.revokeObjectURL(src);
-        if (!blob) return;
-        file = await api.saveTempFile(`${group.id}-${kind}.webp`, Array.from(new Uint8Array(await blob.arrayBuffer())));
+      let file = /^\w+:\/\//.test(path) ? await api.pickedMediaPath(path) : path;
+      const video = isVid(file);
+      const gif = /\.gif$/i.test(file);
+      if (video || (kind === "banner" && gif)) {
+        file = await api.prepareBannerVideo(file, kind === "photo");
+      } else if (!video && !gif) {
+        const raw = Uint8Array.from(await api.readUserImage(file));
+        if (!isAnimatedWebp(raw)) {
+          const src = URL.createObjectURL(new Blob([raw]));
+          try {
+            const blob = await cropImage(src, kind === "photo"
+              ? { aspect: 1, round: true, outWidth: 512, title: tr("Position the photo") }
+              : { aspect: 3, outWidth: 1500, title: tr("Position the banner") });
+            if (!blob) return;
+            file = await api.saveTempFile(`${gid}-${kind}.webp`, Array.from(new Uint8Array(await blob.arrayBuffer())));
+          } finally { URL.revokeObjectURL(src); }
+        }
       }
-      uploading = kind;
-      const m = await api.uploadAttachment(group.id, file, keep);
+      if ($groupPanelId !== gid) return;
+      const m = await api.uploadAttachment(gid, file, video || kind === "banner");
+      if ($groupPanelId !== gid) return;
       await commit((g) => { g[kind] = m; }, kind === "photo" ? "changed the photo" : "changed the banner");
       showToast(tr(kind === "photo" ? "Photo updated" : "Banner updated"));
     } catch (e) {
@@ -419,6 +423,30 @@
     if (!gid || gid === $activeChat?.id || loadedMsgs.gid === gid) return;
     void api.getMessages(gid).then((list) => { loadedMsgs = { gid, list }; }).catch(() => {});
   });
+  const roomMessages = $derived(group?.id === $activeChat?.id ? $activeMessages : group?.id === loadedMsgs.gid ? loadedMsgs.list : []);
+  const roomPinned = $derived(group ? pinnedIds(pinScope(group.id), $pins) : []);
+  const polls = $derived(roomMessages.filter((message) => message.kind.type === "poll" && !message.meta?.deleted));
+  const pinnedMessages = $derived(roomPinned.flatMap((id) => {
+    const message = roomMessages.find((row) => row.id === id && !row.meta?.deleted);
+    return message ? [message] : [];
+  }));
+  function messageLabel(message: ChatMessage) {
+    if (message.kind.type === "text") return message.kind.content.text;
+    if (message.kind.type === "poll") return message.kind.content.question;
+    if (message.kind.type === "file") return message.kind.content.name;
+    return tr("Message");
+  }
+  async function jumpFromInfo(message: ChatMessage) {
+    if (!group) return;
+    const id = group.id;
+    closeGroupPanel();
+    if ($activeChat?.id !== id) {
+      activeTab.set("chats");
+      await selectChat(id);
+    }
+    window.dispatchEvent(new CustomEvent("aqua:jump", { detail: message.id }));
+  }
+
   let stats = $derived.by(() => {
     if (!group) return null;
     const msgs = group.id === $activeChat?.id ? $activeMessages : loadedMsgs.gid === group.id ? loadedMsgs.list : [];
@@ -468,6 +496,14 @@
       showToast(`Could not leave: ${e}`, 5000);
     } finally {
       busy = false;
+    }
+  }
+
+  async function shareRoom() {
+    if (!group || !navigator.share) { await copyLink(); return; }
+    try { await navigator.share({ title: group.title, text: shareLink(group) }); }
+    catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError")) await copyLink();
     }
   }
 
@@ -644,7 +680,7 @@
   const showMembers = $derived(!!group && (admin || basic || !group.settings.hide_members));
 
   const PAGE_TITLE: Record<Page, string> = {
-    info: "", manage: "Edit", type: "Type & link", perms: "Permissions", reactions: "Reactions",
+    info: "", media: "Shared media & files", pinned: "Pinned messages", polls: "Polls", manage: "Edit", type: "Type & link", perms: "Permissions", reactions: "Reactions",
     admins: "Administrators", "admin-edit": "Admin rights", members: "Members", banned: "Removed users",
     requests: "Join requests", clan: "Server tag", log: "Recent actions", rooms: "Rooms", "room-edit": "Room settings",
     roles: "Roles", "role-edit": "Edit role", "room-perms": "Room permissions",
@@ -685,38 +721,42 @@
 }} />
 
 {#if $groupPanelId && group}
-  <div class="backdrop" class:phone-manage={IS_MOBILE && page === "manage"} role="button" tabindex="-1"
+  <div class="backdrop" class:phone-info={IS_MOBILE} class:phone-manage={IS_MOBILE && page === "manage"} role="button" tabindex="-1"
        onclick={(e) => { if ((e.target as HTMLElement).classList.contains('backdrop')) closeGroupPanel(); }}
        onkeydown={() => {}}>
-    <div class="sheet" role="dialog" aria-modal="true" aria-label="{noun} info">
+    <div class="sheet" data-phone-full class:room-details={IS_MOBILE} role="dialog" aria-modal="true" aria-label="{noun} info">
       <div class="bar">
         {#if page !== "info"}
           <button data-back class="ib" onclick={back} aria-label={$t("Back")}>{@html I.back}</button>
           <span class="bar-t">{$t(PAGE_TITLE[page])}</span>
         {:else}
+          {#if IS_MOBILE}<button data-back class="ib room-back" onclick={closeGroupPanel} aria-label={$t("Back")}>{@html I.back}</button>{/if}
           <span class="bar-t">{$t(isChannel ? "Channel info" : isCommunity ? "Community" : "Group info")}</span>
         {/if}
         <span class="sp"></span>
         {#if page === "info" && admin}
           <button class="ib" onclick={() => { resetDrafts(group); go("manage"); }} title={$t("Manage")} aria-label={$t("Manage")}>{@html I.pencil}</button>
         {/if}
-        <button data-x class="ib x" onclick={closeGroupPanel} aria-label={$t("Close")}>×</button>
+        {#if !IS_MOBILE}<button data-x class="ib x" onclick={closeGroupPanel} aria-label={$t("Close")}>×</button>{/if}
       </div>
 
-      <div class="body">
+      <div class="body" class:room-info={IS_MOBILE && page === "info"}>
       {#if page === "info"}
         {#if media.banner || group.accent}
-          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div class="gbanner" class:zoom={!!media.banner} onclick={() => { if (media.banner) openLightbox({ url: media.banner, kind: isVid(media.banner) ? "video" : "image", name: group.title }); }}
-            style:background={media.banner && !isVid(media.banner) ? `center / cover no-repeat url("${media.banner}")` : `linear-gradient(135deg, ${group.accent ?? "#223"}, color-mix(in srgb, ${group.accent ?? "#223"} 40%, #000))`}>
-            {#if media.banner && isVid(media.banner)}<video class="gb-vid" use:streamSrc={media.banner} muted loop autoplay playsinline></video>{/if}
-          </div>
+          {#if media.banner}
+            <button type="button" class="gbanner zoom" aria-label={$t("Open banner")}
+              onclick={() => { if (media.banner) openLightbox({ url: media.banner, kind: isVid(media.banner) ? "video" : "image", name: group.title }); }}>
+              <ProfileMedia url={media.banner} />
+            </button>
+          {:else}
+            <div class="gbanner" style:background={group.accent}></div>
+          {/if}
         {/if}
         <div class="hero" class:over={!!(media.banner || group.accent)}>
           {#if media.photo}
             <!-- Tap: the photo full screen (as in a person's profile). -->
             <button class="ava-btn" onclick={() => { if (media.photo) openLightbox({ url: media.photo, kind: isVid(media.photo) ? "video" : "image", name: group.title }); }} aria-label={$t("Open")}>
-              <img class="ava img" src={media.photo} alt="" style:--ring={group.accent ?? "transparent"} />
+              <span class="ava img" style:--ring={group.accent ?? "transparent"}><ProfileMedia url={media.photo} /></span>
             </button>
           {:else}
             <span class="ava" style:background={group.gradient} style:--ring={group.accent ?? "transparent"}>{group.title.charAt(0).toUpperCase()}</span>
@@ -726,7 +766,61 @@
             <div class="sub">{#if !isChannel}<span class="kind">{$t(basic ? "Group" : isCommunity ? "Community" : "Server")}</span> · {/if}{$tn(group.members.length, isChannel ? "subscriber" : "member")}{$t(group.settings.is_public ? " · public" : " · private")}{group.settings.protected_content ? $t(" · protected") : ""}</div>
           </div>
         </div>
+        {#if IS_MOBILE && !isCommunity}
+          {@const muted = $mutedChats.has(group.id)}
+          {@const gid = group.id}
+          {@const isMember = !!memberOf(group, me)}
+          {@const mayInvite = isMember && (owner || can(group, me, "invite_users") || group.settings.add_members === "all")}
+          <div class="room-actions">
+            <button type="button" aria-pressed={muted} onclick={() => setMuted(gid)}>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 6-2 7-2 7h16s-2-1-2-7m-8 11a2 2 0 0 0 4 0"/>{#if muted}<path d="m3 3 18 18"/>{/if}</svg>
+              {$t(muted ? "Unmute" : "Mute")}
+            </button>
+            {#if isMember && (!isChannel || admin)}
+              <button type="button" onclick={() => { closeGroupPanel(); void joinGroupCall(gid, { video: true }); }}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>
+                {$t("Video chat")}
+              </button>
+            {/if}
+            {#if mayInvite}
+              <button type="button" onclick={() => go("members")}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 19v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2m4-13v6m-3-3h6"/></svg>
+                {$t("Invite people")}
+              </button>
+            {/if}
+            {#if mayInvite || group.settings.is_public}
+              <button type="button" onclick={shareRoom}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m10 14 4-4m-5 7-1 1a4 4 0 0 1-6-6l4-4a4 4 0 0 1 5 0m4-1 1-1a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-5 0"/></svg>
+                {$t("Share")}
+              </button>
+            {/if}
+          </div>
+          {#if isMember}
+            <div class="card room-card">
+              <div class="ct">{$t("Shared content")}</div>
+              {@render row("Shared media & files", "", () => go("media"))}
+              {@render row("Pinned messages", String(roomPinned.length), () => go("pinned"))}
+              {@render row("Polls", String(polls.length), () => go("polls"))}
+            </div>
+          {/if}
+          <div class="card room-card">
+            <div class="ct">{$t("People and access")}</div>
+            {#if showMembers}{@render row(isChannel ? "Subscribers" : "Members", String(group.members.length), () => go("members"))}{/if}
+            {#if admin}
+              {@render row(rolesOn(group) ? "Roles" : "Permissions", "", () => go(group && rolesOn(group) ? "roles" : "perms"))}
+            {/if}
+            <div class="room-fact"><span>{$t("Chat history for new members")}</span><small>{$t(group.settings.history_visible ? "Visible" : "Hidden")}</small></div>
+          </div>
+          <div class="card room-card">
+            <div class="ct">{$t("On this device")}</div>
+            {@render toggle("Notifications", "", !muted, () => setMuted(gid))}
+            {@render toggle("Mark as unread", "", $markedUnread.has(gid), () => setMarkedUnread(gid))}
+          </div>
+        {/if}
         {#if group.description}<p class="desc">{group.description}</p>{/if}
+        {#if detailActions.length}
+          <ChatDetailActions actions={detailActions} onchoose={(action) => { closeGroupPanel(); action.run(); }} />
+        {/if}
         {#if admin && group.requests?.length}
           <div class="card">{@render row("Join requests", `${group.requests.length}`, () => go("requests"), "#FF2D55")}</div>
         {/if}
@@ -783,12 +877,7 @@
             {#if activeOffer?.to === me}
               <button class="row" disabled={transferBusy} onclick={acceptOwnership}>{$t("Accept ownership")}</button>
             {:else if owner}
-              <select aria-label={$t("New owner")} bind:value={successor}>
-                <option value="">{$t("Choose a member")}</option>
-                {#each group.members.filter(m => m.username !== me && !group?.banned?.includes(m.username)) as member (member.username)}
-                  <option value={member.username}>@{member.username}</option>
-                {/each}
-              </select>
+              <Select label={$t("New owner")} bind:value={successor} options={[{value:"",label:$t("Choose a member")},...group.members.filter(m => m.username !== me && !group?.banned?.includes(m.username)).map(m => ({value:m.username,label:"@"+m.username}))]} />
               <button class="row" disabled={!successor || transferBusy} onclick={offerOwnership}>{$t("Send offer")}</button>
             {/if}
           </div>
@@ -801,7 +890,7 @@
           </details>
         {/if}
 
-        {#if stats && stats.total > 0 && !isChannel}
+        {#if stats && stats.total > 0 && !isChannel && (!IS_MOBILE || isCommunity)}
           <div class="card">
             <div class="ct">{$t("Activity")}</div>
             <div class="stat-row">
@@ -821,6 +910,7 @@
           </div>
         {/if}
 
+        {#if !IS_MOBILE || isCommunity}
         <div class="card">
           <button class="row" onclick={copyLink}>
             <span class="rl">{$t("Invite link")}<span class="rs mono">{shareLink(group).slice(0, 46)}…</span></span>
@@ -828,6 +918,7 @@
           </button>
           {@render toggle("Notifications", $mutedChats.has(group.id) ? "Muted — no sound for new messages" : "On", !$mutedChats.has(group.id), () => setMuted(group.id))}
         </div>
+        {/if}
 
         {#if !isChannel}
           <div class="card">
@@ -861,7 +952,7 @@
           </div>
         {/if}
 
-        {#if showMembers}
+        {#if showMembers && (!IS_MOBILE || isCommunity)}
           <div class="card">
             <div class="ct">{$t(isChannel ? "Subscribers" : "Members")}</div>
             {#each filteredMembers.slice(0, 50) as m, mi (m.username)}
@@ -879,6 +970,32 @@
 
         <button class="danger-btn" onclick={leave} disabled={busy}>{owner ? `Delete and leave ${noun}` : `Leave ${noun}`}</button>
 
+        {#if IS_MOBILE}
+          <div class="card room-card room-id">
+            <button class="row" type="button" onclick={async () => {
+              const id = group?.id;
+              if (!id) return;
+              try { await navigator.clipboard.writeText(id); showToast(tr("Copied")); }
+              catch { showToast(tr("Copy blocked")); }
+            }}>
+              <span class="rl">{$t("Chat ID")}<span class="rs mono">{group.id}</span></span>
+              <span class="rv">{$t("Copy")}</span>
+            </button>
+          </div>
+        {/if}
+      {:else if page === "media"}
+        <SharedMedia peerId={group.id} title={group.title} />
+      {:else if page === "pinned" || page === "polls"}
+        <div class="card room-card">
+          {#each (page === "pinned" ? pinnedMessages : polls) as message (message.id)}
+            <button class="row" type="button" onclick={() => void jumpFromInfo(message)}>
+              <span class="rl"><span class="room-message">{messageLabel(message)}</span><span class="rs">{message.from} · {message.time}</span></span>
+              <span class="chev">›</span>
+            </button>
+          {:else}
+            <div class="note">{$t(page === "pinned" ? "No pinned messages" : "No polls in this chat")}</div>
+          {/each}
+        </div>
       {:else if page === "chats-add"}
         <div class="card">
           <div class="note">{$t(admin ? "Your groups and channels where you're an admin." : addChats === "all" ? "Your groups and channels where you're an admin — they join the community right away." : "Your groups and channels where you're an admin — the community's admins will look at them.")}</div>
@@ -909,13 +1026,13 @@
         {#if can(group, me, "change_info")}
           <div class="card media-edit">
             <div class="me-banner" style:background={media.banner && !isVid(media.banner) ? `center / cover no-repeat url("${media.banner}")` : (group.accent ? group.accent : "var(--surface-2, #2a2f3a)")}>
-              {#if media.banner && isVid(media.banner)}<video class="gb-vid" use:streamSrc={media.banner} muted loop autoplay playsinline></video>{/if}
+              {#if media.banner && isVid(media.banner)}<ProfileMedia class="gb-vid" url={media.banner} />{/if}
               <button class="me-btn" onclick={() => pickGroupImage("banner")} disabled={!!uploading}>{$t(uploading === "banner" ? "Uploading…" : media.banner ? "Change banner" : "Add banner")}</button>
               {#if group.banner}<button class="me-btn ghost" onclick={() => removeGroupImage("banner")} disabled={busy}>{$t("Remove")}</button>{/if}
             </div>
             <div class="me-photo">
               <button class="me-ava" onclick={() => pickGroupImage("photo")} disabled={!!uploading} title={$t("Change photo")}>
-                {#if media.photo}<img src={media.photo} alt="" />{:else}<span style:background={group.gradient}>{group.title.charAt(0).toUpperCase()}</span>{/if}
+                {#if media.photo}<ProfileMedia url={media.photo} />{:else}<span style:background={group.gradient}>{group.title.charAt(0).toUpperCase()}</span>{/if}
                 <i>{uploading === "photo" ? "…" : "📷"}</i>
               </button>
               <div class="me-actions">
@@ -983,12 +1100,7 @@
               <div class="row transfer">
                 <label>
                   {$t("Linked discussion group")}
-                  <select bind:value={discussionPick}>
-                    <option value="">{$t("No linked group")}</option>
-                    {#each discussions as discussion (discussion.id)}
-                      <option value={discussion.id}>{discussion.title}</option>
-                    {/each}
-                  </select>
+                  <Select label={$t("Discussion")} bind:value={discussionPick} options={[{value:"",label:$t("No linked group")},...discussions.map(d => ({value:d.id,label:d.title}))]} />
                 </label>
                 <button disabled={busy || discussionPick === (group.settings.discussion_group ?? "")} onclick={() => changeDiscussion()}>{$t("Save")}</button>
                 <button disabled={busy} onclick={() => changeDiscussion(true)}>{$t("Create discussion group")}</button>
@@ -1436,14 +1548,49 @@
   .phone-manage .row { min-height: 48px; }
   .phone-manage .rv, .phone-manage .fld > span { color: var(--accent); }
 
+  .backdrop.phone-info { padding: 0; backdrop-filter: none; }
+  .room-details {
+    width: 100%; height: 100%; min-height: 0; border: 0; border-radius: 0; box-shadow: none;
+    padding: var(--sat, env(safe-area-inset-top, 0px)) var(--sar, env(safe-area-inset-right, 0px))
+      var(--sab, env(safe-area-inset-bottom, 0px)) var(--sal, env(safe-area-inset-left, 0px));
+  }
+  .room-details .bar { padding: 4px 12px; }
+  .room-details .ib { width: 44px; height: 44px; }
+  .room-details .ib :global(svg) { width: 22px; height: 22px; }
+  .room-info { padding: 16px 16px 18px; }
+  .room-info .hero { flex-direction: column; gap: 12px; padding: 7px 4px 14px; text-align: center; }
+  .room-info .gbanner { margin: -16px -16px 0; height: clamp(118px, 34vw, 200px); }
+  .room-info .gbanner.zoom { width: calc(100% + 32px); }
+  .room-info .hero.over { margin-top: -36px; }
+  .room-info .hero.over .hero-t { padding-top: 0; }
+  .room-info .hero .ava { width: 88px; height: 88px; border-radius: 28%; font-size: 34px; }
+  .room-info .hero .ava-btn { border-radius: 28%; }
+  .room-info .hero-t { min-width: 0; max-width: 100%; text-align: center; }
+  .room-info .hero h2 { display: block; font-size: 24px; overflow-wrap: anywhere; }
+  .room-info .sub { margin-top: 6px; color: var(--fg-muted); }
+  .room-actions { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 6px; margin: 0 0 16px; }
+  .room-actions button {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+    min-height: 58px; padding: 4px; border: 1px solid var(--border); border-radius: 12px;
+    background: var(--bg-surface); color: var(--fg); font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .room-actions button:active, .room-actions button[aria-pressed="true"] { background: var(--accent-soft); }
+  .room-actions svg { width: 20px; height: 20px; color: var(--accent); }
+  .room-details .room-card { padding: 4px 12px; border: 1px solid var(--border); border-radius: 12px; }
+  .room-card .row { min-height: 44px; }
+  .room-card .row + .row, .room-card .row + .room-fact { border-top: 1px solid var(--border); }
+  .room-fact { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 5px 12px; padding: 11px 0; font-size: 13px; }
+  .room-fact small { color: var(--fg-muted); }
+  .room-id .mono, .room-message { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+
   .hero { display: flex; gap: 14px; align-items: center; padding: 6px 4px 10px; }
   .ava { width: 64px; height: 64px; border-radius: var(--ava-r, 50%); display: grid; place-items: center; flex-shrink: 0;
          color: #06070C; font-weight: 800; font-size: 26px; box-shadow: 0 0 0 3px var(--ring, transparent); }
-  .ava.img { object-fit: cover; background: var(--bg-surface); }
-  .gb-vid { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; z-index: 0; }
+  .ava.img { overflow: hidden; background: var(--bg-surface); }
+  .me-banner :global(.gb-vid) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; z-index: 0; }
   .me-banner { position: relative; overflow: hidden; }
   .me-banner > :global(button) { position: relative; z-index: 1; }
-  .gbanner.zoom { cursor: zoom-in; }
+  .gbanner.zoom { display: block; width: calc(100% + 28px); padding: 0; border: none; cursor: zoom-in; }
   .ava-btn { padding: 0; border: none; background: none; cursor: zoom-in; border-radius: var(--ava-r, 50%); flex-shrink: 0; display: block; }
   .gbanner { position: relative; overflow: hidden; height: 120px; margin: -12px -14px 0; animation: gb-in .45s cubic-bezier(.2,.8,.2,1); }
   .hero.over { margin-top: -34px; position: relative; }
@@ -1474,7 +1621,7 @@
   .me-photo { display: flex; align-items: center; gap: 12px; padding: 0 12px; margin-top: -30px; }
   .me-ava { position: relative; width: 72px; height: 72px; border-radius: var(--ava-r, 50%); padding: 0; border: 4px solid var(--bg-surface);
             overflow: hidden; cursor: pointer; background: none; flex-shrink: 0; }
-  .me-ava img, .me-ava span { width: 100%; height: 100%; object-fit: cover; display: grid; place-items: center;
+  .me-ava :is(span, :global(img), :global(video)) { width: 100%; height: 100%; object-fit: cover; display: grid; place-items: center;
             font-weight: 800; font-size: 26px; color: #06070C; }
   .me-ava i { position: absolute; inset: 0; display: grid; place-items: center; background: rgba(0,0,0,.45);
               opacity: 0; transition: opacity .2s; font-style: normal; font-size: 20px; }

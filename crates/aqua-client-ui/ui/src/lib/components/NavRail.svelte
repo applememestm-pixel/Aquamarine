@@ -1,24 +1,149 @@
 <script lang="ts">
+  import { ownAvatar } from "../people";
+  import { avatarColors } from "../avatarDisplay";
   /**
-   * The rail: a column of sections on desktop; on phones a floating tab bar
-   * like the new Telegram — equal buttons, a highlight that slides between
-   * them, press-and-hold to drag the highlight and drop it on a section, and
-   * (as in exteraGram) it slips away while you scroll down and comes back
-   * when you scroll up.
+   * Desktop keeps the section rail. Phones use a left drawer for navigation,
+   * account switching, saved items, and utility actions.
    */
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
+  import { fade, fly } from "svelte/transition";
+  import { cubicOut } from "svelte/easing";
+  import { compositedMotionMs } from "../motion";
+  import ProfileMedia from "./ProfileMedia.svelte";
+  import { IS_MOBILE } from "../platform";
   import { appIconUrl } from "../appIcon";
-  import { t } from "../i18n";
+  import { t, tr } from "../i18n";
   import { icons } from "../icons";
-  import { activeTab, activeId, type NavTab } from "../stores";
-  import { openSettings, settingsOpen } from "../panels/settings";
+  import { activeTab, selectChat, type NavTab } from "../stores";
+  import { loadSettingsPanel, openSettings, settingsOpen } from "../panels/settings";
   import { musicOn } from "../music";
+  import { onBack } from "../back";
+  import { ghostModeActive, toggleGhostMode } from "../presence";
+  import { accounts, loadAccounts, switchAccount, accountsFull } from "../accounts";
+  import { info } from "../stores";
+  import { parseQr } from "../qr";
+  import { prefillServerQr } from "./NetworkSettings.svelte";
+  import { showToast } from "./Toast.svelte";
+  import { openProfile } from "./ProfileModal.svelte";
+  import { profile } from "../profile";
+  import { settings as themeSettings, toggleDayNight, shownMode } from "../theme";
+  import { scanQr } from "./QrScanner.svelte";
+  import { openNewChat } from "./NewChatSheet.svelte";
+  import { openArchivedChats } from "./ChatList.svelte";
+  import { acceptMeet } from "./MeetSheet.svelte";
 
-  let { settingsActions }: { settingsActions?: { go: (tab: NavTab) => void; home: () => void } } = $props();
+  import { drawerHidden } from "../drawerPrefs";
+  const outline = (path: string) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${path}"/></svg>`;
+  const drawerIcons = {
+    add: outline("M12 5v14M5 12h14"),
+    archive: outline("M4 5h16v4H4zM5 9v10h14V9M10 13h4"),
+    saved: outline("M6 4h12v16l-6-4-6 4z"),
+    ghost: outline("M5 20v-8a7 7 0 0 1 14 0v8l-3-2-4 2-4-2zM9 12h.01M15 12h.01"),
+    qr: outline("M3 8V3h5m8 0h5v5m0 8v5h-5m-8 0H3v-5m4-4h10"),
+    light: outline("M12 3v2m0 14v2M3 12h2m14 0h2M6 6l1 1m10 10 1 1m0-12-1 1M7 17l-1 1m10-5a4 4 0 1 1-8 0 4 4 0 0 1 8 0"),
+    dark: outline("M20 15a8.6 8.6 0 0 1-11-11 8.6 8.6 0 1 0 11 11z"),
+  };
+
+  let drawerOpen = $state(false);
+  let drawerColors = $state<[string, string]>();
+  let sampledAvatar = "";
+  $effect(() => {
+    const url = $profile.avatar_url || "";
+    if (sampledAvatar !== url) drawerColors = undefined;
+    if (!drawerOpen || $drawerHidden.includes("profile") || !url || sampledAvatar === url) return;
+    let current = true;
+    void avatarColors(url).then((colors) => {
+      if (!current) return;
+      sampledAvatar = url;
+      drawerColors = colors;
+    }).catch(() => {});
+    return () => { current = false; };
+  });
+  let drawerEl = $state<HTMLElement | null>(null);
+  let drawerTrigger: HTMLElement | null = null;
+  let swipe: { x: number; y: number; closing: boolean } | null = null;
+  function closeDrawer(restoreFocus = true) {
+    if (!drawerOpen) return;
+    drawerOpen = false;
+    if (drawerEl) drawerEl.inert = true;
+    const scrim = drawerEl?.parentElement;
+    if (scrim) scrim.style.pointerEvents = "none";
+    if (restoreFocus) drawerTrigger?.focus({ preventScroll: true });
+    drawerTrigger = null;
+  }
+  $effect(() => { if (drawerOpen) return onBack(() => closeDrawer()); });
+  async function openDrawer() {
+    if (!phone || drawerOpen) return;
+    drawerTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    drawerOpen = true;
+    // Let the compositor paint the opening frame before IPC and module evaluation.
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (!drawerOpen) return;
+      void loadAccounts();
+      setTimeout(() => {
+        if (drawerOpen) void loadSettingsPanel().catch(() => {});
+      }, 220);
+    }));
+    await tick();
+    if (!drawerOpen || !drawerEl) return;
+    drawerEl.inert = false;
+    const scrim = drawerEl.parentElement;
+    if (scrim) scrim.style.pointerEvents = "";
+    drawerEl.focus({ preventScroll: true });
+  }
+  function drawerKeys(e: KeyboardEvent) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeDrawer();
+    } else if (e.key === "Tab") {
+      const items = drawerEl?.querySelectorAll<HTMLElement>("button:not(:disabled)");
+      if (!items?.length) return;
+      const edge = e.shiftKey ? items[0] : items[items.length - 1];
+      if (document.activeElement === edge || document.activeElement === drawerEl && e.shiftKey) {
+        e.preventDefault();
+        (e.shiftKey ? items[items.length - 1] : items[0]).focus();
+      }
+    }
+  }
+  onMount(() => {
+    const open = () => void openDrawer();
+    const start = (e: TouchEvent) => {
+      const touch = e.touches[0];
+      const target = e.target;
+      const blocked = document.body.classList.contains("chat-open") || document.body.classList.contains("settings-open")
+        || document.querySelector('[aria-modal="true"]');
+      const fromDrawer = target instanceof Node && drawerEl?.contains(target);
+      swipe = phone && e.touches.length === 1 && (drawerOpen ? fromDrawer : !blocked && !(target instanceof Element && target.closest(".chats[data-search], [data-hscroll], .search-tabs, .sh-freq")) && $activeTab === "chats" &&
+        (touch.clientX <= 24 || (!document.querySelector(".folder-tab ~ .folder-tab.active") &&
+        !(target instanceof Element && target.closest("input, textarea, .folder-tab, [contenteditable], .stories")))))
+        ? { x: touch.clientX, y: touch.clientY, closing: drawerOpen } : null;
+    };
+    const end = (e: TouchEvent) => {
+      const from = swipe;
+      swipe = null;
+      if (!from || from.closing !== drawerOpen) return;
+      const touch = e.changedTouches[0];
+      if (!touch) return;
+      const travel = (touch.clientX - from.x) * (from.closing ? -1 : 1);
+      if (travel < 56 || travel < Math.abs(touch.clientY - from.y) * 1.5) return;
+      if (from.closing) closeDrawer();
+      else void openDrawer();
+    };
+    const cancel = () => { swipe = null; };
+    window.addEventListener("aquamarine:open-drawer", open);
+    window.addEventListener("touchstart", start, { passive: true });
+    window.addEventListener("touchend", end, { passive: true });
+    window.addEventListener("touchcancel", cancel);
+    return () => {
+      window.removeEventListener("aquamarine:open-drawer", open);
+      window.removeEventListener("touchstart", start);
+      window.removeEventListener("touchend", end);
+      window.removeEventListener("touchcancel", cancel);
+    };
+  });
 
   type Item = { id: string; label: string; svg: string; tab?: NavTab; mobileOnly?: boolean; desktopOnly?: boolean };
-  // Phones get four: Chats, Files, Contacts (with recent calls inside, like
-  // Telegram) and Settings; your profile is the avatar on the main page.
   const all: Item[] = [
     { id: "chats", label: "Chats", svg: icons.chats, tab: "chats" },
     { id: "calls", label: "Calls", svg: icons.phone, tab: "calls", desktopOnly: true },
@@ -29,142 +154,110 @@
   const mq = typeof window !== "undefined" ? matchMedia("(max-width: 720px)") : null;
   let phone = $state(!!mq?.matches);
   onMount(() => {
-    const on = () => (phone = !!mq?.matches);
+    const on = () => { phone = !!mq?.matches; if (!phone) closeDrawer(false); };
     mq?.addEventListener("change", on);
     return () => mq?.removeEventListener("change", on);
   });
   // The Navidrome add-on (lib/music.ts) adds Music while it's on — on
   // phones and in the computer's side bar (it was phones only).
   const music: Item = { id: "music", label: "Music", svg: icons.music, tab: "music" };
-  const items = $derived(($musicOn ? [...all.slice(0, -1), music, all[all.length - 1]] : all).filter((i) => (phone ? !i.desktopOnly : !i.mobileOnly)));
-
-  function activate(it: Item) {
-    if (settingsActions) {
-      if (it.tab) settingsActions.go(it.tab);
-      else settingsActions.home();
+  const drawerItems = $derived([...all.filter((i) => i.tab), ...($musicOn ? [music] : []), all.find((i) => i.id === "settings")!]);
+  async function scanFromDrawer() {
+    closeDrawer(false);
+    const text = await scanQr();
+    if (!text) return;
+    if (/^(aqua:meet\?|AQUA:M2:)/i.test(text)) {
+      void acceptMeet(text).catch((error) => showToast(String(error)));
       return;
     }
-    if (it.tab) activeTab.set(it.tab);
-    else if (it.id === "settings") openSettings();
+    const result = parseQr(text);
+    if (result?.kind === "user") {
+      const activeServer = $info?.server_url?.replace(/\/+$/, "");
+      if (result.server && result.server.replace(/\/+$/, "") !== activeServer) {
+        prefillServerQr({ kind: "server", url: result.server });
+        showToast(tr("Connect to the profile's server and scan its QR code again."));
+      } else {
+        openNewChat("@" + result.username);
+      }
+    } else if (result?.kind === "server" || result?.kind === "join") {
+      prefillServerQr(result);
+    } else {
+      showToast(tr(result?.kind === "key" ? "Scan this code from Verify key in the contact's chat." : "Unrecognized Aquamarine QR code"));
+    }
   }
-  // On phones the calls list lives under Contacts.
-  const shownTab = $derived(phone && $activeTab === "calls" ? "contacts" : $activeTab);
-  const activeIndex = $derived(Math.max(0, items.findIndex((i) => settingsActions ? i.id === "settings" : i.tab === shownTab)));
-
-  // ---- press and hold: drag the highlight, drop it on a section ----
-  let bar: HTMLElement | undefined = $state();
-  let dragX = $state<number | null>(null);   // pill centre while dragging (px in the bar)
-  let holdTimer: ReturnType<typeof setTimeout> | null = null;
-  let pressX = 0, pressY = 0, swallowClick = false, lastIdx = -1;
-  const mobile = () => phone;
-  function idxAt(x: number): number {
-    if (!bar) return 0;
-    const r = bar.getBoundingClientRect();
-    const w = (r.width - 8) / items.length;
-    return Math.max(0, Math.min(items.length - 1, Math.floor((x - r.left - 4) / w)));
-  }
-  function down(e: PointerEvent) {
-    if (!mobile() || !bar) return;
-    pressX = e.clientX; pressY = e.clientY;
-    holdTimer = setTimeout(() => {
-      holdTimer = null;
-      const r = bar!.getBoundingClientRect();
-      dragX = pressX - r.left;
-      lastIdx = idxAt(pressX);
-      try { navigator.vibrate?.(12); } catch { /* none */ }
-      try { bar!.setPointerCapture(e.pointerId); } catch { /* gone */ }
-    }, 260);
-  }
-  function move(e: PointerEvent) {
-    if (holdTimer && Math.hypot(e.clientX - pressX, e.clientY - pressY) > 10) { clearTimeout(holdTimer); holdTimer = null; }
-    if (dragX == null || !bar) return;
-    e.preventDefault();
-    const r = bar.getBoundingClientRect();
-    dragX = Math.max(30, Math.min(r.width - 30, e.clientX - r.left));
-    const i = idxAt(e.clientX);
-    if (i !== lastIdx) { lastIdx = i; try { navigator.vibrate?.(6); } catch { /* none */ } }
-  }
-  function up(e: PointerEvent) {
-    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
-    if (dragX == null) return;
-    const it = items[idxAt(e.clientX)];
-    dragX = null;
-    swallowClick = true;
-    setTimeout(() => (swallowClick = false), 0);
-    activate(it);
-  }
-  function cancel() { if (holdTimer) clearTimeout(holdTimer); holdTimer = null; dragX = null; }
-
-  // ---- exteraGram: hide while scrolling down, show when scrolling up ----
-  let hidden = $state(false);
-  onMount(() => {
-    if (settingsActions) return;
-    // Per element: where the current run of scrolling one way started.
-    // A finger scroll comes as many small steps (2–5 px a frame), so the
-    // distance is summed up — a "> 6 px per event" test never fired on a phone.
-    const last = new WeakMap<EventTarget, { y: number; anchor: number; dir: number }>();
-    const onScroll = (e: Event) => {
-      if (!mobile()) return;
-      const el = e.target as HTMLElement;
-      if (!el || !(el instanceof HTMLElement) || el.closest(".main-pane, .rail, [role=dialog]")) return;
-      const y = el.scrollTop;
-      const st = last.get(el) ?? { y, anchor: y, dir: 0 };
-      const dir = Math.sign(y - st.y);
-      if (dir && dir !== st.dir) { st.anchor = st.y; st.dir = dir; }
-      st.y = y;
-      last.set(el, st);
-      // Only a list long enough to scroll back up may hide it — in a short
-      // one the bar stayed away with no way to bring it back.
-      if (el.scrollHeight - el.clientHeight < 200 || !el.isConnected) { hidden = false; return; }
-      if (y < 40) hidden = false;
-      else if (y - st.anchor > 24) hidden = true;
-      else if (st.anchor - y > 24) hidden = false;
-    };
-    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    return () => document.removeEventListener("scroll", onScroll, { capture: true });
-  });
-  // A new section starts with the bar in view.
-  $effect(() => { void $activeTab; void $activeId; void $settingsOpen; hidden = false; });
-  $effect(() => { if (!settingsActions) document.documentElement.classList.toggle("dock-hidden", hidden); });
+  async function chooseAccount(slot: string) { try { await switchAccount(slot); closeDrawer(false); } catch { /* leave the menu open */ } }
+  const items = $derived(drawerItems.filter((item) => !item.mobileOnly));
+  function activate(item: Item) { if (item.tab) activeTab.set(item.tab); }
 </script>
 
-<aside
-  class="rail"
-  class:settings-rail={!!settingsActions}
-  class:hidden
-  class:dragging={dragX != null}
-  bind:this={bar}
-  style="--n: {items.length}; --i: {activeIndex}; {dragX != null ? `--drag-x: ${dragX}px;` : ''}"
-  onpointerdown={down}
-  onpointermove={move}
-  onpointerup={up}
-  onpointercancel={cancel}
-  oncontextmenu={(e) => { if (mobile()) e.preventDefault(); }}
->
-  <img class="brand" src={$appIconUrl} alt={$t("Aquamarine")} title={$t("Aquamarine")} draggable="false" />
-  <div class="rail-divider"></div>
-  <span class="pill" aria-hidden="true"></span>
+{#if phone && (!IS_MOBILE || $activeTab !== "chats")}
+  <button class="drawer-page-trigger drawer-trigger" aria-label={$t("Open menu")} aria-haspopup="dialog" aria-expanded={drawerOpen} onclick={openDrawer}>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+      <path d="M4 6h16M4 12h16M4 18h16" />
+    </svg>
+  </button>
+{/if}
 
-  {#each items as item, i (item.id)}
-    <button
-      class="nav-btn"
-      class:mobile-only={item.mobileOnly}
-      class:active={settingsActions ? item.id === "settings" : shownTab === item.tab}
-      class:hover={dragX != null && lastIdx === i}
-      aria-label={$t(item.label)}
-      data-label={$t(item.label)}
-      onclick={(e) => { if (swallowClick) { e.preventDefault(); return; } activate(item); }}
-    >
-      {@html item.svg}
-      <span class="nav-lbl">{$t(item.label)}</span>
-    </button>
-    {#if item.id === "contacts"}<div class="rail-spacer"></div>{/if}
-  {/each}
-</aside>
+{#if drawerOpen}
+  <div class="drawer-scrim" role="presentation" onclick={() => closeDrawer()} >
+    <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
+    <aside bind:this={drawerEl} class="mobile-drawer" data-own-back role="dialog" tabindex="-1" aria-modal="true" aria-label={$t("Navigation menu")} onclick={(e) => e.stopPropagation()} onkeydown={drawerKeys} transition:fly={{ x: -310, opacity: 1, duration: compositedMotionMs(185), easing: cubicOut }}>
+      <div class="drawer-profile" class:without-profile={$drawerHidden.includes("profile")}
+        style:--drawer-a={drawerColors?.[0] ?? $profile.banner_a}
+        style:--drawer-b={drawerColors?.[1] ?? $profile.banner_b}>
+      <div class="drawer-header">
+        <strong>{$t("Navigation menu")}</strong>
+        <button onclick={() => { closeDrawer(false); openSettings("drawer"); }} aria-label={$t("Customize sidebar")} title={$t("Customize sidebar")}>{@html icons.settings}</button>
+      </div>
+      {#if !$drawerHidden.includes("profile")}<button class="drawer-account" onclick={() => { closeDrawer(false); openProfile(); }}>
+        <span class="drawer-avatar">{#if $ownAvatar}<ProfileMedia url={$ownAvatar} />{:else}{(($profile.display_name && $profile.display_name !== "You") ? $profile.display_name : $info?.username || "?").charAt(0).toUpperCase()}{/if}</span>
+        <span class="drawer-account-copy"><strong>{$profile.display_name && $profile.display_name !== "You" ? $profile.display_name : ($info?.username || $t("Your account"))}</strong><small>@{$info?.username || ""}</small></span>
+        <span class="drawer-account-chevron" aria-hidden="true">›</span>
+      </button>{/if}
+      </div>
+      {#if !$drawerHidden.includes("accounts") && $accounts.length > 1}<div class="drawer-accounts">{#each $accounts.filter((a) => !a.active) as account (account.slot)}<button onclick={() => chooseAccount(account.slot)}><span class="drawer-account-dot">{(account.username || "?").charAt(0).toUpperCase()}</span>{account.username || $t("Switch account")}</button>{/each}</div>{/if}
+      {#if !$drawerHidden.includes("add")}<button class="drawer-item drawer-add-account" disabled={$accountsFull} onclick={() => chooseAccount("new")}>{@html drawerIcons.add}<span>{$t("Add account")}</span></button>{/if}
+      <div class="drawer-divider"></div>
+      <nav aria-label={$t("Sections")}>{#each drawerItems.filter((item) => !$drawerHidden.some((id) => id === item.id)) as item (item.id)}
+        <button class="drawer-item" class:active={$activeTab === item.tab || (item.id === "settings" && $settingsOpen)} onclick={() => { closeDrawer(false); if (item.id === "settings") openSettings(); else if (item.tab) activeTab.set(item.tab); }}>{@html item.svg}<span>{$t(item.label)}</span></button>
+      {/each}</nav>
+      <div class="drawer-divider"></div>
+      {#if !$drawerHidden.includes("archive")}<button class="drawer-item" onclick={() => { closeDrawer(false); activeTab.set("chats"); openArchivedChats(); }}>{@html drawerIcons.archive}<span>{$t("Archived chats")}</span></button>{/if}
+      {#if !$drawerHidden.includes("saved")}<button class="drawer-item" onclick={() => { closeDrawer(false); activeTab.set("chats"); void selectChat("__saved__"); }}>{@html drawerIcons.saved}<span>{$t("Saved Messages")}</span></button>{/if}
+      {#if !$drawerHidden.includes("ghost")}
+        <div class="drawer-ghost">
+          <button class="drawer-item" class:active={$ghostModeActive} type="button" role="switch"
+            aria-label={$t("Ghost mode")} aria-checked={$ghostModeActive} onclick={toggleGhostMode}>
+            {@html drawerIcons.ghost}
+            <span>{$t("Ghost mode")}</span>
+            <small class="ghost-state">{$t($ghostModeActive ? "On" : "Off")}</small>
+          </button>
+          <button class="drawer-item ghost-settings" type="button" aria-label={$t("Ghost mode settings")}
+            title={$t("Ghost mode settings")} onclick={() => { closeDrawer(false); openSettings("ghost"); }}>
+            {@html icons.settings}
+          </button>
+        </div>
+      {/if}
+      {#if !$drawerHidden.includes("qr")}<button class="drawer-item" onclick={scanFromDrawer}>{@html drawerIcons.qr}<span>{$t("Scan QR code")}</span></button>{/if}
+      {#if !$drawerHidden.includes("theme")}<button class="drawer-item" onclick={() => toggleDayNight()}>{@html shownMode($themeSettings) === "dark" ? drawerIcons.light : drawerIcons.dark}<span>{$t(shownMode($themeSettings) === "dark" ? "Switch to light mode" : "Switch to dark mode")}</span></button>{/if}
+    </aside>
+  </div>
+{/if}
+{#if !phone}
+  <aside class="rail">
+    <img class="brand" src={$appIconUrl} alt={$t("Aquamarine")} title={$t("Aquamarine")} draggable="false" />
+    <div class="rail-divider"></div>
+    {#each items as item (item.id)}
+      <button class="nav-btn" class:active={$activeTab === item.tab} aria-label={$t(item.label)}
+        data-label={$t(item.label)} onclick={() => activate(item)}>
+        {@html item.svg}
+      </button>
+      {#if item.id === "contacts"}<div class="rail-spacer"></div>{/if}
+    {/each}
+  </aside>
+{/if}
 
 <style>
-  .nav-btn.mobile-only { display: none; }
-  .nav-btn.mobile-only:first-of-type { margin-top: auto; }
   .rail {
     background: var(--bg-rail);
     border-right: 1px solid var(--border);
@@ -175,7 +268,6 @@
     gap: 4px;
     position: relative;
   }
-  .pill { display: none; }
   .brand {
     width: 40px; height: 40px;
     border-radius: calc(12px * var(--rk, 1));
@@ -229,69 +321,68 @@
     z-index: 100;
     pointer-events: none;
   }
-  .nav-lbl { display: none; }
 
-  /* ---- Phones: a floating tab bar, like the new Telegram ---- */
-  .rail.settings-rail { display: none; }
+  .drawer-trigger, .drawer-scrim { display: none; }
+
+  /* The chat list owns its heading button. Other narrow sections use the same drawer. */
   @media (max-width: 720px) {
-    .rail {
-      flex-direction: row;
-      align-items: stretch;
-      position: fixed;
-      left: 50%; width: min(340px, calc(100% - 48px)); transform: translateX(-50%);
-      bottom: calc(8px + var(--sab, env(safe-area-inset-bottom, 0px)));
-      height: 48px;
-      padding: 4px;
-      gap: 0;
-      border: 1px solid var(--border-strong);
-      border-radius: calc(24px * var(--rk, 1));
-      /* Frosted glass: the list shows through, softly. */
-      background: color-mix(in srgb, var(--bg-surface, #12151d) var(--glass-a, 58%), transparent);
-      backdrop-filter: blur(var(--glass-blur, 22px)) saturate(1.6);
-      -webkit-backdrop-filter: blur(var(--glass-blur, 22px)) saturate(1.6);
-      box-shadow: 0 18px 40px -18px rgba(0,0,0,.8), 0 1px 0 rgba(255,255,255,.05) inset;
-      z-index: 60;
-      touch-action: pan-y;
-      user-select: none;
-      -webkit-user-select: none;
-      transition: transform .38s cubic-bezier(.22,1,.36,1), opacity .3s ease;
+    .drawer-scrim { display: block; position: fixed; inset: 0; z-index: 120; background: #0007; animation: drawer-dim 145ms ease-out; }
+    .mobile-drawer { position: absolute; inset: 0 auto 0 0; width: min(304px, calc(100vw - 56px)); box-sizing: border-box; display: flex; flex-direction: column; padding: calc(var(--sat, env(safe-area-inset-top, 0px)) + 10px) 12px calc(var(--sab, env(safe-area-inset-bottom, 0px)) + 10px) calc(var(--sal, env(safe-area-inset-left, 0px)) + 12px); background: var(--bg-shell); color: var(--fg); font: 400 15px/1.35 var(--font-ui, system-ui); border-right: 1px solid var(--border); box-shadow: 4px 0 14px #0003; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; outline: none; }
+    .drawer-profile {
+      flex: none;
+      padding: 10px 12px 12px;
+      margin: -10px -12px 6px;
+      background: linear-gradient(132deg, color-mix(in srgb, var(--drawer-a) 53%, #101321),
+        color-mix(in srgb, var(--drawer-b) 47%, #101321) 70%, #171a25);
+      color: #fff;
     }
-    .rail.hidden:not(.dragging) { transform: translateX(-50%) translateY(calc(100% + 24px)); opacity: 0; pointer-events: none; }
-    .rail.settings-rail { display: flex; position: absolute; }
-    .brand, .rail-divider, .rail-spacer { display: none; }
-    .nav-btn.mobile-only { display: flex; margin-top: 0; }
-    /* Every button the same size: the whole slot is the hitbox. */
-    .nav-btn {
-      flex: 1 1 0; min-width: 0;
-      width: auto; height: 100%;
-      flex-direction: column; justify-content: center; align-items: center;
-      display: flex; gap: 1px;
-      padding: 0;
-      border-radius: calc(20px * var(--rk, 1));
-      background: transparent !important;
-      z-index: 1;
+    .drawer-profile.without-profile { background: none; color: var(--fg); padding-bottom: 4px; }
+    .drawer-account { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 66px; font: inherit; border: 0; border-radius: 10px; padding: 5px; text-align: left; color: inherit; background: transparent; }
+    .drawer-avatar { width: 56px; height: 56px; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-size: 18px; font-weight: 700; flex: none; }
+    .drawer-account-chevron { color: inherit; opacity: .8; font-size: 24px; line-height: 1; padding: 0 7px; }
+    .drawer-account-copy { min-width: 0; flex: 1; display: grid; gap: 2px; }
+    .drawer-account-copy strong { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .drawer-account-copy small { color: inherit; opacity: .83; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .drawer-accounts { display: grid; gap: 1px; margin: 6px 10px; padding: 4px; background: var(--bg-input); border-radius: 16px; }
+    .drawer-accounts button { display: flex; align-items: center; gap: 9px; min-height: 46px; background: transparent; color: var(--fg); border: 0; text-align: left; padding: 3px 7px; font: inherit; font-size: 13px; }
+    .drawer-account-dot { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-input); font-size: 11px; font-weight: 700; }
+    .drawer-divider { height: 1px; flex: none; background: var(--border); margin: 9px 2px; }
+    .mobile-drawer nav { display: grid; gap: 1px; }
+    .drawer-item { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 0 12px; border: 0; border-radius: 10px; color: var(--fg-muted); background: transparent; text-align: left; font: inherit; }
+    .drawer-item { flex: none; }
+    @media (hover: hover) { .drawer-item:hover { background: var(--bg-hover); } }
+    .drawer-item:active:not(:disabled) { background: var(--bg-hover); }
+    .drawer-header button:active, .drawer-account:active { background: #ffffff20; }
+    .drawer-ghost { display: grid; grid-template-columns: minmax(0, 1fr) 44px; gap: 3px; }
+    .ghost-state { margin-inline-start: auto; font-size: 12px; font-weight: 650; }
+    .ghost-settings { display: grid; place-items: center; padding: 0; }
+    .ghost-settings :global(svg) { width: 18px; height: 18px; }
+    .drawer-item:focus-visible, .drawer-account:focus-visible, .drawer-header button:focus-visible {
+      outline: 2px solid currentColor; outline-offset: -2px;
     }
-    .nav-btn::before, .nav-btn[data-label]:hover::after { display: none; }
-    .nav-btn :global(svg) { width: 19px; height: 19px; }
-    .nav-btn.active, .nav-btn.hover { color: var(--accent); }
-    .nav-lbl { display: block; font-size: 10px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
-    /* The highlight slides under the active button… */
-    .pill {
-      display: block; position: absolute; top: 4px; bottom: 4px;
-      width: calc((100% - 8px) / var(--n));
-      left: calc(4px + var(--i) * (100% - 8px) / var(--n));
-      border-radius: calc(20px * var(--rk, 1));
-      background: var(--accent-soft);
-      box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent) inset;
-      transition: left .42s cubic-bezier(.22,1,.36,1), transform .25s cubic-bezier(.22,1,.36,1), width .2s ease;
+    .drawer-item:disabled { opacity: .5; }
+    .drawer-item.active { color: var(--accent); background: var(--accent-soft); }
+    .drawer-item.active:active:not(:disabled) { background: color-mix(in srgb, var(--accent) 25%, var(--bg-surface)); }
+    .drawer-item :global(svg) { width: 21px; height: 21px; flex: none; }
+    @media (prefers-reduced-motion: no-preference) {
+      :global(html:not(.ps-ui)) .drawer-item :global(svg) { transition: transform 110ms ease-out; }
+      :global(html:not(.ps-ui)) .drawer-item:active:not(:disabled) :global(svg) { transform: scale(.9); }
     }
-    /* …and follows the finger while held. */
-    .rail.dragging .pill {
-      left: calc(var(--drag-x) - (100% - 8px) / var(--n) / 2);
-      transition: transform .25s cubic-bezier(.22,1,.36,1);
-      transform: scale(1.08, 1.12);
-      background: color-mix(in srgb, var(--accent) 24%, transparent);
-      box-shadow: 0 8px 24px -8px var(--accent-glow), 0 0 0 1px color-mix(in srgb, var(--accent) 40%, transparent) inset;
+    .drawer-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 6px 6px; }
+    .drawer-header button { display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: inherit; }
+    .drawer-header button :global(svg) { width: 20px; height: 20px; }
+
+    .drawer-page-trigger {
+      position: absolute; z-index: 5; left: 4px; top: 3px; width: 44px; height: 44px;
+      display: grid; place-items: center; border: 0; border-radius: 8px; padding: 0;
+      color: var(--fg); background: transparent; cursor: pointer;
     }
+    .drawer-page-trigger svg { width: 22px; height: 22px; }
+    .drawer-page-trigger:active { background: var(--bg-hover); }
+    :global(body.chat-open) .drawer-page-trigger,
+    :global(body.settings-open) .drawer-page-trigger { display: none; }
+
   }
+  @keyframes drawer-dim { from { background-color: transparent; } }
+  @media (prefers-reduced-motion:reduce) { .drawer-scrim { animation:none; } }
 </style>

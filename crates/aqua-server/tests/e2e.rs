@@ -205,6 +205,7 @@ async fn full_authenticated_e2e_conversation() {
     let bob_used_opk_id = bob_bundle.one_time_prekey.as_ref().map(|o| o.id).unwrap();
 
     // ------- 5. Alice starts the session and sends the initial message -------
+    let first_send = std::time::Instant::now();
     let (mut alice_sess, initial) =
         Session::start_as_initiator(&alice.identity, &bob_bundle, b"hi bob, this is alice").unwrap();
     let payload = bincode::serialize(&initial).unwrap();
@@ -235,7 +236,11 @@ async fn full_authenticated_e2e_conversation() {
     assert_eq!(first_plain, b"hi bob, this is alice");
 
     // ------- 7. Ping-pong -------
-    for i in 0..5 {
+    let first_ms = first_send.elapsed().as_secs_f64() * 1_000.0;
+    let mut a_to_b = Vec::new();
+    let mut b_to_a = Vec::new();
+    for i in 0..40 {
+        let sent = std::time::Instant::now();
         let m = format!("bob->alice #{i}");
         let env = bob_sess.encrypt(m.as_bytes()).unwrap();
         b_ws.send(Message::Binary(serde_json::to_vec(&RelayMessage {
@@ -250,7 +255,9 @@ async fn full_authenticated_e2e_conversation() {
         assert_eq!(got.from, "bob");
         let env: aqua_core::wire::Envelope = bincode::deserialize(&got.payload).unwrap();
         assert_eq!(alice_sess.decrypt(&env).unwrap(), m.as_bytes());
+        b_to_a.push(sent.elapsed());
 
+        let sent = std::time::Instant::now();
         let m = format!("alice->bob #{i}");
         let env = alice_sess.encrypt(m.as_bytes()).unwrap();
         a_ws.send(Message::Binary(serde_json::to_vec(&RelayMessage {
@@ -265,6 +272,32 @@ async fn full_authenticated_e2e_conversation() {
         assert_eq!(got.from, "alice");
         let env: aqua_core::wire::Envelope = bincode::deserialize(&got.payload).unwrap();
         assert_eq!(bob_sess.decrypt(&env).unwrap(), m.as_bytes());
+        a_to_b.push(sent.elapsed());
+    }
+    eprintln!("first encrypted delivery with session setup: {first_ms:.2} ms");
+    for (name, samples) in [("alice->bob", &mut a_to_b), ("bob->alice", &mut b_to_a)] {
+        samples.sort_unstable();
+        let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
+        eprintln!("{name}: {} verified messages, p50 {:.2} ms, p95 {:.2} ms", samples.len(), percentile(50), percentile(95));
+    }
+
+    use aqua_core::file_transfer::{decrypt_file, encrypt_file};
+    for size in [256 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
+        let input = vec![0x53; size];
+        let sent = std::time::Instant::now();
+        let (envelope, ciphertext) = encrypt_file(&input, "fixture.bin", None).unwrap();
+        let url = format!("{base}/v1/blob/{}", envelope.cid);
+        http.post(&url).query(&[("plain_size", size)]).bearer_auth(&alice.token)
+            .body(ciphertext).send().await.unwrap().error_for_status().unwrap();
+        let upload_ms = sent.elapsed().as_secs_f64() * 1_000.0;
+
+        let received = std::time::Instant::now();
+        let ciphertext = http.get(&url).bearer_auth(&bob.token).send().await.unwrap()
+            .error_for_status().unwrap().bytes().await.unwrap();
+        let plaintext = decrypt_file(&envelope, &ciphertext).unwrap();
+        let download_ms = received.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(plaintext, input);
+        eprintln!("attachment {size} bytes: encrypt + upload {upload_ms:.2} ms, download + decrypt {download_ms:.2} ms");
     }
 }
 

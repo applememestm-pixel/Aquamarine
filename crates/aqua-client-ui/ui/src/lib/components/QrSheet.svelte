@@ -35,10 +35,40 @@
 
   async function share() {
     try {
-      const nav = navigator as Navigator & { share?: (d: { text: string; title?: string }) => Promise<void> };
-      if (nav.share) { await nav.share({ title: "@" + username, text }); return; }
-    } catch { /* cancelled */ }
-    try { await navigator.clipboard?.writeText(text); showToast(tr("Copied")); } catch { /* none */ }
+      const file = await cardFile();
+      const nav = navigator as Navigator & { share?: (d: ShareData) => Promise<void> };
+      if (file && nav.share && (!nav.canShare || nav.canShare({ files: [file] }))) { await nav.share({ title: "@" + username, text, files: [file] }); return; }
+    } catch (e) { if (e instanceof DOMException && e.name === "AbortError") return; }
+    await download();
+  }
+  async function copyLink() {
+    try { await navigator.clipboard.writeText(text); showToast(tr("Copied")); }
+    catch { showToast(text); }
+  }
+  async function cardFile(): Promise<File | null> {
+    const svg = document.querySelector(".qs-code svg") as SVGSVGElement | null;
+    if (!svg) return null;
+    const size = 900, qrSize = 620, margin = 140;
+    const source = new XMLSerializer().serializeToString(svg.cloneNode(true) as SVGSVGElement);
+    const image = new Image(); image.src = URL.createObjectURL(new Blob([source], { type: "image/svg+xml;charset=utf-8" }));
+    try {
+      await new Promise<void>((resolve, reject) => { image.onload = () => resolve(); image.onerror = () => reject(new Error("QR render failed")); });
+      const canvas = document.createElement("canvas"); canvas.width = size; canvas.height = 1040;
+      const ctx = canvas.getContext("2d"); if (!ctx) return null;
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, margin, margin, qrSize, qrSize);
+      ctx.fillStyle = "#111827"; ctx.textAlign = "center"; ctx.font = "700 44px sans-serif"; ctx.fillText("@" + username, size / 2, 850);
+      ctx.font = "24px sans-serif"; ctx.fillStyle = "#596273"; ctx.fillText("Aquamarine", size / 2, 900);
+      const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      return blob ? new File([blob], `aquamarine-${username}-qr.png`, { type: "image/png" }) : null;
+    } finally { URL.revokeObjectURL(image.src); }
+  }
+  async function download() {
+    try {
+      const file = await cardFile(); if (!file) throw new Error("QR export failed");
+      const url = URL.createObjectURL(file); const a = document.createElement("a"); a.href = url; a.download = file.name; a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch { showToast(tr("Could not export QR code")); }
   }
   $effect(() => onBack(onclose));
 </script>
@@ -62,6 +92,7 @@
           style:background={`linear-gradient(135deg, ${x.a}, ${x.b})`}><span>{x.e}</span></button>
       {/each}
     </div>
+    <div class="qs-actions"><button class="qs-copy" onclick={copyLink}>{$t("Copy link")}</button><button class="qs-export" onclick={download}>{$t("Save PNG")}</button></div>
     <button class="qs-share" onclick={share}>{$t("Share QR code")}</button>
   </div>
 </div>
@@ -95,6 +126,8 @@
   .qs-th { flex: 1 1 0; min-width: 0; max-width: 56px; height: 64px; border-radius: calc(14px * var(--rk, 1)); border: 2px solid transparent; cursor: pointer; display: grid; place-items: center; padding: 0; transition: transform .15s; }
   .qs-th span { font-size: 22px; }
   .qs-th.on { border-color: #fff; transform: scale(1.04); }
+  .qs-actions { display: flex; gap: 8px; }
+  .qs-copy, .qs-export { flex: 1; min-width: 0; height: 42px; border: 1px solid rgba(255,255,255,.32); border-radius: calc(12px * var(--rk, 1)); background: rgba(255,255,255,.12); color: #fff; font: 650 13px var(--font-ui, inherit); cursor: pointer; }
   .qs-share { height: 48px; border: none; border-radius: calc(14px * var(--rk, 1)); background: linear-gradient(135deg, var(--a), var(--b)); color: #fff; font: 700 15.5px var(--font-ui, inherit); cursor: pointer; }
   .qs-share:active { filter: brightness(.92); }
   @media (min-width: 721px) { .qs-bottom { margin-top: 0; } }

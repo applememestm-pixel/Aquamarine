@@ -96,6 +96,10 @@ const T = (id: string, name: string, mode: "dark" | "light", shell: string, rail
   },
 });
 export const THEMES: ThemePreset[] = [
+  T("wave-dark", "Aquamarine", "dark", "#22252e", "#1c2029", "#272b35", "#303641", "#333946", "#f5f8fb", "#bfccd3", "#9cabb6", "#83e7dc", "#4bb4bd"),
+  T("wave-light", "Aquamarine Light", "light", "#e4f3f5", "#d4edef", "#f5fcfc", "#ffffff", "#ffffff", "#16313a", "#45636b", "#56717a", "#086971", "#167487"),
+  T("classic-dark", "Classic Dark", "dark", "#10161b", "#101820", "#182129", "#1c2831", "#23313b", "#edf4f6", "#a7b9c2", "#92a4ae", "#73c0b8", "#6b9ca9"),
+  T("classic-light", "Classic Light", "light", "#e7efef", "#e5eeee", "#fcfdfd", "#ffffff", "#ffffff", "#18272e", "#4c636f", "#5e747e", "#286e69", "#3c7486"),
   // CeZeOs — the project's own look (the website and both server panels):
   // near-black / cream, dark green, flat; the default since 1.21.0-14.
   T("cezeos", "CeZeOs", "dark", "#0c0f0d", "#090b0a", "#0f1310", "#151a16", "#1a1f1b", "#ece8dd", "#aaa89f", "#6e6d67", "#3fa866", "#1b6b3e"),
@@ -211,6 +215,8 @@ export interface Settings {
   stickerSize: number;     // px
   mediaMaxWidth: number;   // px, photos / GIFs / videos in bubbles
   bubbleRadius: number;    // px
+  sttModel?: "whisper" | "gigaam" | "server";
+  sttLanguage?: "auto" | "ru" | "en";
   autoplayGifs: boolean;   // GIFs animate in chats (off: tap to play)
   autoplayStickers: boolean; // animated stickers / emoji play
   autoplayVideos: boolean; // round videos & link videos start muted by themselves
@@ -294,7 +300,7 @@ export interface Settings {
   snow?: boolean;
 }
 
-export const POWER_DEFAULT = { stickers: true, emoji: true, chat: true, calls: true, ui: true, particles: true };
+export const POWER_DEFAULT = { avatars: true, stickers: true, emoji: true, chat: true, calls: true, ui: true, particles: true };
 export const AUTODL_DEFAULT = { private: true, groups: true, channels: true, limitMb: 25 };
 
 /** See-through menus: how solid they are unless the slider says otherwise —
@@ -304,7 +310,7 @@ export const MENU_ALPHA = 0.55;
 export const DEFAULTS: Settings = {
   mode: "dark",
   palette: "aqua",
-  themePreset: "cezeos",
+  themePreset: "wave-dark",
   cezeosV1: true,
   density: "comfortable",
   fontScale: 1,
@@ -362,6 +368,7 @@ if (typeof window !== "undefined" && PHONE_UA) {
  *  (its two looks are one theme); other presets have a fixed mode. */
 function presetOf(s: Settings): ThemePreset | undefined {
   if (!s.themePreset) return undefined;
+  if (s.themePreset.startsWith("wave-") && s.mode === "auto") return THEMES.find(x => x.id === (window.matchMedia("(prefers-color-scheme: light)").matches ? "wave-light" : "wave-dark"));
   if (s.themePreset.startsWith("cezeos")) {
     const light = s.mode === "auto" ? !!window.matchMedia?.("(prefers-color-scheme: light)").matches : s.mode === "light";
     return THEMES.find((x) => x.id === (light ? "cezeos-light" : "cezeos"));
@@ -385,7 +392,7 @@ function load(): Settings {
     // default now. Once; picking another theme afterwards sticks.
     if (!parsed.cezeosV1) {
       if (!parsed.themePreset && !parsed.customColors && (!parsed.palette || parsed.palette === "aqua")) {
-        s.themePreset = "cezeos";
+        s.themePreset = "wave-" + (s.mode === "light" ? "light" : "dark");
         if (!parsed.wallpaper || parsed.wallpaper === "aurora") s.wallpaper = "none";
       }
       s.cezeosV1 = true;
@@ -397,10 +404,21 @@ function load(): Settings {
 }
 
 export const settings = writable<Settings>(load());
+let appearanceDraft: Partial<Settings> | null = null;
+
+export function previewAppearance(draft: Partial<Settings> | null) {
+  if (appearanceDraft === draft) return;
+  appearanceDraft = draft;
+  applyAppearance(get(settings));
+}
+
+function applyAppearance(s: Settings) {
+  apply(appearanceDraft ? { ...s, ...appearanceDraft } : s);
+}
 
 settings.subscribe((s) => {
   try { localStorage.setItem(KEY, JSON.stringify(s)); } catch { /* ignore */ }
-  apply(s);
+  applyAppearance(s);
 });
 
 /** Write the chosen settings into CSS variables on <html>. */
@@ -409,13 +427,16 @@ function apply(s: Settings) {
   const root = document.documentElement;
 
   // Resolve mode (auto → prefers-color-scheme)
-  const presetMode = presetOf(s)?.mode;
+  const preset = presetOf(s);
+  const classic = preset?.id.startsWith("classic-") ?? false;
+  const presetMode = preset?.mode;
   const effectiveMode: Exclude<Mode, "auto"> = presetMode ??
     (s.mode === "auto"
       ? (window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark")
       : s.mode);
 
   root.dataset.theme = effectiveMode;
+  root.classList.toggle("classic-chat", classic);
   root.style.setProperty("color-scheme", effectiveMode);
 
   // Resolve palette
@@ -500,7 +521,6 @@ function apply(s: Settings) {
   root.style.setProperty("--chat-wallpaper", wallCss || "transparent");
 
   // --- Complete theme preset (GitHub, VS Code, Dracula, …) ---
-  const preset = presetOf(s);
   if (preset) {
     for (const [k, v] of Object.entries(preset.colors)) root.style.setProperty(k, v);
     root.style.setProperty("--accent-soft", hexToRgba(preset.colors["--accent"], 0.14));
@@ -522,9 +542,9 @@ function apply(s: Settings) {
 
   // --- Custom colour overrides (theme editor) win over everything. ---
   const custom = s.customColors ?? {};
-  for (const { key } of EDITABLE_COLORS) {
-    const v = custom[key];
-    if (v) root.style.setProperty(key, v);
+  for (const key of [...EDITABLE_COLORS.map(({ key }) => key), "--bg-surface", "--bg-surface-2", "--border", "--border-strong", "--bg-active"]) {
+    const value = custom[key];
+    if (value) root.style.setProperty(key, value);
   }
   // If the accent was customised, keep the soft/glow halos in step so
   // hovers and shadows match the new colour instead of the old teal.
@@ -535,7 +555,7 @@ function apply(s: Settings) {
   }
 
   // --- Transparency of blocks (wallpaper shows through) ---
-  const a = s.alphas ?? {};
+  const a = classic ? {} : s.alphas ?? {};
   const fade = (key: string, alpha: number | undefined) => {
     if (alpha == null || alpha >= 0.999) return;
     const cur = root.style.getPropertyValue(key).trim();
@@ -551,7 +571,7 @@ function apply(s: Settings) {
   root.style.setProperty("--media-max", `${s.mediaMaxWidth ?? 360}px`);
   root.style.setProperty("--bubble-r", `${s.bubbleRadius ?? 14}px`);
   root.classList.toggle("no-autoplay-stickers", s.autoplayStickers === false);
-  root.classList.toggle("glass-menus", !!s.glassMenus);
+  root.classList.toggle("glass-menus", !classic && !!s.glassMenus);
   root.classList.toggle("contrast-rows", !!s.contrastRows);
   root.style.setProperty("--rk", String(s.corners ?? 1));
   const pct = (v: number | undefined) => `${Math.max(0, Math.min(50, v ?? 50))}%`;
@@ -562,7 +582,7 @@ function apply(s: Settings) {
   // Glass panels are a phone thing: a PC never turns them on, even when the
   // setting came over from a phone (backup / settings sync).
   // On by default (one look for header, message field and tab bar); off only when switched off.
-  const glass = s.glass ?? true;
+  const glass = !classic && (s.glass ?? true);
   root.classList.toggle("glass", glass && IS_MOBILE);
   root.classList.toggle("panels-square", s.panelShape === "square");
   if (glass) {
@@ -621,11 +641,11 @@ function applyCustomFont(s: Settings) {
 /** Call once from App.svelte's onMount to kick-start the live
  *  prefers-color-scheme listener when the mode is "auto". */
 export function initTheme() {
-  apply(get(settings));
+  applyAppearance(get(settings));
   if (typeof window !== "undefined" && window.matchMedia) {
     const mq = window.matchMedia("(prefers-color-scheme: light)");
     const listener = () => {
-      if (get(settings).mode === "auto") apply(get(settings));
+      if (get(settings).mode === "auto") applyAppearance(get(settings));
     };
     try { mq.addEventListener("change", listener); } catch { mq.addListener(listener); }
   }
@@ -738,7 +758,7 @@ export function toggleDayNight() {
     const usable = saved && shownMode({ ...s, ...saved }) === to ? saved : null;
     // CeZeOs has a day and a night look of its own: it follows the mode.
     if (s.themePreset?.startsWith("cezeos") && !usable) return { ...s, mode: to, themePreset: "cezeos", dayNight: { ...s.dayNight, [from]: keep } };
-    const next = usable ?? { mode: to, palette: s.palette, themePreset: undefined, customColors: undefined, bubbleOut: undefined, bubbleIn: undefined };
+    const next = usable ?? { mode: to, palette: s.palette, themePreset: s.themePreset?.startsWith("wave-") ? `wave-${to}` : s.themePreset?.startsWith("classic-") ? `classic-${to}` : undefined, customColors: undefined, bubbleOut: undefined, bubbleIn: undefined };
     return { ...s, ...next, dayNight: { ...s.dayNight, [from]: keep } };
   });
 }

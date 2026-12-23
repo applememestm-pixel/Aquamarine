@@ -91,15 +91,20 @@ pub fn delete_sound(state: State<'_, StdMutex<AppState>>, id: String) -> Result<
 fn theme_path_ok(path: &str) -> Result<PathBuf, String> {
     let p = PathBuf::from(path);
     match ext_of(path).as_str() {
-        "aquatheme" | "json" => Ok(p),
+        "aquatheme" | "json" | "aqtheme" => Ok(p),
         _ => Err("theme files end in .aquatheme".into()),
     }
 }
 
 /// Save a theme config the user exported (path from a save dialog).
 #[tauri::command]
-pub fn write_theme_file(app: tauri::AppHandle, path: String, text: String) -> Result<(), String> {
-    if text.len() as u64 > MAX_THEME {
+pub fn write_theme_file(app: tauri::AppHandle, path: String, text: Option<String>, bytes: Option<Vec<u8>>) -> Result<(), String> {
+    let contents = match (text, bytes) {
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(bytes)) => bytes,
+        _ => return Err("expected one theme file".into()),
+    };
+    if contents.len() as u64 > MAX_THEME {
         return Err("theme too large".into());
     }
     if path.starts_with("content://") {
@@ -109,12 +114,12 @@ pub fn write_theme_file(app: tauri::AppHandle, path: String, text: String) -> Re
         let mut options = tauri_plugin_fs::OpenOptions::new();
         options.read(false).write(true).truncate(true).create(true);
         let mut file = app.fs().open(tauri_plugin_fs::FilePath::Url(url), options).map_err(|e| format!("open theme: {e}"))?;
-        file.write_all(text.as_bytes()).map_err(|e| format!("write theme: {e}"))?;
+        file.write_all(&contents).map_err(|e| format!("write theme: {e}"))?;
         file.sync_all().map_err(|e| format!("save theme: {e}"))?;
         return Ok(());
     }
     let p = theme_path_ok(&path)?;
-    std::fs::write(p, text).map_err(|e| format!("write: {e}"))
+    std::fs::write(p, &contents).map_err(|e| format!("write: {e}"))
 }
 
 /// Save a text export the user picked a place for (calendar .ics, a chat

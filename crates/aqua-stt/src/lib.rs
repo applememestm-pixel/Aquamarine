@@ -19,6 +19,8 @@
 //! (`decodeAudioData`); this crate takes the samples.
 
 mod files;
+#[cfg(not(target_os = "ios"))]
+pub mod whisper;
 pub use files::{runtime_file, FileSpec, FILES, RELEASE_TAG};
 
 /// Sample rate the model takes.

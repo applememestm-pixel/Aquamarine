@@ -17,7 +17,7 @@
   import ServerPicker from "./ServerPicker.svelte";
   import { scanQr } from "./QrScanner.svelte";
   import { parseQr, saveInvite, inviteFor } from "../qr";
-  import { t, tr } from "../i18n";
+  import { t, tr, lang } from "../i18n";
   import { api } from "../tauri";
   import { info, chats } from "../stores";
   import { profile as localProfile, updateProfile } from "../profile";
@@ -565,12 +565,12 @@
         <div class="pager">
           <button class="pg-back" type="button" disabled={busy || !!createdAccount} onclick={() => go(page - 1)} aria-label={$t("Back")}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>
-          <div class="pg-bar"><i style:width="{(page / PAGES) * 100}%"></i></div>
-          <span class="pg-n">{page} / {PAGES}</span>
+          <div class="pg-bar" role="progressbar" aria-label={$t("Registration")} aria-valuemin="1" aria-valuenow={page} aria-valuemax={PAGES}><i style:width="{(page / PAGES) * 100}%"></i></div>
+          <span class="pg-n" aria-live="polite">{page} / {PAGES}</span>
         </div>
         <form class="form" onsubmit={(e) => { e.preventDefault(); if (createdAccount) void signUp(); else next(); }}>
           {#key page}
-          <div class="pg" in:fly={{ x: 46 * dir, duration: 260 }}>
+          <div class="pg" in:fly={{ x: 20 * dir, duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 165 }}>
           {#if page === 1}
             <h2 class="pg-title">{$t("Choose a @username")}</h2>
             <p class="note">{$t("People find and write to you by it. 3–32 characters: a-z, 0-9, _ and dots.")}</p>
@@ -612,11 +612,10 @@
           {:else}
             <h2 class="pg-title">{$t("Choose a server")}</h2>
             <!-- What a server is and how it's chosen — the question everyone has. -->
-            <ul class="srv-explain">
-              <li><b>{$t("What is it?")}</b> {$t("A server is the relay that passes your messages along. It can't read them: they're encrypted on your device and opened only on the other person's.")}</li>
-              <li><b>{$t("Which one?")}</b> {$t("Leave the public Aquamarine server if you don't know — it suits everyone. Got an address or a QR code from a friend, a community, or your own server? Use that.")}</li>
-              <li><b>{$t("Does it matter?")}</b> {$t("Servers join into networks: the account works on every server of its network, and people on other servers can still write to you. You can switch later — it changes only the route.")}</li>
-            </ul>
+            <p class="note">{$lang === "ru"
+              ? "Для обычной регистрации оставьте сервер Aquamarine. Если у вас есть приглашение, вставьте адрес или отсканируйте QR-код."
+              : $lang === "en" ? "Use Aquamarine to get started. If you have an invitation, paste the server address or scan its QR code."
+              : $t("Leave the public Aquamarine server if you don't know — it suits everyone. Got an address or a QR code from a friend, a community, or your own server? Use that.")}</p>
             <div class="field">
               <span>{$t("Server")} {inviteFor(serverUrl) ? "· " + $t("invitation ✓") : ""}</span>
               <ServerPicker bind:value={serverUrl} placeholder={DEFAULT_SERVER}
@@ -889,7 +888,7 @@
   .pg-back:hover { color: var(--fg); border-color: var(--border-strong); }
   .pg-back svg { width: 18px; height: 18px; }
   .pg-bar { flex: 1; height: 4px; border-radius: 2px; background: var(--bg-input); overflow: hidden; }
-  .pg-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .35s cubic-bezier(.2, .8, .2, 1); }
+  .pg-bar i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .16s cubic-bezier(.2, .8, .2, 1); }
   .pg-n { font-size: 12px; color: var(--fg-dim); font-variant-numeric: tabular-nums; }
   .pg { display: flex; flex-direction: column; gap: 12px; }
   .pg-title { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -0.01em; }
@@ -999,4 +998,10 @@
     border: 1px dashed var(--border-strong); background: transparent; color: var(--fg-muted); font: 600 12px var(--font-ui); cursor: pointer; }
   .scan-inv:hover { color: var(--accent); border-color: var(--accent); }
   .scan-inv svg { width: 15px; height: 15px; }
+  .intro .primary, .intro .ghost, .form .primary, .form .ghost, .form .field input { min-height:44px; box-sizing:border-box; border-radius:var(--aq-control-radius); }
+  .pg { gap:14px; min-width:0; }
+  .pg-title, .intro h1 { text-wrap:balance; line-height:1.2; }
+  .intro .primary:active, .form .primary:active { transform:scale(.98); }
+  @media (max-height:600px) { .intro-logo { width:56px; height:56px; } .intro { gap:8px; } }
+  @media (prefers-reduced-motion:reduce) { .pg-bar i { transition:none; } }
 </style>

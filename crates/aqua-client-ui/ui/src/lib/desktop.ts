@@ -34,10 +34,10 @@ export function initDesktop() {
     const unread = get(chats).reduce((n, c) => n + (c.channel || get(mutedChats).has(c.id) ? 0 : c.unread), 0);
     // The count on the taskbar / dock icon (tray.rs badge_set), tray or not.
     if (unread !== lastBadge) { lastBadge = unread; void invoke("badge_set", { unread }).catch(() => {}); }
-    const key = `${!!s.tray}|${!!s.trayMono}|${s.tray ? unread : 0}`;
+    const key = `${!!s.tray}|${s.trayMono !== false}|${s.tray ? unread : 0}`;
     if (key === last) return;
     last = key;
-    void invoke("tray_set", { on: !!s.tray, mono: !!s.trayMono, unread }).catch(() => {});
+    void invoke("tray_set", { on: !!s.tray, mono: s.trayMono !== false, unread }).catch(() => {});
   };
   settings.subscribe(sync);
   chats.subscribe(sync);

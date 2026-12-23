@@ -1,3 +1,17 @@
+<script module lang="ts">
+  import { writable } from "svelte/store";
+  import type { QrPayload } from "../qr";
+  import { openSettings } from "../panels/settings";
+
+  type ServerQr = Extract<QrPayload, { kind: "server" | "join" }>;
+  const pendingServerQr = writable<ServerQr | null>(null);
+
+  export function prefillServerQr(code: ServerQr) {
+    pendingServerQr.set(code);
+    openSettings("network");
+  }
+</script>
+
 <script lang="ts">
   /** Settings → Network & proxy (lib/network.ts). */
   import { onMount } from "svelte";
@@ -26,6 +40,14 @@
   let newServer = $state("");
   let srvErr = $state<string | null>(null);
   let srvBusy = $state(false);
+  let invite = $state<Extract<ServerQr, { kind: "join" }> | null>(null);
+  $effect(() => {
+    const code = $pendingServerQr;
+    if (!code) return;
+    newServer = code.url;
+    invite = code.kind === "join" ? code : null;
+    pendingServerQr.set(null);
+  });
   async function addServer() {
     srvErr = null;
     let u = newServer.trim().replace(/\/+$/, "");
@@ -37,6 +59,8 @@
       const ms = await api.serverPing(u);
       if (ms == null) throw new Error(tr("no answer"));
       addManualServer(u);
+      if (invite && invite.url.replace(/\/+$/, "") === newServer.trim().replace(/\/+$/, "")) saveInvite(u, invite.code);
+      invite = null;
       newServer = "";
       servers = serverCandidates();
       void measureServers();

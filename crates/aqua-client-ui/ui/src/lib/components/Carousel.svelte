@@ -12,6 +12,7 @@
 </script>
 
 <script lang="ts">
+  import { compositedMotionMs } from "../motion";
   /**
    * Photo & video carousel — swipe / drag, arrows, ← → keys, dots or a
    * counter, optional thumbnails. Photos open full screen on click; videos
@@ -32,6 +33,28 @@
   let { items, aspect = 4 / 3, thumbs = false, onopen }: Props = $props();
 
   let index = $state(0);
+  let strip = $state<HTMLDivElement>();
+  $effect(() => {
+    const bar = strip, active = index;
+    if (!bar) return;
+    const center = (smooth: boolean) => {
+      const thumb = bar.children[active] as HTMLElement | undefined;
+      if (!thumb || !bar.clientWidth) return;
+      bar.scrollTo({
+        left: thumb.offsetLeft + (thumb.offsetWidth - bar.clientWidth) / 2,
+        behavior: smooth && compositedMotionMs(180) ? "smooth" : "instant",
+      });
+    };
+    center(true);
+    let width = bar.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (bar.clientWidth === width) return;
+      width = bar.clientWidth;
+      center(false);
+    });
+    observer.observe(bar);
+    return () => observer.disconnect();
+  });
   let dragX = $state(0);
   let dragging = $state(false);
   let stage: HTMLDivElement | undefined = $state();
@@ -178,9 +201,9 @@
       {/if}
     </div>
     {#if thumbs && n > 1}
-      <div class="thumbs">
+      <div class="thumbs" bind:this={strip}>
         {#each items as it, i (i)}
-          <button class="thumb" class:on={i === index} onclick={() => go(i)} aria-label={`Slide ${i + 1}`}>
+          <button class="thumb" aria-current={i === index ? "true" : undefined} class:on={i === index} onclick={() => go(i)} aria-label={`Slide ${i + 1}`}>
             {#if it.kind === "image" ? it.src : it.poster}<img src={it.kind === "image" ? it.src : it.poster} alt="" draggable="false" loading="lazy" decoding="async" />{/if}
             {#if it.kind === "video"}<span class="tplay">▶</span>{/if}
           </button>
@@ -206,9 +229,9 @@
     contain: layout paint;
   }
   .stage:focus-visible { box-shadow: 0 0 0 2px var(--accent); }
-  .track { display: flex; height: 100%; will-change: transform; }
+  .track { display: flex; height: 100%; }
   .track.anim { transition: transform 0.28s cubic-bezier(0.2, 0.7, 0.2, 1); }
-  .slide { position: relative; flex: 0 0 100%; height: 100%; display: grid; place-items: center; }
+  .slide { min-width: 0; position: relative; flex: 0 0 100%; height: 100%; display: grid; place-items: center; }
   .hit {
     position: relative; width: 100%; height: 100%;
     padding: 0; border: none; background: transparent;
@@ -266,13 +289,16 @@
     transition: transform 0.15s, background 0.15s;
   }
   .dot.on { background: #fff; transform: scale(1.25); }
-  .thumbs { display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; padding-bottom: 2px; }
+  .thumbs { position: relative; display: flex; gap: 6px; margin-top: 8px; overflow-x: auto; padding-bottom: 2px; }
   .thumb {
     position: relative; flex: 0 0 64px; height: 48px; padding: 0;
     border-radius: calc(8px * var(--rk, 1)); overflow: hidden; cursor: pointer;
     border: 2px solid transparent; background: var(--bg-input); opacity: 0.6;
   }
+  .thumb:first-child { margin-inline-start: max(0px, 50% - 32px); }
+  .thumb:last-child { margin-inline-end: max(0px, 50% - 32px); }
   .thumb.on { border-color: var(--accent); opacity: 1; }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .tplay { position: absolute; inset: 0; display: grid; place-items: center; color: #fff; font-size: 13px; text-shadow: 0 0 4px #000; }
+  @media (prefers-reduced-motion: reduce) { .track.anim, .dot { transition: none; } }
 </style>

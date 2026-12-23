@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { askConfirm } from "./Confirm.svelte";
   import { t } from "../i18n";
   import { callHistory, clearCallHistory, type CallRecord } from "../callHistory";
   import { chats, activeId, activeTab, selectChat } from "../stores";
@@ -57,7 +58,7 @@
     </button>
     <h2>{$t("Calls")}</h2>
     {#if sorted.length > 0}
-      <button class="clear" onclick={() => confirm("Clear all call history?") && clearCallHistory()}>
+      <button class="clear" onclick={async () => { if (await askConfirm({title: $t("Clear all call history?"), danger:true})) clearCallHistory(); }}>
         {$t("Clear history")}
       </button>
     {/if}
