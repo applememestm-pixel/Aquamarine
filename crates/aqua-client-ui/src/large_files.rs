@@ -24,9 +24,14 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    pub(crate) async fn upload(&self, transport: &Transport, kind: &str) -> Result<(), String> {
+    pub(crate) async fn upload(
+        &self,
+        transport: &Transport,
+        kind: &str,
+        on_progress: impl FnMut(u64, u64) + Send,
+    ) -> Result<(), String> {
         transport
-            .upload_blob_resumable(&self.envelope, &self.path, kind)
+            .upload_blob_resumable(&self.envelope, &self.path, kind, on_progress)
             .await
             .map_err(|e| e.to_string())
     }

@@ -405,6 +405,12 @@ export const api = {
   // Voice & video messages (recorded in-browser → bytes sent to Rust → encrypted via attach pipeline)
   sendVoiceMessage:   (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_voice_message", { peerId: peer_id, name, mime, bytes }),
   sendCircleVideo:    (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_circle_video",  { peerId: peer_id, name, mime, bytes }),
+  beginCircleVideoUpload: (): Promise<string> => invoke("begin_circle_video_upload"),
+  appendCircleVideoUploadChunk: (id: string, name: string, offset: number, bytes: number[]): Promise<number> =>
+    invoke("append_circle_video_upload_chunk", { id, name, offset, bytes }),
+  cancelCircleVideoUpload: (id: string): Promise<void> => invoke("cancel_circle_video_upload", { id }),
+  finishCircleVideoUpload: (peer_id: string, id: string, name: string, mime: string, size: number): Promise<AttachResult> =>
+    invoke("finish_circle_video_upload", { peerId: peer_id, id, name, mime, size }),
   sendEditedImage:    (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_edited_image",  { peerId: peer_id, name, mime, bytes }),
 
   // Sticker editor: save a user-created sticker PNG into the local

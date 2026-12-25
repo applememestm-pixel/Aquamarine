@@ -64,6 +64,24 @@ async fn spawn_server() -> SocketAddr {
     addr
 }
 
+async fn delay_blob_upload(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.uri().path().starts_with("/v1/blob-upload/") {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    next.run(req).await
+}
+
+async fn spawn_slow_upload_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new_open();
+    tokio::spawn(async move {
+        axum::serve(listener, app(state).layer(axum::middleware::from_fn(delay_blob_upload))).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    addr
+}
+
 struct Client {
     _id: String,
     identity: IdentityKeyPair,
@@ -298,6 +316,60 @@ async fn full_authenticated_e2e_conversation() {
         let download_ms = received.elapsed().as_secs_f64() * 1_000.0;
         assert_eq!(plaintext, input);
         eprintln!("attachment {size} bytes: encrypt + upload {upload_ms:.2} ms, download + decrypt {download_ms:.2} ms");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumable_circle_upload_reports_relay_confirmed_progress_and_roundtrips() {
+    let addr = spawn_slow_upload_server().await;
+    let base = format!("http://{addr}");
+    let identity = IdentityKeyPair::generate();
+    let (transport, _incoming) = aqua_client_core::Transport::connect(&base, "circleprogress", &identity)
+        .await.expect("connect test account to local relay");
+
+    let dir = tempfile::tempdir().unwrap();
+    use std::io::Write as _;
+    let fixtures: Vec<std::path::PathBuf> = std::env::var_os("AQUA_CIRCLE_VIDEO_FIXTURES")
+        .map(|value| std::env::split_paths(&value).collect()).unwrap_or_default();
+    let inputs = if fixtures.is_empty() {
+        // Portable fallback keeps CI independent from ffmpeg. Large enough
+        // to exercise multiple relay parts and monotonic confirmed offsets.
+        let p = dir.path().join("circle-test.webm");
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&(0..10 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        vec![p]
+    } else { fixtures };
+
+    for input in inputs {
+        let size = std::fs::metadata(&input).unwrap().len();
+        let filename = input.file_name().unwrap().to_string_lossy().into_owned();
+        let sealed_path = dir.path().join(format!("{filename}.sealed"));
+        let mut sealed = std::fs::File::create(&sealed_path).unwrap();
+        let envelope = aqua_core::file_transfer::encrypt_file_to(
+            std::fs::File::open(&input).unwrap(), &mut sealed, size,
+            &filename, Some("video/mp4".into()), Some("circle".into()),
+        ).unwrap();
+        sealed.flush().unwrap();
+        drop(sealed);
+
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = progress.clone();
+        let upload_started = std::time::Instant::now();
+        transport.upload_blob_resumable(&envelope, &sealed_path, "video", move |sent, total| {
+            observed.lock().unwrap().push((sent, total));
+        }).await.expect("resumable upload");
+        let upload_ms = upload_started.elapsed().as_secs_f64() * 1_000.0;
+        let progress = progress.lock().unwrap().clone();
+        assert!(progress.len() >= 2, "expected relay-confirmed progress, got {progress:?}");
+        assert!(progress.iter().all(|(sent, total)| *sent <= *total && *total == std::fs::metadata(&sealed_path).unwrap().len()));
+        assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0), "progress went backwards: {progress:?}");
+        assert_eq!(progress.last().unwrap().0, progress.last().unwrap().1);
+        eprintln!("{}: {size} bytes, relay-confirmed offsets {} times, upload {:.1} ms", filename, progress.len(), upload_ms);
+
+        let downloaded = transport.download_blob(&envelope.cid).await.expect("download from test relay");
+        let mut plain = Vec::new();
+        aqua_core::file_transfer::decrypt_file_to(&envelope, std::io::Cursor::new(downloaded), &mut plain).unwrap();
+        assert_eq!(plain, std::fs::read(input).unwrap());
     }
 }
 

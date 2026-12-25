@@ -36,6 +36,7 @@
   import { api } from "../tauri";
   import { loadActiveMessages } from "../stores";
   import { showToast } from "./Toast.svelte";
+  import type { UnlistenFn } from "@tauri-apps/api/event";
 
   const MAX_SECONDS = 60;
   /** Side of the recorded square (the circle is cut from it on playback). */
@@ -65,6 +66,9 @@
   let errorMsg = $state<string | null>(null);
   let reviewVid = $state<HTMLVideoElement | null>(null);
   let reviewPaused = $state(false);
+  type CircleTransfer = { token: string; id: string | null; peerId: string; name: string; mime: string; size: number; staged: number; phase: "staging" | "sending" | "error"; sent: number; total: number; blob: Blob | null; error: string | null };
+  let transfer = $state<CircleTransfer | null>(null);
+  let stopProgress: UnlistenFn | null = null;
 
   function videoConstraints(f: "user" | "environment"): MediaTrackConstraints {
     return { width: { ideal: 720 }, height: { ideal: 720 }, facingMode: f };
@@ -204,19 +208,55 @@
 
   async function sendCircle() {
     const s = $circleState;
-    if (!s || !recordedBlob || sending) return;
+    if (!s || !recordedBlob || sending || transfer) return;
     sending = true;
+    const blob = recordedBlob;
+    const name = `circle-${new Date().toISOString().replace(/[:.]/g, "-")}.${extFor(blob.type, "webm")}`;
+    const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    transfer = { token, id: null, peerId: s.peerId, name, mime: blob.type || "video/webm", size: blob.size, staged: 0, phase: "staging", sent: 0, total: 0, blob, error: null };
+    // Return to the chat immediately. Only bounded chunks cross IPC.
+    close();
+    void runCircleTransfer(token);
+  }
+
+  async function runCircleTransfer(token: string) {
+    const job = transfer;
+    if (!job || job.token !== token) return;
     try {
-      const buf = await recordedBlob.arrayBuffer();
-      const bytes = Array.from(new Uint8Array(buf));
-      const name = `circle-${new Date().toISOString().replace(/[:.]/g, "-")}.${extFor(recordedBlob.type, "webm")}`;
-      await api.sendCircleVideo(s.peerId, name, recordedBlob.type || "video/webm", bytes);
+      const id = job.id ?? await api.beginCircleVideoUpload();
+      if (transfer?.token !== token) { await api.cancelCircleVideoUpload(id).catch(() => {}); return; }
+      transfer = { ...transfer, id, error: null };
+      const blob = transfer.blob;
+      if (blob) {
+        let offset = transfer.staged;
+        const chunkSize = 512 * 1024;
+        while (offset < blob.size) {
+          if (transfer?.token !== token) { await api.cancelCircleVideoUpload(id).catch(() => {}); return; }
+          const end = Math.min(blob.size, offset + chunkSize);
+          const bytes = Array.from(new Uint8Array(await blob.slice(offset, end).arrayBuffer()));
+          offset = await api.appendCircleVideoUploadChunk(id, job.name, offset, bytes);
+          if (transfer?.token === token) transfer = { ...transfer, staged: offset };
+        }
+      }
+      if (transfer?.token !== token) return;
+      transfer = { ...transfer, phase: "sending", blob: null, sent: 0, total: 0, error: null };
+      await api.finishCircleVideoUpload(job.peerId, id, job.name, job.mime, job.size);
+      if (transfer?.token === token) transfer = null;
       await loadActiveMessages();
-      close();
-    } catch (e) {
-      showToast(`${tr("Send failed")}: ${e}`);
-      sending = false;
+      showToast(tr("Video message sent"));
+    } catch (error) {
+      if (transfer?.token === token) transfer = { ...transfer, phase: "error", error: String(error) };
     }
+  }
+
+  function retryCircleTransfer() {
+    if (transfer) { const token = transfer.token; transfer = { ...transfer, phase: transfer.blob ? "staging" : "sending", error: null }; void runCircleTransfer(token); }
+  }
+
+  async function cancelCircleTransfer() {
+    const id = transfer?.id;
+    transfer = null;
+    if (id) await api.cancelCircleVideoUpload(id).catch(() => {});
   }
 
   function close() {
@@ -259,12 +299,16 @@
     cancelAnimationFrame(raf);
     stream?.getTracks().forEach((x) => x.stop());
     if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+    stopProgress?.();
   });
 
   onMount(() => {
+    void import("@tauri-apps/api/event").then(({ listen }) => listen<{ id: string; sent: number; total: number }>("aqua://circle-upload-progress", (event) => {
+      if (transfer?.id === event.payload.id) transfer = { ...transfer, sent: event.payload.sent, total: event.payload.total };
+    })).then((off) => { stopProgress = off; }).catch(() => {});
     const h = (e: KeyboardEvent) => { if (e.key === "Escape" && $circleState) close(); };
     window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
+    return () => { window.removeEventListener("keydown", h); stopProgress?.(); };
   });
 
   /** 0:07,4 — Telegram's timer, with tenths. */
@@ -375,6 +419,31 @@
         <button class="cr-big rec" onclick={startRecording} disabled={!ready || !!errorMsg} title={$t("Start recording")} aria-label={$t("Start recording")}>
           <span class="cr-recdot"></span>
         </button>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+{#if transfer}
+  <div class="cr-upload" role="status" aria-live="polite">
+    <div class="cr-upload-head">
+      <span class="cr-upload-title">{$t("Video message")}</span>
+      {#if transfer.phase === "staging"}
+        <span>{Math.floor(transfer.staged / Math.max(1, transfer.size) * 100)}%</span>
+      {:else if transfer.phase === "sending" && transfer.total > 0}
+        <span>{Math.floor(transfer.sent / transfer.total * 100)}%</span>
+      {/if}
+    </div>
+    <div class="cr-upload-track"><div class="cr-upload-fill"
+      class:indeterminate={transfer.phase === "sending" && transfer.total === 0}
+      style:width={transfer.phase === "staging" ? `${Math.min(100, transfer.staged / Math.max(1, transfer.size) * 100)}%` : transfer.total > 0 ? `${Math.min(100, transfer.sent / transfer.total * 100)}%` : "28%"}></div></div>
+    <div class="cr-upload-foot">
+      <span>{transfer.error ?? (transfer.phase === "staging" ? $t("Preparing video") : $t("Sending securely"))}</span>
+      {#if transfer.phase === "error"}
+        <button class="cr-upload-action" onclick={retryCircleTransfer}>{$t("Retry")}</button>
+        <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
+      {:else if transfer.phase === "staging"}
+        <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
       {/if}
     </div>
   </div>
@@ -509,5 +578,23 @@
     animation: cr-rot 0.8s linear infinite;
   }
   @keyframes cr-rot { to { transform: rotate(360deg); } }
+  .cr-upload {
+    position: fixed; z-index: 124; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(360px, calc(100vw - 32px)); padding: 12px 14px; border-radius: 16px;
+    background: var(--bg-shell); color: var(--fg); border: 1px solid var(--border);
+    box-shadow: 0 8px 32px #0005; animation: cr-in .16s ease-out;
+  }
+  .cr-upload-head,.cr-upload-foot { display:flex; align-items:center; gap:8px; }
+  .cr-upload-head { justify-content:space-between; font-size:13px; font-variant-numeric:tabular-nums; }
+  .cr-upload-title { font-weight:650; }
+  .cr-upload-track { height:5px; overflow:hidden; margin:9px 0 7px; border-radius:99px; background:color-mix(in srgb,var(--fg) 12%,transparent); }
+  .cr-upload-fill { height:100%; border-radius:inherit; background:var(--accent); transition:width .12s linear; }
+  .cr-upload-fill.indeterminate { animation:cr-upload-sweep 1.2s ease-in-out infinite alternate; }
+  @keyframes cr-upload-sweep { from { transform:translateX(-45%); } to { transform:translateX(260%); } }
+  .cr-upload-foot { min-height:24px; color:var(--fg-dim); font-size:12px; }
+  .cr-upload-foot > span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cr-upload-action { border:0; border-radius:8px; padding:5px 8px; background:color-mix(in srgb,var(--accent) 18%,var(--bg-shell)); color:var(--accent); font:inherit; cursor:pointer; }
+  .cr-upload-action.muted { color:var(--fg-dim); background:transparent; }
+  @media (prefers-reduced-motion: reduce) { .cr-upload,.cr-upload-fill { animation:none; transition:none; } }
   button:disabled { opacity: 0.5; cursor: default; }
 </style>

@@ -2091,6 +2091,97 @@ pub async fn send_circle_video(
     ).await
 }
 
+/// Allocate a bounded, account-local staging file for a circle video. The
+/// WebView sends small chunks over IPC instead of serializing the whole video
+/// as a giant JavaScript number array on the UI thread.
+#[tauri::command]
+pub async fn begin_circle_video_upload(state: State<'_, StdMutex<AppState>>) -> Result<String, String> {
+    let root = {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.data_dir.join("circles").join(".staging")
+    };
+    tokio::fs::create_dir_all(&root).await.map_err(|e| format!("create circle staging: {e}"))?;
+    if let Ok(mut entries) = tokio::fs::read_dir(&root).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            if entry.metadata().await.ok().and_then(|m| m.modified().ok())
+                .and_then(|t| t.elapsed().ok()).is_some_and(|age| age > std::time::Duration::from_secs(86_400)) {
+                let _ = tokio::fs::remove_dir_all(entry.path()).await;
+            }
+        }
+    }
+    let id = crate::state::uuid_like();
+    tokio::fs::create_dir(root.join(&id)).await.map_err(|e| format!("create circle upload: {e}"))?;
+    Ok(id)
+}
+
+fn circle_upload_path(state: &State<'_, StdMutex<AppState>>, id: &str, name: &str) -> Result<PathBuf, String> {
+    if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid circle upload id".into());
+    }
+    let safe = sanitize_name(name);
+    if safe.is_empty() || safe != name || name.starts_with('.') {
+        return Err("invalid circle video name".into());
+    }
+    let root = {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.data_dir.join("circles").join(".staging")
+    };
+    Ok(root.join(id).join(safe))
+}
+
+async fn append_circle_chunk(path: &std::path::Path, offset: u64, bytes: &[u8]) -> Result<u64, String> {
+    const CHUNK_LIMIT: usize = 512 * 1024;
+    if bytes.is_empty() || bytes.len() > CHUNK_LIMIT { return Err("invalid circle upload chunk size".into()); }
+    let current = tokio::fs::metadata(path).await.map(|m| m.len()).unwrap_or(0);
+    if current != offset || current.saturating_add(bytes.len() as u64) > aqua_core::MAX_FILE_SIZE {
+        return Err("circle upload offset or size mismatch".into());
+    }
+    let mut file = tokio::fs::OpenOptions::new().create(true).append(true).open(path).await.map_err(|e| e.to_string())?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await.map_err(|e| e.to_string())?;
+    tokio::io::AsyncWriteExt::flush(&mut file).await.map_err(|e| e.to_string())?;
+    drop(file);
+    tokio::fs::metadata(path).await.map(|m| m.len()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn append_circle_video_upload_chunk(
+    state: State<'_, StdMutex<AppState>>, id: String, name: String, offset: u64, bytes: Vec<u8>,
+) -> Result<u64, String> {
+    let path = circle_upload_path(&state, &id, &name)?;
+    append_circle_chunk(&path, offset, &bytes).await
+}
+
+#[tauri::command]
+pub async fn cancel_circle_video_upload(state: State<'_, StdMutex<AppState>>, id: String) -> Result<(), String> {
+    if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid circle upload id".into()); }
+    let root = {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        s.data_dir.join("circles").join(".staging").join(id)
+    };
+    match tokio::fs::remove_dir_all(root).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn finish_circle_video_upload(
+    state: State<'_, StdMutex<AppState>>, app: AppHandle, peer_id: String, id: String,
+    name: String, mime: String, size: u64,
+) -> Result<AttachResult, String> {
+    if size == 0 || size > aqua_core::MAX_FILE_SIZE { return Err("invalid circle video size".into()); }
+    let path = circle_upload_path(&state, &id, &name)?;
+    let actual = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len();
+    if actual != size { return Err("circle video upload is incomplete".into()); }
+    let result = attach_file_fwd_with_progress(
+        state.clone(), app, peer_id, path.to_string_lossy().into_owned(), Some("circle".into()), Some(mime),
+        None, None, None, Some(id.clone()),
+    ).await;
+    if result.is_ok() { let _ = cancel_circle_video_upload(state, id).await; }
+    result
+}
+
 /// Accept bytes of a user-edited image from the frontend (produced by
 /// the in-app photo editor canvas) and send it through the normal
 /// attach pipeline as an image message.
@@ -2331,6 +2422,21 @@ async fn attach_file_fwd(
     caption: Option<String>,
     view_seconds: Option<u8>,
 ) -> Result<AttachResult, String> {
+    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None).await
+}
+
+async fn attach_file_fwd_with_progress(
+    state: State<'_, StdMutex<AppState>>,
+    app: AppHandle,
+    peer_id: String,
+    file_path: String,
+    category: Option<String>,
+    mime_override: Option<String>,
+    fwd: Option<String>,
+    caption: Option<String>,
+    view_seconds: Option<u8>,
+    progress_id: Option<String>,
+) -> Result<AttachResult, String> {
     // A bot's chat is unencrypted text only: a file goes end-to-end
     // encrypted, and a bot has no keys — it failed with "fetch_bundle: 404".
     {
@@ -2362,7 +2468,7 @@ async fn attach_file_fwd(
         aqua_core::file_transfer::UPLOAD_PART_SIZE as u64
     };
     let mut resumable = None;
-    if size > resumable_threshold {
+    if size > resumable_threshold || category.as_deref() == Some("circle") {
         let (transport, data_dir) = {
             let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             (s.transport.clone(), s.data_dir.clone())
@@ -2394,7 +2500,13 @@ async fn attach_file_fwd(
         if envelope.category.as_deref() == Some("sticker") { envelope.pack = sticker_pack_ref(&path); }
         envelope.caption = caption;
         envelope.view_seconds = view_seconds;
-        pending.upload(&transport, blob_kind(envelope.category.as_deref(), envelope.mime.as_deref(), &envelope.filename)).await?;
+        let progress_app = app.clone();
+        let progress_id = progress_id.clone();
+        pending.upload(&transport, blob_kind(envelope.category.as_deref(), envelope.mime.as_deref(), &envelope.filename), move |sent, total| {
+            if let Some(id) = progress_id.as_deref() {
+                let _ = progress_app.emit("aqua://circle-upload-progress", serde_json::json!({"id": id, "sent": sent, "total": total}));
+            }
+        }).await?;
         let saved_path = if peer_id == crate::state::SAVED_MESSAGES_ID {
             let dir = data_dir.join("saved-media").join(&envelope.cid);
             let dest = dir.join(sanitize_name(&envelope.filename));
@@ -6375,6 +6487,24 @@ mod delete_target_tests {
         assert_eq!(del_target(&book, &me, "me", &key, Some(1998)), Some(2));
         assert_eq!(del_target(&book, &me, "me", &key, None), Some(2), "an older app: the latest, as before");
         assert_eq!(del_target(&book, &me, "me", "nope", Some(1000)), None);
+    }
+}
+
+#[cfg(test)]
+mod circle_upload_tests {
+    #[tokio::test]
+    async fn circle_chunks_are_bounded_ordered_and_recoverable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("circle.webm");
+        let first = vec![0x31; 512 * 1024];
+        let second = vec![0x72; 33];
+        assert_eq!(super::append_circle_chunk(&path, 0, &first).await.unwrap(), first.len() as u64);
+        assert!(super::append_circle_chunk(&path, 0, &second).await.is_err(), "stale offset must be rejected");
+        assert_eq!(super::append_circle_chunk(&path, first.len() as u64, &second).await.unwrap(), (first.len() + second.len()) as u64);
+        assert!(super::append_circle_chunk(&path, (first.len() + second.len()) as u64, &vec![0; 512 * 1024 + 1]).await.is_err(), "oversized IPC chunk must be rejected");
+        let got = tokio::fs::read(path).await.unwrap();
+        assert_eq!(&got[..first.len()], first.as_slice());
+        assert_eq!(&got[first.len()..], second.as_slice());
     }
 }
 
