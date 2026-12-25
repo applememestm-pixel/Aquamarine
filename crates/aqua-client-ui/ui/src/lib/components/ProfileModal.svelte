@@ -63,6 +63,7 @@
   import { reactionPack, emojiPacks, loadEmojiPacks } from "../reactionPack";
   import SharedMedia from "./SharedMedia.svelte";
   import QrSheet from "./QrSheet.svelte";
+  import MyQrSheet from "./MyQrSheet.svelte";
   import OfficialMark from "./OfficialMark.svelte";
   import StarMark from "./StarMark.svelte";
   import { NAME_COLORS, parseNameColor, nameColorBar } from "../people";
@@ -1135,8 +1136,12 @@
               onclick={() => { void navigator.clipboard?.writeText(uid); showToast(tr("ID copied")); }}>ID {uid}</button>
           {/if}
           {#if showQr}
-            <QrSheet text={userQr(view.username, isMe ? ($info?.server_url ?? "") : "")} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
-              hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
+            {#if isMe}
+              <MyQrSheet username={view.username} server={$info?.server_url ?? ""} name={view.display_name} onClose={() => (showQr = false)} />
+            {:else}
+              <QrSheet text={userQr(view.username, "")} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
+                hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
+            {/if}
           {/if}
           {#if view.status}
             <div class="status-line">{view.status}</div>
