@@ -1,5 +1,6 @@
 <script module lang="ts">
   import { writable } from "svelte/store";
+  import { resolveCapturePaths } from "../captureSeries";
   interface Ask { series?: string[]; limit?: number; resolve: (path: string | null) => void; gallery: boolean }
   const pending = writable<Ask | null>(null);
   /**
@@ -11,7 +12,7 @@
   export async function captureSession(limit = 10, gallery = false): Promise<string[]> {
     const series: string[] = [];
     const result = await new Promise<string | null>((resolve) => pending.set({resolve, gallery, series, limit}));
-    return result ? series.length ? series : [result] : [];
+    return resolveCapturePaths(result, series);
   }
   export function openCamera(opts: { gallery?: boolean } = {}): Promise<string | null> {
     return new Promise((resolve) => pending.set({ resolve, gallery: !!opts.gallery }));
@@ -25,6 +26,7 @@
   import { startRecorder, VIDEO_TYPES, extFor } from "../recorder";
   import { IS_MOBILE } from "../platform";
   import { showToast } from "./Toast.svelte";
+  import { appendCapturedPhoto } from "../captureSeries";
 
   let video = $state<HTMLVideoElement | null>(null);
   let stream: MediaStream | null = null;
@@ -214,10 +216,11 @@
       const path = await api.saveTempFile(`photo-${stamp()}-${taken}.jpg`, Array.from(new Uint8Array(await blob.arrayBuffer())));
       if (session !== $pending) return;
       if (!sequence || !session.series) { finish(path); return; }
-      session.series.push(path);
-      taken = session.series.length;
+      const added = appendCapturedPhoto(session.series, path, session.limit ?? 10);
+      session.series.splice(0, session.series.length, ...added.paths);
+      taken = added.paths.length;
       busy = false;
-      if (taken >= (session.limit ?? 10)) finish(path);
+      if (added.complete) finish(path);
     } catch (e) { err = String(e); busy = false; }
   }
   function record() {
