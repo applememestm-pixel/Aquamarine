@@ -1,7 +1,11 @@
-/** Return a media time for a pointer position inside a seek track. */
-export function seekTargetAt(clientX: number, left: number, width: number, duration: number): number | null {
-  if (![clientX, left, width, duration].every(Number.isFinite) || width <= 0 || duration <= 0) return null;
-  const fraction = Math.max(0, Math.min(1, (clientX - left) / width));
+/** Map a pointer on a circular scrubber to a time, starting at 12 o'clock clockwise. */
+export function seekTargetOnRing(clientX: number, clientY: number, left: number, top: number, width: number, height: number, duration: number): number | null {
+  if (![clientX, clientY, left, top, width, height, duration].every(Number.isFinite) || width <= 0 || height <= 0 || duration <= 0) return null;
+  const x = (clientX - left) / width - 0.5;
+  const y = (clientY - top) / height - 0.5;
+  if (x * x + y * y < 0.04) return null;
+  const angle = Math.atan2(y, x);
+  const fraction = ((angle + Math.PI / 2 + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2);
   return fraction * duration;
 }
 

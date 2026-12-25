@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { Action } from "svelte/action";
   import { t } from "../i18n";
-  import { formatMediaTime, seekTargetAt } from "../videoSeek";
+  import { formatMediaTime, seekTargetOnRing } from "../videoSeek";
 
   let { src, observe, onTap, onEnded }: {
     src: string;
@@ -11,7 +11,7 @@
   } = $props();
 
   let video: HTMLVideoElement;
-  let track: HTMLDivElement;
+  let ring: SVGSVGElement;
   let current = $state(0);
   let duration = $state(0);
   let buffered = $state(0);
@@ -58,10 +58,10 @@
     return formatMediaTime(seconds);
   }
 
-  function seekAt(clientX: number) {
-    if (!video || !track || duration <= 0) return;
-    const rect = track.getBoundingClientRect();
-    const target = seekTargetAt(clientX, rect.left, rect.width, duration);
+  function seekAt(clientX: number, clientY: number) {
+    if (!video || !ring || duration <= 0) return;
+    const rect = ring.getBoundingClientRect();
+    const target = seekTargetOnRing(clientX, clientY, rect.left, rect.top, rect.width, rect.height, duration);
     if (target === null) return;
     try {
       video.currentTime = target;
@@ -81,13 +81,13 @@
     dragging = true;
     resumeAfterDrag = !video.paused && !video.ended;
     if (resumeAfterDrag) video.pause();
-    try { track.setPointerCapture(event.pointerId); } catch { /* detached during a message update */ }
-    seekAt(event.clientX);
+    try { ring.setPointerCapture(event.pointerId); } catch { /* detached during a message update */ }
+    seekAt(event.clientX, event.clientY);
   }
 
   function moveSeek(event: PointerEvent) {
     stopBubble(event);
-    if (dragging && event.pointerId === activePointer) seekAt(event.clientX);
+    if (dragging && event.pointerId === activePointer) seekAt(event.clientX, event.clientY);
   }
 
   function finishSeek(event: PointerEvent) {
@@ -117,42 +117,50 @@
 
   const playedPercent = $derived(duration > 0 ? Math.min(100, current / duration * 100) : 0);
   const bufferedPercent = $derived(duration > 0 ? Math.min(100, buffered / duration * 100) : 0);
+  const thumbAngle = $derived(playedPercent / 100 * Math.PI * 2 - Math.PI / 2);
+  const thumbX = $derived(120 + 114 * Math.cos(thumbAngle));
+  const thumbY = $derived(120 + 114 * Math.sin(thumbAngle));
 </script>
 
 <div class="circle-player">
-  <!-- svelte-ignore a11y_media_has_caption -->
-  <video class="circle-vid" use:observe={src} bind:this={video} loop playsinline preload="metadata" muted
-    onclick={() => onTap(video)} onended={() => onEnded(video)} title={$t("Tap: play with sound / pause")}></video>
-  <div class="circle-seek" class:buffering aria-label={$t("Seek")}>
-    <span class="circle-time" aria-live="off">{fmt(current)} <span>/</span> {fmt(duration)}</span>
-    <div class="circle-track" bind:this={track} role="slider" tabindex="0" aria-label={$t("Seek")}
-      aria-valuemin="0" aria-valuemax={duration} aria-valuenow={current} aria-valuetext={`${fmt(current)} / ${fmt(duration)}`}
-      title={`${$t("Seek")} · ${fmt(current)} / ${fmt(duration)}`}
+  <div class="circle-visual">
+    <!-- svelte-ignore a11y_media_has_caption -->
+    <video class="circle-vid" use:observe={src} bind:this={video} loop playsinline preload="metadata" muted
+      onclick={() => onTap(video)} onended={() => onEnded(video)} title={$t("Tap: play with sound / pause")}></video>
+    <svg class="circle-ring" bind:this={ring} viewBox="0 0 240 240" role="slider" tabindex="0"
+      aria-label={$t("Seek")} aria-valuemin="0" aria-valuemax={duration} aria-valuenow={current}
+      aria-valuetext={`${fmt(current)} / ${fmt(duration)}`}
       onpointerdown={startSeek} onpointermove={moveSeek} onpointerup={finishSeek} onpointercancel={finishSeek} onkeydown={keySeek}>
-      <span class="circle-buffered" style:width={`${bufferedPercent}%`}></span>
-      <span class="circle-played" style:width={`${playedPercent}%`}></span>
-      <span class="circle-thumb" style:left={`${playedPercent}%`}></span>
-    </div>
+      <circle class="ring-hit" cx="120" cy="120" r="114" />
+      <circle class="ring-track" cx="120" cy="120" r="114" pathLength="1000" />
+      <circle class="ring-buffered" cx="120" cy="120" r="114" pathLength="1000" style:stroke-dashoffset={1000 - bufferedPercent * 10} />
+      <circle class="ring-played" class:dragging cx="120" cy="120" r="114" pathLength="1000" style:stroke-dashoffset={1000 - playedPercent * 10} />
+      <circle class="ring-thumb" cx={thumbX} cy={thumbY} r="4.5" />
+    </svg>
+    <span class="circle-time" aria-live="off">{fmt(current)} <span>/</span> {fmt(duration)}</span>
     {#if buffering}<span class="circle-buffer-indicator" aria-label={$t("Loading")}></span>{/if}
   </div>
 </div>
 
 <style>
-  .circle-player { width:220px; display:flex; flex-direction:column; gap:7px; }
-  .circle-vid { width:220px; height:220px; border-radius:50%; object-fit:cover; background:#000; box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 20%,transparent),0 10px 24px -6px rgba(0,0,0,.5); }
+  .circle-player { width:232px; display:flex; flex-direction:column; }
+  .circle-visual { position:relative; width:100%; aspect-ratio:1; flex:none; }
+  .circle-vid { position:absolute; inset:8px; width:calc(100% - 16px); height:calc(100% - 16px); border-radius:50%; object-fit:cover; background:#000; box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 20%,transparent),0 10px 24px -6px rgba(0,0,0,.5); }
   .circle-vid:global(.live) { box-shadow:0 0 0 3px var(--accent); }
-  .circle-seek { position:relative; width:100%; box-sizing:border-box; display:grid; grid-template-columns:auto minmax(30px,1fr) auto; align-items:center; gap:7px; padding:5px 8px; border:1px solid color-mix(in srgb,var(--border-strong) 72%,transparent); border-radius:999px; color:var(--fg); background:color-mix(in srgb,var(--bg-surface) 92%,transparent); box-shadow:0 2px 8px #0003; font-variant-numeric:tabular-nums; }
-  .circle-time { white-space:nowrap; font-size:10px; line-height:1; }
-  .circle-time span { color:var(--fg-muted); }
-  .circle-track { position:relative; height:20px; min-width:30px; display:flex; align-items:center; cursor:pointer; touch-action:none; user-select:none; outline:none; }
-  .circle-track::before { content:""; position:absolute; inset-block-start:8px; inset-inline:0; height:4px; border-radius:4px; background:var(--bg-hover); }
-  .circle-track:focus-visible::before { outline:2px solid var(--accent); outline-offset:3px; }
-  .circle-buffered,.circle-played { position:absolute; inset-inline-start:0; inset-block-start:8px; height:4px; border-radius:4px; pointer-events:none; }
-  .circle-buffered { background:color-mix(in srgb,var(--fg-muted) 58%,var(--bg-hover)); }
-  .circle-played { background:var(--accent); }
-  .circle-thumb { position:absolute; top:5px; width:10px; height:10px; margin-left:-5px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 2px var(--bg-surface); pointer-events:none; }
-  .circle-buffer-indicator { width:7px; height:7px; border-radius:50%; background:var(--accent); animation:circle-pulse .8s ease-in-out infinite alternate; }
+  .circle-ring { position:absolute; inset:0; width:100%; height:100%; overflow:visible; touch-action:none; user-select:none; outline:none; z-index:2; }
+  .ring-hit { fill:none; stroke:rgba(0,0,0,.001); stroke-width:30; pointer-events:stroke; }
+  .ring-track,.ring-buffered,.ring-played { fill:none; stroke-width:3.5; transform:rotate(-90deg); transform-origin:120px 120px; pointer-events:none; }
+  .ring-track { stroke:color-mix(in srgb,var(--fg) 32%,transparent); }
+  .ring-buffered,.ring-played { stroke-dasharray:1000; }
+  .ring-buffered { stroke:color-mix(in srgb,var(--fg) 64%,transparent); stroke-linecap:round; }
+  .ring-played { stroke:var(--accent); stroke-linecap:round; transition:stroke-dashoffset 90ms linear; }
+  .ring-played.dragging { stroke-width:5; }
+  .ring-thumb { fill:var(--accent); stroke:var(--bg-surface); stroke-width:2; pointer-events:none; }
+  .circle-ring:focus-visible .ring-track { stroke:var(--accent); stroke-width:5; }
+  .circle-time { position:absolute; z-index:3; left:50%; bottom:14px; transform:translateX(-50%); padding:4px 8px; border:1px solid #ffffff30; border-radius:999px; color:#fff; background:#000b; box-shadow:0 2px 8px #0005; white-space:nowrap; font-size:11px; line-height:1; font-variant-numeric:tabular-nums; pointer-events:none; }
+  .circle-time span { opacity:.65; }
+  .circle-buffer-indicator { position:absolute; z-index:3; top:20px; right:20px; width:8px; height:8px; border-radius:50%; background:var(--accent); animation:circle-pulse .8s ease-in-out infinite alternate; pointer-events:none; }
   @keyframes circle-pulse { to { opacity:.3; } }
-  @media (max-width:720px) { .circle-player { width:min(220px,68vw); } .circle-vid { width:100%; height:auto; aspect-ratio:1; } }
-  @media (prefers-reduced-motion:reduce) { .circle-buffer-indicator { animation:none; } }
+  @media (max-width:720px) { .circle-player { width:min(232px,72vw); } }
+  @media (prefers-reduced-motion:reduce) { .ring-played,.circle-buffer-indicator { animation:none; transition:none; } }
 </style>
