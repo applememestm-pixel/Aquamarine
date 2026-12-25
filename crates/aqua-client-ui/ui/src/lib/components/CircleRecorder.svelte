@@ -444,6 +444,8 @@
         <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
       {:else if transfer.phase === "staging"}
         <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
+      {:else if transfer.phase === "sending"}
+        <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
       {/if}
     </div>
   </div>

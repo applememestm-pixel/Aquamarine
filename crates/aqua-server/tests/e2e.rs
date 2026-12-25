@@ -352,11 +352,19 @@ async fn resumable_circle_upload_reports_relay_confirmed_progress_and_roundtrips
         sealed.flush().unwrap();
         drop(sealed);
 
+        let mut stop_after_ack = false;
+        let stopped = transport.upload_blob_resumable(&envelope, &sealed_path, "video", |sent, _| {
+            if sent > 0 { stop_after_ack = true; }
+            !stop_after_ack
+        }).await;
+        assert!(stopped.is_err(), "cancellation should stop after a relay-confirmed part");
+
         let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = progress.clone();
         let upload_started = std::time::Instant::now();
         transport.upload_blob_resumable(&envelope, &sealed_path, "video", move |sent, total| {
             observed.lock().unwrap().push((sent, total));
+            true
         }).await.expect("resumable upload");
         let upload_ms = upload_started.elapsed().as_secs_f64() * 1_000.0;
         let progress = progress.lock().unwrap().clone();

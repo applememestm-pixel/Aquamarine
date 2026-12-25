@@ -22,6 +22,11 @@ use crate::state::{
 };
 use crate::media;
 
+fn circle_upload_cancellations() -> &'static StdMutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>> {
+    static CANCELS: std::sync::OnceLock<StdMutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>> = std::sync::OnceLock::new();
+    CANCELS.get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+}
+
 // ---------- Startup -------------------------------------------------------
 
 #[tauri::command]
@@ -2154,6 +2159,9 @@ pub async fn append_circle_video_upload_chunk(
 #[tauri::command]
 pub async fn cancel_circle_video_upload(state: State<'_, StdMutex<AppState>>, id: String) -> Result<(), String> {
     if id.is_empty() || id.len() > 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid circle upload id".into()); }
+    if let Some(cancel) = circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id) {
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+    }
     let root = {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         s.data_dir.join("circles").join(".staging").join(id)
@@ -2174,10 +2182,13 @@ pub async fn finish_circle_video_upload(
     let path = circle_upload_path(&state, &id, &name)?;
     let actual = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len();
     if actual != size { return Err("circle video upload is incomplete".into()); }
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone(), cancelled.clone());
     let result = attach_file_fwd_with_progress(
         state.clone(), app, peer_id, path.to_string_lossy().into_owned(), Some("circle".into()), Some(mime),
-        None, None, None, Some(id.clone()),
+        None, None, None, Some(id.clone()), cancelled,
     ).await;
+    circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     if result.is_ok() { let _ = cancel_circle_video_upload(state, id).await; }
     result
 }
@@ -2422,7 +2433,7 @@ async fn attach_file_fwd(
     caption: Option<String>,
     view_seconds: Option<u8>,
 ) -> Result<AttachResult, String> {
-    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None).await
+    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None, Arc::new(std::sync::atomic::AtomicBool::new(false))).await
 }
 
 async fn attach_file_fwd_with_progress(
@@ -2436,6 +2447,7 @@ async fn attach_file_fwd_with_progress(
     caption: Option<String>,
     view_seconds: Option<u8>,
     progress_id: Option<String>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<AttachResult, String> {
     // A bot's chat is unencrypted text only: a file goes end-to-end
     // encrypted, and a bot has no keys — it failed with "fetch_bundle: 404".
@@ -2506,6 +2518,7 @@ async fn attach_file_fwd_with_progress(
             if let Some(id) = progress_id.as_deref() {
                 let _ = progress_app.emit("aqua://circle-upload-progress", serde_json::json!({"id": id, "sent": sent, "total": total}));
             }
+            !cancelled.load(std::sync::atomic::Ordering::Acquire)
         }).await?;
         let saved_path = if peer_id == crate::state::SAVED_MESSAGES_ID {
             let dir = data_dir.join("saved-media").join(&envelope.cid);

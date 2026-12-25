@@ -28,7 +28,7 @@ impl Pending {
         &self,
         transport: &Transport,
         kind: &str,
-        on_progress: impl FnMut(u64, u64) + Send,
+        on_progress: impl FnMut(u64, u64) -> bool + Send,
     ) -> Result<(), String> {
         transport
             .upload_blob_resumable(&self.envelope, &self.path, kind, on_progress)

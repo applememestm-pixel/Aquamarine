@@ -702,7 +702,7 @@ impl Transport {
     /// Resume a disk-backed encrypted upload from the relay's committed offset.
     pub async fn upload_blob_resumable(
         &self, envelope: &aqua_core::FileEnvelope, path: &std::path::Path, kind: &str,
-        mut on_progress: impl FnMut(u64, u64) + Send,
+        mut on_progress: impl FnMut(u64, u64) -> bool + Send,
     ) -> Result<(), TransportError> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         #[derive(serde::Deserialize)]
@@ -713,7 +713,7 @@ impl Transport {
         let mut offset = 0;
         let mut begin = true;
         let mut attempts = 0;
-        on_progress(0, len);
+        if !on_progress(0, len) { return Err(TransportError::BadPayload("upload cancelled".into())); }
         loop {
             let send_offset = offset;
             let mut body = Vec::new();
@@ -751,12 +751,12 @@ impl Transport {
                 return Err(TransportError::BadPayload("invalid upload progress".into()));
             }
             if progress.complete {
-                on_progress(progress.offset, len);
+                if !on_progress(progress.offset, len) { return Err(TransportError::BadPayload("upload cancelled".into())); }
                 return Ok(());
             }
             if progress.offset > offset { attempts = 0; }
             offset = progress.offset;
-            on_progress(offset, len);
+            if !on_progress(offset, len) { return Err(TransportError::BadPayload("upload cancelled".into())); }
             begin = false;
         }
     }
