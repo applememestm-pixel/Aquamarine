@@ -198,7 +198,7 @@
     .search :global(svg) { width: 15px; height: 15px; }
     .quick { display: flex; flex-direction: column; margin: 0 4px 8px; padding: 2px; border-radius: calc(14px * var(--rk, 1));
       background: color-mix(in srgb, var(--bg-surface-2, var(--bg-input)) 70%, transparent); }
-    .q-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border: none; background: transparent; color: var(--fg); font: 500 14.5px var(--font-ui); text-align: left; border-radius: calc(12px * var(--rk, 1)); }
+    .q-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; box-sizing: border-box; padding: 8px 10px; border: none; background: transparent; color: var(--fg); font: 500 14.5px/20px var(--font-ui); text-align: left; border-radius: calc(12px * var(--rk, 1)); }
     .q-row:active { background: var(--bg-hover); }
     .q-ic { width: 30px; height: 30px; border-radius: calc(9px * var(--rk, 1)); display: grid; place-items: center; color: #fff; flex-shrink: 0; }
     .q-ic :global(svg), .q-ic svg { width: 16px; height: 16px; }

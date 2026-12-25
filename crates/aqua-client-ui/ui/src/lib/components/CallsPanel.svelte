@@ -2,7 +2,7 @@
   import { askConfirm } from "./Confirm.svelte";
   import { t } from "../i18n";
   import { callHistory, clearCallHistory, type CallRecord } from "../callHistory";
-  import { chats, activeId, activeTab, selectChat } from "../stores";
+  import { chats, activeTab, selectChat } from "../stores";
   import { displayName } from "../contacts";
   import { icons } from "../icons";
 
@@ -52,10 +52,6 @@
 
 <aside class="panel">
   <div class="head">
-    <!-- Phones: the calls list opens from Contacts; back goes there. -->
-    <button class="back" onclick={() => activeTab.set("contacts")} aria-label={$t("Back")}>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
-    </button>
     <h2>{$t("Calls")}</h2>
     {#if sorted.length > 0}
       <button class="clear" onclick={async () => { if (await askConfirm({title: $t("Clear all call history?"), danger:true})) clearCallHistory(); }}>
@@ -107,19 +103,20 @@
     min-width: 0;
   }
   .head {
-    padding: 14px 18px 10px;
-    display: flex; align-items: center; justify-content: space-between;
+    box-sizing: border-box;
+    min-height: 56px;
+    padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
     border-bottom: 1px solid var(--border);
   }
-  .head h2 { margin: 0; font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
-  .back { display: none; }
+  .head h2 { margin: 0; min-width: 0; font-size: 15.5px; line-height: 1.25; font-weight: 700; letter-spacing: -0.01em; }
   @media (max-width: 720px) {
-    .back { display: grid; place-items: center; width: 32px; height: 32px; margin: 0 4px 0 -8px; border: none; border-radius: 50%; background: transparent; color: var(--accent); }
-    .back svg { width: 20px; height: 20px; }
+    .head { padding-inline: 14px; }
     .head h2 { font-size: 17px; margin-right: auto; }
   }
   .clear {
-    padding: 5px 10px;
+    height: 34px; box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
+    padding: 0 12px; flex: none; white-space: nowrap; line-height: 1;
     background: transparent;
     border: 1px solid var(--border);
     border-radius: calc(8px * var(--rk, 1));
