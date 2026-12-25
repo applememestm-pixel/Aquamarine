@@ -83,6 +83,7 @@
   import Snow, { lastOpened, markOpened, pileFor } from "./Snow.svelte";
   import Transcript from "./Transcript.svelte";
   import MediaPlayer from "./MediaPlayer.svelte";
+  import CircleVideo from "./CircleVideo.svelte";
   import { gallery as viewerGallery, openGallery, type GalleryItem } from "./Lightbox.svelte";
   import { openArticleComposer } from "../panels/articleComposer";
   import { openCircleRecorder, releaseCircleHold, cancelCircleHold, circleDrag, CANCEL_PX } from "./CircleRecorder.svelte";
@@ -5596,11 +5597,7 @@
                 {:else if rk === "circle"}
                   <div class="circle-wrap">
                     {#if url}
-                      <!-- svelte-ignore a11y_media_has_caption -->
-                      <video class="circle-vid" use:observeCircle={url} loop playsinline preload="metadata" muted
-                        onclick={(e) => circleTap(e.currentTarget as HTMLVideoElement)}
-                        onended={(e) => circleDone(e.currentTarget as HTMLVideoElement)}
-                        title={$t("Tap: play with sound / pause")}></video>
+                      <CircleVideo src={url} observe={observeCircle} onTap={circleTap} onEnded={circleDone} />
                     {:else}
                       <div class="circle-placeholder"></div>
                     {/if}
@@ -7451,14 +7448,6 @@
     gap: 2px;
   }
   .msg.out .circle-wrap { align-items: flex-end; }
-  .circle-vid {
-    width: 220px; height: 220px;
-    border-radius: 50%;
-    object-fit: cover;
-    background: #000;
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 20%, transparent), 0 10px 24px -6px rgba(0,0,0,0.5);
-  }
-  .circle-vid:global(.live) { box-shadow: 0 0 0 3px var(--accent); }
   .circle-placeholder {
     width: 220px; height: 220px;
     border-radius: 50%;
