@@ -751,7 +751,10 @@ impl Transport {
                 return Err(TransportError::BadPayload("invalid upload progress".into()));
             }
             if progress.complete {
-                if !on_progress(progress.offset, len) { return Err(TransportError::BadPayload("upload cancelled".into())); }
+                // Once the relay has committed the entire blob, cancellation
+                // is too late to roll it back. Report completion so the caller
+                // can finish attaching the message instead of orphaning it.
+                let _ = on_progress(progress.offset, len);
                 return Ok(());
             }
             if progress.offset > offset { attempts = 0; }

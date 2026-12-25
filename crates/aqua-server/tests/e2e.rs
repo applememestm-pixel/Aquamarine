@@ -352,12 +352,24 @@ async fn resumable_circle_upload_reports_relay_confirmed_progress_and_roundtrips
         sealed.flush().unwrap();
         drop(sealed);
 
-        let mut stop_after_ack = false;
-        let stopped = transport.upload_blob_resumable(&envelope, &sealed_path, "video", |sent, _| {
-            if sent > 0 { stop_after_ack = true; }
-            !stop_after_ack
-        }).await;
-        assert!(stopped.is_err(), "cancellation should stop after a relay-confirmed part");
+        // Exercise cancel/resume only with the 30-second fixture, which is
+        // larger than one relay part. A short upload may be fully committed
+        // by the time its first acknowledgement reaches the client.
+        if size < 2 * 1024 * 1024 {
+            let mut stop_after_ack = false;
+            let completed = transport.upload_blob_resumable(&envelope, &sealed_path, "video", |sent, _| {
+                if sent > 0 { stop_after_ack = true; }
+                !stop_after_ack
+            }).await;
+            assert!(completed.is_ok(), "cancel after final relay acknowledgement is too late to reverse completion");
+        } else if size > 5 * 1024 * 1024 {
+            let mut stop_after_ack = false;
+            let stopped = transport.upload_blob_resumable(&envelope, &sealed_path, "video", |sent, _| {
+                if sent > 0 { stop_after_ack = true; }
+                !stop_after_ack
+            }).await;
+            assert!(stopped.is_err(), "cancellation should stop after an incomplete relay-confirmed part");
+        }
 
         let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = progress.clone();
