@@ -70,6 +70,7 @@
   import { averageColor, mixHex, mixPct, patternRingUrl, PATTERN_EMOJI, cardLook, shellColor, CARD_SWATCHES, CARD_INTENSITY, CARD_LENGTH } from "../cardStyle";
   import EmojiPick from "./EmojiPick.svelte";
   import { userQr } from "../qr";
+  import { copyText } from "../clipboard";
   import { gameIds, gameIcons, gameCovers, resolveGame, rememberGame, iconFor, coverFor } from "../games";
   import { SERVICES, serviceOf, type Service } from "../services";
 
@@ -798,7 +799,7 @@
           <div class="p-more-menu" role="menu">
             <button onclick={() => { moreOpen = false; startContactEdit(); }}>{$t("Edit contact")}</button>
             <button onclick={() => { moreOpen = false; privPage = true; }}>{$t("Privacy for this person")}{#if privCount > 0} · {privCount}{/if}</button>
-            <button onclick={() => { moreOpen = false; void navigator.clipboard?.writeText(userQr(view?.username ?? "", $info?.server_url ?? "")); showToast(tr("Copied")); }}>{$t("Share contact")}</button>
+            <button onclick={async () => { moreOpen = false; const ok = await copyText(userQr(view?.username ?? "", $info?.server_url ?? "")); showToast(tr(ok ? "Copied" : "Copy blocked")); }}>{$t("Share contact")}</button>
             <button class="danger" onclick={() => { moreOpen = false; setBlocked(activeUsername, !$blocked.has(activeUsername)); }}>{$blocked.has(activeUsername) ? $t("Unblock") : $t("Block")}</button>
           </div>
         {/if}

@@ -6541,3 +6541,12 @@ pub fn copy_png_linux(request: tauri::ipc::Request<'_>) -> Result<(), String> {
     gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_image(&image);
     Ok(())
 }
+
+/// Copy plain text through GTK when WebKit's clipboard API is unavailable.
+#[cfg(target_os = "linux")]
+#[tauri::command]
+pub fn copy_text_linux(text: String) -> Result<(), String> {
+    if text.len() > 1024 * 1024 { return Err("text too large".into()); }
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
+    Ok(())
+}

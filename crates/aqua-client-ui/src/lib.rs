@@ -223,6 +223,8 @@ pub fn run() -> Result<()> {
             music::plugin_fetch,
             #[cfg(target_os = "linux")]
             commands::copy_png_linux,
+            #[cfg(target_os = "linux")]
+            commands::copy_text_linux,
             commands::picked_preview,
             commands::meet_qr,
             commands::meet_accept,

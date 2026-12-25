@@ -149,22 +149,20 @@ pub struct Switched {
 /// Make `slot` the account the app starts with ("new" makes a fresh one).
 /// `store` is this account's localStorage, kept for when it comes back.
 /// Takes effect on `app_relaunch`.
-#[tauri::command]
-pub fn account_switch(app: AppHandle, slot: String, store: String) -> Result<Switched, String> {
-    let base = base_of(&app)?;
-    let cur = active(&base);
+fn switch_at(base: &Path, slot: String, store: &str) -> Result<Switched, String> {
+    let cur = active(base);
     let target = if slot == "new" {
-        let all = slots(&base);
-        let registered = |s: &str| read_json(dir_of(&base, s).join("account.json"))["registered"].as_bool().unwrap_or(false);
+        let all = slots(base);
+        let registered = |s: &str| read_json(dir_of(base, s).join("account.json"))["registered"].as_bool().unwrap_or(false);
         // An "Add account" left unfinished: back to it, not one more. Not a
         // slot that was logged out of: its keys are that account's (one
         // account per key — a new one couldn't sign up there).
-        if let Some(s) = all.iter().find(|s| **s != cur && !registered(s) && kept_name(&dir_of(&base, s)).is_none()) {
+        if let Some(s) = all.iter().find(|s| **s != cur && !registered(s) && kept_name(&dir_of(base, s)).is_none()) {
             s.clone()
         } else if all.len() >= MAX_ACCOUNTS {
             return Err(format!("max-accounts:{MAX_ACCOUNTS}"));
         } else {
-            (1..1000).map(|n| format!("a{n}")).find(|s| !dir_of(&base, s).exists()).ok_or("too many accounts")?
+            (1..1000).map(|n| format!("a{n}")).find(|s| !dir_of(base, s).exists()).ok_or("too many accounts")?
         }
     } else {
         slot
@@ -172,14 +170,20 @@ pub fn account_switch(app: AppHandle, slot: String, store: String) -> Result<Swi
     if !valid_slot(&target) {
         return Err("bad account".into());
     }
-    let dir = dir_of(&base, &target);
+    let dir = dir_of(base, &target);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if serde_json::from_str::<serde_json::Value>(&store).is_ok() {
-        let _ = crate::fsx::write_atomic(&dir_of(&base, &cur).join(STORE), store.as_bytes());
+        let _ = crate::fsx::write_atomic(&dir_of(base, &cur).join(STORE), store.as_bytes());
     }
     let back = std::fs::read_to_string(dir.join(STORE)).ok();
-    set_active(&base, &target)?;
+    set_active(base, &target)?;
     Ok(Switched { slot: target, store: back })
+}
+
+#[tauri::command]
+pub fn account_switch(app: AppHandle, slot: String, store: String) -> Result<Switched, String> {
+    let base = base_of(&app)?;
+    switch_at(&base, slot, &store)
 }
 
 /// At start, before the UI reads its storage: the webview's localStorage
@@ -241,6 +245,38 @@ pub fn app_relaunch(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_switch_round_trip_keeps_webstores_in_their_slots() {
+        let base = std::env::temp_dir().join(format!("aqua-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("accounts/b")).unwrap();
+        std::fs::write(base.join(STORE), r#"{"owner":"A-before"}"#).unwrap();
+        std::fs::write(base.join("vault.sqlite"), b"A vault sentinel").unwrap();
+        std::fs::write(base.join("history.sqlite"), b"A history sentinel").unwrap();
+        std::fs::write(base.join("accounts/b").join(STORE), r#"{"owner":"B"}"#).unwrap();
+        std::fs::write(base.join("accounts/b/vault.sqlite"), b"B vault sentinel").unwrap();
+        std::fs::write(base.join("accounts/b/history.sqlite"), b"B history sentinel").unwrap();
+
+        // A → B saves A's final page state, then returns B's isolated copy.
+        let b = switch_at(&base, "b".into(), r#"{"owner":"A-final"}"#).unwrap();
+        assert_eq!(b.slot, "b");
+        assert_eq!(b.store.as_deref(), Some(r#"{"owner":"B"}"#));
+        assert_eq!(active(&base), "b");
+        assert_eq!(std::fs::read_to_string(base.join(STORE)).unwrap(), r#"{"owner":"A-final"}"#);
+
+        // B → A likewise saves B and restores A; neither account's store leaks.
+        let a = switch_at(&base, String::new(), r#"{"owner":"B-final"}"#).unwrap();
+        assert_eq!(a.slot, "");
+        assert_eq!(a.store.as_deref(), Some(r#"{"owner":"A-final"}"#));
+        assert_eq!(active(&base), "");
+        assert_eq!(std::fs::read_to_string(base.join("accounts/b").join(STORE)).unwrap(), r#"{"owner":"B-final"}"#);
+        assert_eq!(std::fs::read(base.join("vault.sqlite")).unwrap(), b"A vault sentinel");
+        assert_eq!(std::fs::read(base.join("history.sqlite")).unwrap(), b"A history sentinel");
+        assert_eq!(std::fs::read(base.join("accounts/b/vault.sqlite")).unwrap(), b"B vault sentinel");
+        assert_eq!(std::fs::read(base.join("accounts/b/history.sqlite")).unwrap(), b"B history sentinel");
+        let _ = std::fs::remove_dir_all(base);
+    }
 
     #[test]
     fn slots_and_pointer() {
