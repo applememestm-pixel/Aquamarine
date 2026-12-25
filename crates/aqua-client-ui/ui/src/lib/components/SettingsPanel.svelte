@@ -12,6 +12,8 @@
   import { onBack, onScreenBack } from "../back";
   import MyQrSheet from "./MyQrSheet.svelte";
   import { emojiFonts } from "../reactionPack";
+  import { paginateThemeOptions } from "../themePages";
+  import { visibleEmojiPackPreviews } from "../emojiPackPreview";
   import { chatLines } from "../listLook";
   import { inAppBrowser } from "../browser";
   import { IS_MOBILE, IS_DESKTOP, IS_ANDROID } from "../platform";
@@ -45,7 +47,7 @@
   let themePage = $state(0);
   let themeStrip = $state<HTMLDivElement>();
   const themeOptions = [null, ...THEMES];
-  const pagesOfThemes = Array.from({length: Math.ceil(themeOptions.length / 6)}, (_, i) => themeOptions.slice(i*6,i*6+6));
+  const pagesOfThemes = paginateThemeOptions(themeOptions);
   const fontPacks = ["system","google","microsoft","apple"];
   const ruUI = navigator.language.startsWith("ru");
   let blockPick = $state("");
@@ -391,7 +393,7 @@
 
   const appearanceTabs = [
     ["themes", "Themes"], ["interface", "Interface"], ["chat-list", "Chat list"],
-    ["wallpaper", "Wallpaper"], ["colours", "Colours"], ["theme", "Theme editor"], ["ace", "Import / export"],
+    ["wallpaper", "Wallpaper"], ["colours", "Colours"], ["theme", "Theme editor"], ["ace", "Theme files"],
   ] as const;
   import { DRAWER_ITEMS, drawerHidden, toggleDrawerItem } from "../drawerPrefs";
   let appearanceTab = $state<typeof appearanceTabs[number][0]>("themes");
@@ -1541,7 +1543,7 @@
               <span style:font-family={emojiFonts[key] ?? "system-ui"}>😀 ❤️ 🎉</span>
             </button>
           {/each}
-          {#each [{name: REACTION_PACK,title:"Pixel",items:$reactionPack.items}, ...$emojiPacks.filter(p => p.name !== REACTION_PACK)] as pack (pack.name)}
+          {#each visibleEmojiPackPreviews({name: REACTION_PACK,title:"El Taller",items:$reactionPack.items}, $emojiPacks) as pack (pack.name)}
             <button aria-pressed={$emojiStyle === "pack:"+pack.name} onclick={() => ($emojiStyle = "pack:"+pack.name)}>
               {pack.title}
               <span>{#each pack.items.slice(0,3) as item}
@@ -2067,11 +2069,11 @@
       </section>
       {:else}
       <section class="group">
-        <div class="label">{ruUI ? "Обмен темами (ACE)" : "Share theme profiles (ACE)"}</div>
+        <div class="label">{$t("Share themes")}</div>
         <div class="share-row">
           <input class="txt" bind:value={themeName} placeholder={$t("Theme name")} />
-          <button class="mini-btn primary" disabled={aceBusy || !!aceDraft} onclick={saveAce}>{$t("Export ACE profile")}</button>
-          <button class="mini-btn" disabled={aceBusy} onclick={openAce}>{$t("Open ACE profile")}</button>
+          <button class="mini-btn primary" disabled={aceBusy || !!aceDraft} onclick={saveAce}>{$t("Export theme profile")}</button>
+          <button class="mini-btn" disabled={aceBusy} onclick={openAce}>{$t("Open theme profile")}</button>
         </div>
         {#if aceDraft}
           <div class="foot-note">{aceDraft.name}</div>

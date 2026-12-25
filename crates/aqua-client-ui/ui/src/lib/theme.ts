@@ -122,6 +122,11 @@ export const THEMES: ThemePreset[] = [
   T("rose-pine-dawn", "Rosé Pine Dawn", "light", "#faf4ed", "#f2e9e1", "#fffaf3", "#fffaf3", "#f2e9e1", "#575279", "#797593", "#9893a5", "#d7827e", "#907aa9"),
   T("tg-night", "Telegram Night", "dark", "#212121", "#181818", "#212121", "#2c2c2c", "#2c2c2c", "#ffffff", "#aaaaaa", "#707579", "#8774e1", "#6c5ce7"),
   T("tg-day", "Telegram Day", "light", "#ffffff", "#f4f4f5", "#ffffff", "#f4f4f5", "#ffffff", "#000000", "#707579", "#a2acb4", "#3390ec", "#6c5ce7"),
+  T("amethyst-dusk", "Amethyst Dusk", "dark", "#211d2b", "#171521", "#24202f", "#302a3c", "#302a3c", "#f1eafa", "#c2b5d4", "#82758f", "#b493f4", "#e38bdc"),
+  T("sakura", "Sakura", "light", "#f8edf1", "#f0e3e9", "#fff8fa", "#ffffff", "#fff8fa", "#34252d", "#6f5964", "#9d8792", "#d45e8b", "#9c75cf"),
+  T("forest", "Forest", "dark", "#17241f", "#101b17", "#1a2a23", "#24372e", "#24372e", "#e8f2eb", "#b2c7b8", "#718978", "#78c89a", "#53aeb0"),
+  T("amber", "Amber", "dark", "#282219", "#1c1812", "#30271c", "#3c3022", "#3c3022", "#fff3dc", "#d8c5a4", "#93816a", "#e8ad52", "#d77850"),
+  T("ocean", "Ocean", "dark", "#17232b", "#101a21", "#1b2a34", "#263945", "#263945", "#e8f3f8", "#b0c6d1", "#718b99", "#5dc4d4", "#5c8ee6"),
 ];
 
 /** A fully user-editable colour slot. The theme editor exposes these as
