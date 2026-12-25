@@ -2995,16 +2995,24 @@ fn chat_folder(name: &str, id: &str) -> String {
     clean.trim().trim_end_matches('.').to_string()
 }
 
-fn set_saved_at(state: &State<'_, StdMutex<AppState>>, peer_id: &str, message_id: &str, path: &str) -> Result<(), String> {
-    let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+pub(crate) fn set_saved_at_in_state(s: &mut AppState, peer_id: &str, message_id: &str, path: &str) -> Result<(), String> {
+    let mut changed = false;
     if let Some(book) = s.chats.get_mut(peer_id) {
         if let Some(msg) = book.messages.iter_mut().find(|m| m.id == message_id) {
             if let MessageKind::File { saved_at, .. } = &mut msg.kind {
-                *saved_at = Some(path.to_string());
+                let path = path.to_string();
+                changed = saved_at.as_deref() != Some(path.as_str());
+                *saved_at = Some(path);
             }
         }
     }
+    if changed { crate::history::mark_dirty(s, peer_id); }
     Ok(())
+}
+
+fn set_saved_at(state: &State<'_, StdMutex<AppState>>, peer_id: &str, message_id: &str, path: &str) -> Result<(), String> {
+    let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_saved_at_in_state(&mut s, peer_id, message_id, path)
 }
 
 // ---------- Streamed video: plays while it downloads ------------------------
