@@ -345,6 +345,46 @@ mod tests {
     }
 
     #[test]
+    fn saved_media_survives_restart_in_separate_account_vaults() {
+        let root = tempfile::tempdir().unwrap();
+        let profiles = [("alice", b"alice video bytes".as_slice()), ("bob", b"bob photo bytes".as_slice())];
+        let mut expected = Vec::new();
+        for (user, bytes) in profiles {
+            let profile = root.path().join(user);
+            let media = profile.join("accounts").join(user).join(if user == "alice" { "video" } else { "pic" }).join("media.bin");
+            std::fs::create_dir_all(media.parent().unwrap()).unwrap();
+            std::fs::write(&media, bytes).unwrap();
+            {
+                let st = crate::state::AppState::boot(profile.clone()).unwrap();
+                let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let summary = crate::state::summary_for("peer", "", false, false);
+                s.chats.insert("peer".into(), crate::state::ChatBook { summary, messages: vec![crate::state::ChatMessage {
+                    meta: None, id: "incoming-media".into(), from: "peer".into(), time: "10:00".into(), at: Some(1),
+                    kind: crate::state::MessageKind::File {
+                        cid: format!("test-cid-{user}"), key_b64: "key".into(), nonce_b64: "nonce".into(),
+                        name: "media.bin".into(), size: bytes.len() as u64, mime: None,
+                        category: Some(if user == "alice" { "video" } else { "image" }.into()),
+                        pack: None, saved_at: None, caption: None, view_seconds: None, chunk: None,
+                    },
+                }] });
+                crate::commands::set_saved_at_in_state(&mut s, "peer", "incoming-media", &media.to_string_lossy()).unwrap();
+                flush(&mut s);
+            }
+            expected.push((profile, media, bytes.to_vec()));
+        }
+        for (profile, media, bytes) in expected {
+            let st = crate::state::AppState::boot(profile).unwrap();
+            let s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let saved = match &s.chats["peer"].messages[0].kind {
+                crate::state::MessageKind::File { saved_at: Some(path), .. } => path,
+                _ => panic!("profile media path was not restored"),
+            };
+            assert_eq!(saved, media.to_string_lossy().as_ref());
+            assert_eq!(std::fs::read(saved).unwrap(), bytes);
+        }
+    }
+
+    #[test]
     fn deflate_roundtrip_and_shrinks_chat_json() {
         let msg = r#"{"id":"m-1","from":"me","time":"12:00","kind":{"type":"text","content":{"text":"hello there"}}},"#;
         let json = format!("[{}]", msg.repeat(500).trim_end_matches(','));

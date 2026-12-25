@@ -10,7 +10,7 @@
   import { defaultSpeechLanguage, downloadModel, sttProgress } from "../stt";
   import Select from "./Select.svelte";
   import { onBack, onScreenBack } from "../back";
-  import { userQr } from "../qr";
+  import MyQrSheet from "./MyQrSheet.svelte";
   import { emojiFonts } from "../reactionPack";
   import { chatLines } from "../listLook";
   import { inAppBrowser } from "../browser";
@@ -41,6 +41,7 @@
   let pvFull = $state(false);
   let previewScreen = $state<HTMLElement | null>(null);
   let qrActions = $state(false);
+  let qrSheetOpen = $state(false);
   let themePage = $state(0);
   let themeStrip = $state<HTMLDivElement>();
   const themeOptions = [null, ...THEMES];
@@ -283,7 +284,7 @@
   }
   /** A plugin's `// @connect` hosts: the user says yes or no at install. */
   const askConnect = (hosts: string[], name: string) =>
-    confirm(tr("The plugin “{n}” wants to connect to: {h}. It could send there what you give it. Allow?", { n: name, h: hosts.join(", ") }));
+    askConfirm({ title: name, text: tr("The plugin “{n}” wants to connect to: {h}. It could send there what you give it. Allow?", { n: name, h: hosts.join(", ") }), ok: tr("Allow") });
   /** Settings → Experimental → Plugins: code being pasted (null: closed). */
   let pluginPaste = $state<string | null>(null);
   let plCat = $state<PluginCat | "all">("all");
@@ -1296,8 +1297,7 @@
             {#if qrActions}
               <button class="nm-veil" aria-label={$t("Close")} onclick={() => (qrActions = false)}></button>
               <div class="nm qr-actions" role="menu">
-                <button role="menuitem" onclick={() => { qrActions = false; meetOpen.set(true); }}>{$t("Meet nearby")}</button>
-                <button role="menuitem" disabled={!$info?.username} onclick={() => { qrActions = false; if ($info?.username) void copyText(userQr($info.username, $info.server_url ?? "")); }}>{$t("Copy link")}</button>
+                <button role="menuitem" disabled={!$info?.username} onclick={() => { qrActions = false; qrSheetOpen = true; }}>{$t("My QR codes")}</button>
               </div>
             {/if}
             {#if navMenu}
@@ -1306,6 +1306,9 @@
               <div class="nm" role="menu">
                 <button role="menuitem" class="danger" onclick={() => { navMenu = false; void logOut(); }}>{$t("Log out")}</button>
               </div>
+            {/if}
+            {#if qrSheetOpen && $info?.username}
+              <MyQrSheet username={$info.username} server={$info.server_url ?? ""} name={$profile.display_name} onClose={() => (qrSheetOpen = false)} />
             {/if}
           </div>
           <button class="me-card" onclick={() => closeThen(() => openProfile())} title={$t("Edit profile")}>
@@ -2769,7 +2772,7 @@
                 <div class="toggle-row am-row" class:off={!pl.enabled}>
                   <div class="tr-text"><div class="tr-title">{pl.name} <span class="pill-tag">{pl.version}</span></div>
                     <div class="tr-sub">{pl.description || "—"}{pl.author ? ` · ${pl.author}` : ""}</div></div>
-                  <button class="mini-btn" onclick={() => { if (confirm(tr("Remove the plugin “{n}”?", { n: pl.name }))) removePlugin(pl.id); }}>{$t("Remove")}</button>
+                  <button class="mini-btn" onclick={async () => { if (await askConfirm({ title: tr("Remove the plugin “{n}”?", { n: pl.name }), danger: true, ok: tr("Remove") })) removePlugin(pl.id); }}>{$t("Remove")}</button>
                   <button class="switch-btn" onclick={() => togglePlugin(pl.id)} aria-label={$t("On")}><span class="switch" class:on={pl.enabled}></span></button>
                 </div>
               {/each}
@@ -2784,16 +2787,16 @@
               <input type="file" accept=".js,.mjs,.txt,text/javascript" hidden onchange={async (e) => {
                 const f = (e.currentTarget as HTMLInputElement).files?.[0];
                 if (!f) return;
-                try { const p = installPlugin(await f.text(), askConnect); showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); }
+                try { const p = await installPlugin(await f.text(), askConnect); showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); }
                 (e.currentTarget as HTMLInputElement).value = "";
               }} />
             </label>
             <button class="mini-btn" onclick={() => (pluginPaste = pluginPaste == null ? "" : null)}>{$t("Paste code")}</button>
-            <button class="mini-btn" onclick={() => { const p = installPlugin(EXAMPLE_PLUGIN); showToast(tr("Plugin “{n}” installed", { n: p.name })); }}>{$t("Example plugin")}</button>
+            <button class="mini-btn" onclick={async () => { const p = await installPlugin(EXAMPLE_PLUGIN); showToast(tr("Plugin “{n}” installed", { n: p.name })); }}>{$t("Example plugin")}</button>
           </div>
           {#if pluginPaste != null}
             <textarea class="pl-code" rows="8" spellcheck="false" placeholder={"// @name My plugin\naqua.command(\"hi\", \"Say hi\", () => \"Hi!\");"} bind:value={pluginPaste}></textarea>
-            <button class="mini-btn" disabled={!pluginPaste.trim()} onclick={() => { try { const p = installPlugin(pluginPaste ?? "", askConnect); pluginPaste = null; showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); } }}>{$t("Install")}</button>
+            <button class="mini-btn" disabled={!pluginPaste.trim()} onclick={async () => { try { const p = await installPlugin(pluginPaste ?? "", askConnect); pluginPaste = null; showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); } }}>{$t("Install")}</button>
           {/if}
         {/if}
       </section>

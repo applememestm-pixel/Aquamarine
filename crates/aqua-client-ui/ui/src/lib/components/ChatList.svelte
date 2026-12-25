@@ -91,14 +91,11 @@
     fabOpen = false;
     if (k === "chat") openNewChatDialog(); else openNewGroup(k);
   }
-  /** The unfolded pencil: one panel of icons with a slider, like the tab
-   *  bar's. Touch an icon — the slider goes there and its name shows beside
-   *  it; touch it again to make one. Or slide the finger along the panel and
-   *  let go on the one you want. */
+  // Both the label and the icon activate the row on release.
   const FAB_ITEMS = [["community", "New community"], ["channel", "New channel"], ["supergroup", "New server"], ["group", "New group"], ["chat", "New chat"]] as const;
   const FAB_CELL = 46;
   let fabSel = $state<number | null>(null);
-  let fabDrag: { id: number; y0: number; moved: boolean; before: number | null } | null = null;
+  let fabDrag: { id: number } | null = null;
   $effect(() => { if (!fabOpen) fabSel = null; });
   function fabIndexAt(el: HTMLElement, y: number) {
     const r = el.getBoundingClientRect();
@@ -107,12 +104,11 @@
   function fabDown(e: PointerEvent) {
     const el = e.currentTarget as HTMLElement;
     try { el.setPointerCapture(e.pointerId); } catch { /* fine */ }
-    fabDrag = { id: e.pointerId, y0: e.clientY, moved: false, before: fabSel };
+    fabDrag = { id: e.pointerId };
     fabSel = fabIndexAt(el, e.clientY);
   }
   function fabMove(e: PointerEvent) {
     if (!fabDrag || fabDrag.id !== e.pointerId) return;
-    if (Math.abs(e.clientY - fabDrag.y0) > 8) fabDrag.moved = true;
     const i = fabIndexAt(e.currentTarget as HTMLElement, e.clientY);
     if (i !== fabSel) { fabSel = i; try { navigator.vibrate?.(8); } catch { /* no vibration */ } }
   }
@@ -122,7 +118,8 @@
     if (!d || d.id !== e.pointerId || fabSel == null) return;
     const el = e.currentTarget as HTMLElement;
     const r = el.getBoundingClientRect();
-    if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) {
+    const label = document.elementFromPoint(e.clientX, e.clientY)?.closest(".fab-item");
+    if ((!label || !el.contains(label)) && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)) {
       fabSel = null;
       return;
     }
@@ -2185,7 +2182,7 @@
   .compact-compose { align-self: center; padding: 6px 0; }
   .desktop-compose .plus-pop { left: 0; right: auto; }
   .desktop-compose .plus-btn {
-    width: 36px; height: 36px; background: var(--bg-input); color: var(--fg-muted);
+    width: 42px; height: 36px; border-radius: calc(18px * var(--rk, 1)); background: var(--bg-input); color: var(--fg-muted);
     border: 1px solid var(--border); box-shadow: none;
   }
   .desktop-compose .plus-btn:hover, .desktop-compose .plus-btn[aria-expanded="true"] {
@@ -2407,7 +2404,7 @@
     background: linear-gradient(var(--bg-surface), var(--bg-surface)), #0d0f16; color: var(--fg); box-shadow: 0 8px 20px -10px rgba(0,0,0,.6); animation: fab-cam-in .22s cubic-bezier(.2,.9,.3,1.2); }
   .fab-cam svg { width: 21px; height: 21px; }
   @keyframes fab-cam-in { from { transform: scale(.4) translateY(20px); opacity: 0; } }
-  .fab { width: 56px; height: 56px; border-radius: calc(18px * var(--rk, 1)); border: none; display: grid; place-items: center; color: #06070c;
+  .fab { width: 64px; height: 56px; border-radius: calc(28px * var(--rk, 1)); border: none; display: grid; place-items: center; color: #06070c;
     background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 12px 28px -10px var(--accent-glow), 0 2px 6px rgba(0,0,0,.3);
     transition: transform 135ms ease-out; }
   .fab svg { width: 24px; height: 24px; transition: transform .25s ease; }
@@ -2421,11 +2418,11 @@
   .fab-wrap { transition: transform var(--motion-screen) var(--ease-out); }
   .fab-veil { position: fixed; inset: 0; z-index: 59; background: rgba(0,0,0,.55); }
   /* The menu floats above the compose button without changing its layout. */
-  .fab-panel { position: absolute; bottom: 68px; right: 0; width: min(240px, calc(100vw - 36px)); }
+  .fab-panel { position: absolute; bottom: 68px; right: 3px; width: 58px; }
   .fab-items { position: relative; display: flex; flex-direction: column; padding: 5px; border-radius: calc(26px * var(--rk, 1));
     /* Solid, whatever the theme's transparency: the list must not show through. */
-    background: linear-gradient(var(--bg-surface), var(--bg-surface)), linear-gradient(var(--bg-shell), var(--bg-shell)), #0d0f16;
-    border: 1px solid var(--border-strong); box-shadow: 0 14px 34px -14px rgba(0,0,0,.75); touch-action: none; user-select: none; -webkit-user-select: none; }
+    background: var(--bg-shell);
+    border: 1px solid var(--border-strong); box-shadow: 0 4px 12px #0003; touch-action: none; user-select: none; -webkit-user-select: none; }
   .fab-thumb { position: absolute; left: 5px; top: 5px; width: 46px; height: 46px; border-radius: calc(21px * var(--rk, 1));
     background: color-mix(in srgb, var(--accent) 18%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
     opacity: 0; transition: transform .24s cubic-bezier(.3,1.3,.5,1), opacity .15s ease; pointer-events: none; }
@@ -2434,10 +2431,24 @@
     transition: color .12s ease, transform .12s ease; }
   .fab-item svg { width: 22px; height: 22px; }
   .fab-item.sel { color: var(--accent); }
-  .fab-panel .fab-items { border-radius: 18px; }
-  .fab-panel .fab-thumb { width:calc(100% - 10px); border-radius:12px; }
-  .fab-panel .fab-item { width:100%; display:flex; gap:12px; align-items:center; padding-inline:14px; border-radius:12px; font: 500 15px var(--font); }
-  .fab-item span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  /* Keep labels in the same hit target as the icon when sliding across rows. */
+  .fab-panel .fab-items { border-radius:calc(29px * var(--rk, 1)); }
+  .fab-panel .fab-thumb { border-radius:calc(23px * var(--rk, 1)); }
+  .fab-panel .fab-item { border-radius:calc(23px * var(--rk, 1)); }
+  .fab-item span {
+    position:absolute; right:calc(100% + 16px); top:50%; transform:translateY(-50%);
+    padding:8px 13px; max-width:calc(100vw - 115px); white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; border-radius:calc(19px * var(--rk, 1));
+    border:1px solid var(--border-strong); background:var(--bg-shell); color:var(--fg);
+    font:600 14px/20px var(--font-ui, system-ui); transition:color 110ms ease-out;
+  }
+  .fab-item.sel span, .fab-item:active span { color:var(--accent); border-color:currentColor; }
+  @media (max-height: 410px) {
+    .fab-wrap.open .fab-cam-wrap { visibility:hidden; }
+    .fab-panel { max-height:calc(100dvh - 96px - var(--sat,0px) - var(--sab,0px));
+      overflow-y:auto; width:calc(100vw - 36px); display:flex; justify-content:flex-end; }
+    .fab-panel .fab-items { height:max-content; touch-action:pan-y; }
+  }
   .fab-item svg { flex:none; }
   .fab-label { position: absolute; right: calc(100% + 10px); transform: translateY(-50%); white-space: nowrap; padding: 7px 12px;
     border-radius: calc(12px * var(--rk, 1)); background: var(--bg-surface); border: 1px solid var(--border-strong); box-shadow: 0 8px 20px -10px rgba(0,0,0,.7);
@@ -2446,7 +2457,7 @@
   .fab-label:active { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
   .fab-cam-wrap { position: relative; transition: transform var(--motion-screen) var(--ease-out); }
   .fab-wrap.open .fab-cam-wrap { transform: translateY(calc(-1 * (var(--fab-menu-height) + 12px))); }
-  .fab-label.cam-label { top: 50%; animation: aq-fade var(--motion-quick) var(--ease-out); }
+  .fab-label.cam-label { top: 50%; right:calc(100% + 17px); max-width:calc(100vw - 115px); overflow:hidden; text-overflow:ellipsis; border-radius:calc(19px * var(--rk, 1)); animation: aq-fade var(--motion-quick) var(--ease-out); }
   .fab-label.sel { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
   .bot-open { flex-shrink: 0; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 11px; border-radius: calc(12px * var(--rk, 1));
     background: var(--accent); color: #06070c; font-size: 12px; font-weight: 700; cursor: pointer; transition: transform .12s ease, filter .12s ease; }
@@ -2735,5 +2746,5 @@
   .folder-strip.fs-dragging { cursor: grabbing; user-select: none; -webkit-user-select: none; }
   .fab, .plus-btn, button[aria-expanded] { touch-action: manipulation; }
   .plus-btn:active { scale: .94; }
-  @media (prefers-reduced-motion: reduce) { .fab:active, .plus-btn:active { scale: 1; } }
+  @media (prefers-reduced-motion: reduce) { .fab:active, .plus-btn:active { scale: 1; transform:none; } }
 </style>

@@ -15,7 +15,7 @@
   import { t, tr } from "../i18n";
   import { icons } from "../icons";
   import { activeTab, selectChat, type NavTab } from "../stores";
-  import { loadSettingsPanel, openSettings, settingsOpen } from "../panels/settings";
+  import { openSettings, settingsOpen } from "../panels/settings";
   import { musicOn } from "../music";
   import { onBack } from "../back";
   import { ghostModeActive, toggleGhostMode } from "../presence";
@@ -80,9 +80,6 @@
     requestAnimationFrame(() => requestAnimationFrame(() => {
       if (!drawerOpen) return;
       void loadAccounts();
-      setTimeout(() => {
-        if (drawerOpen) void loadSettingsPanel().catch(() => {});
-      }, 220);
     }));
     await tick();
     if (!drawerOpen || !drawerEl) return;
@@ -112,7 +109,7 @@
       const touch = e.touches[0];
       const target = e.target;
       const blocked = document.body.classList.contains("chat-open") || document.body.classList.contains("settings-open")
-        || document.querySelector('[aria-modal="true"]');
+        || document.querySelector('[aria-modal="true"], .fab-veil, .plus-pop');
       const fromDrawer = target instanceof Node && drawerEl?.contains(target);
       swipe = phone && e.touches.length === 1 && (drawerOpen ? fromDrawer : !blocked && !(target instanceof Element && target.closest(".chats[data-search], [data-hscroll], .search-tabs, .sh-freq")) && $activeTab === "chats" &&
         (touch.clientX <= 24 || (!document.querySelector(".folder-tab ~ .folder-tab.active") &&
@@ -326,7 +323,8 @@
 
   /* The chat list owns its heading button. Other narrow sections use the same drawer. */
   @media (max-width: 720px) {
-    .drawer-scrim { display: block; position: fixed; inset: 0; z-index: 120; background: #0007; animation: drawer-dim 145ms ease-out; }
+    .drawer-scrim { display: block; position: fixed; inset: 0; z-index: 120; }
+    .drawer-scrim::before { content:""; position:absolute; inset:0; pointer-events:none; background: #0007; animation: drawer-dim 145ms ease-out; }
     .mobile-drawer { position: absolute; inset: 0 auto 0 0; width: min(304px, calc(100vw - 56px)); box-sizing: border-box; display: flex; flex-direction: column; padding: calc(var(--sat, env(safe-area-inset-top, 0px)) + 10px) 12px calc(var(--sab, env(safe-area-inset-bottom, 0px)) + 10px) calc(var(--sal, env(safe-area-inset-left, 0px)) + 12px); background: var(--bg-shell); color: var(--fg); font: 400 15px/1.35 var(--font-ui, system-ui); border-right: 1px solid var(--border); box-shadow: 4px 0 14px #0003; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; outline: none; }
     .drawer-profile {
       flex: none;
@@ -383,6 +381,6 @@
     :global(body.settings-open) .drawer-page-trigger { display: none; }
 
   }
-  @keyframes drawer-dim { from { background-color: transparent; } }
-  @media (prefers-reduced-motion:reduce) { .drawer-scrim { animation:none; } }
+  @keyframes drawer-dim { from { opacity: 0; } }
+  @media (prefers-reduced-motion:reduce) { .drawer-scrim::before { animation:none; } }
 </style>

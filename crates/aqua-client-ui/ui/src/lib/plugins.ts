@@ -64,13 +64,13 @@ export function parseMeta(code: string): PluginMeta {
 }
 
 /** `allow` decides about the `// @connect` hosts (the settings page asks the user). */
-export function installPlugin(code: string, allow: (hosts: string[], name: string) => boolean = () => false): Plugin {
+export async function installPlugin(code: string, allow: (hosts: string[], name: string) => Promise<boolean> = async () => false): Promise<Plugin> {
   if (code.length > MAX_CODE) throw new Error("plugin is too large");
   const meta = parseMeta(code);
   const id = meta.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "plugin";
   const prev = get(plugins).find((p) => p.id === id);
   const same = !!prev?.allowed && meta.connect.every((h) => prev.allowed!.includes(h));
-  const allowed = meta.connect.length ? (same || allow(meta.connect, meta.name) ? meta.connect : []) : [];
+  const allowed = meta.connect.length ? (same || (await allow([...meta.connect], meta.name)) === true ? meta.connect : []) : [];
   const p: Plugin = { ...meta, id, code, enabled: true, installed: Date.now(), data: prev?.data ?? {}, allowed };
   plugins.update((l) => [...l.filter((x) => x.id !== id), p]);
   return p;

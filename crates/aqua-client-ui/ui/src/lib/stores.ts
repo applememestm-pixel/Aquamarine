@@ -141,6 +141,7 @@ async function loadBase(): Promise<boolean> {
     const [i, c] = await Promise.all([api.initApp(), api.listChats()]);
     info.set(i);
     chats.set(c);
+    if (i.username) setTimeout(() => void import("./autoFetch").then(m => m.resumeDownloads()), 1500);
     return true;
   } catch (e) {
     console.error("loading the account failed", e);
