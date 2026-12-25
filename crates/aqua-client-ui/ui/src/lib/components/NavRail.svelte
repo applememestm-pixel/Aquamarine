@@ -208,7 +208,11 @@
       </div>
       {#if !$drawerHidden.includes("profile")}<button class="drawer-account" onclick={() => { closeDrawer(false); openProfile(); }}>
         <span class="drawer-avatar">{#if $ownAvatar}<ProfileMedia url={$ownAvatar} />{:else}{(($profile.display_name && $profile.display_name !== "You") ? $profile.display_name : $info?.username || "?").charAt(0).toUpperCase()}{/if}</span>
-        <span class="drawer-account-copy"><strong>{$profile.display_name && $profile.display_name !== "You" ? $profile.display_name : ($info?.username || $t("Your account"))}</strong><small>@{$info?.username || ""}</small></span>
+        <span class="drawer-account-copy">
+          <strong>{$profile.display_name && $profile.display_name !== "You" ? $profile.display_name : ($info?.username || $t("Your account"))}</strong>
+          <small>@{$info?.username || ""}</small>
+          {#if $profile.phone}<small class="drawer-phone">{$profile.phone}</small>{/if}
+        </span>
         <span class="drawer-account-chevron" aria-hidden="true">›</span>
       </button>{/if}
       </div>
@@ -335,12 +339,13 @@
       color: #fff;
     }
     .drawer-profile.without-profile { background: none; color: var(--fg); padding-bottom: 4px; }
-    .drawer-account { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 66px; font: inherit; border: 0; border-radius: 10px; padding: 5px; text-align: left; color: inherit; background: transparent; }
-    .drawer-avatar { width: 56px; height: 56px; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-size: 18px; font-weight: 700; flex: none; }
-    .drawer-account-chevron { color: inherit; opacity: .8; font-size: 24px; line-height: 1; padding: 0 7px; }
-    .drawer-account-copy { min-width: 0; flex: 1; display: grid; gap: 2px; }
-    .drawer-account-copy strong { font-size: 16px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .drawer-account-copy small { color: inherit; opacity: .83; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .drawer-account { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 9px; width: 100%; min-height: 0; font: inherit; border: 0; border-radius: 14px; padding: 10px 8px 8px; text-align: left; color: inherit; background: transparent; }
+    .drawer-avatar { width: 64px; height: 64px; align-self: center; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-size: 20px; font-weight: 700; flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 14%, transparent); }
+    .drawer-account-chevron { position: absolute; right: 15px; top: 91px; color: inherit; opacity: .72; font-size: 22px; line-height: 1; }
+    .drawer-account-copy { min-width: 0; display: grid; gap: 3px; padding: 10px 34px 10px 12px; border: 1px solid color-mix(in srgb, currentColor 12%, transparent); border-radius: calc(12px * var(--rk, 1)); background: color-mix(in srgb, var(--bg-input) 70%, transparent); }
+    .drawer-account-copy strong { font-size: 15px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .drawer-account-copy small { color: inherit; opacity: .83; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .drawer-account-copy .drawer-phone { font-size: 12px; font-variant-numeric: tabular-nums; opacity: .72; }
     .drawer-accounts { display: grid; gap: 1px; margin: 6px 10px; padding: 4px; background: var(--bg-input); border-radius: 16px; }
     .drawer-accounts button { display: flex; align-items: center; gap: 9px; min-height: 46px; background: transparent; color: var(--fg); border: 0; text-align: left; padding: 3px 7px; font: inherit; font-size: 13px; }
     .drawer-account-dot { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-input); font-size: 11px; font-weight: 700; }
