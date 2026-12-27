@@ -1,5 +1,14 @@
 /** Russian UI strings, keyed by the English source text. */
 export const RU: Record<string, string> = {
+  "Install the separate TinyASR local speech provider signed by Aquamarine.": "Установите отдельный локальный распознаватель TinyASR, подписанный Aquamarine.",
+  "Local speech provider installed": "Локальный распознаватель установлен",
+  "Local speech provider not installed": "Локальный распознаватель не установлен",
+  "TinyASR shows preliminary text during recognition, and then corrects it locally. No speech is sent to a server.": "TinyASR сразу показывает черновик текста, затем уточняет его на устройстве. Голос не отправляется на сервер.",
+  "Preliminary transcript…": "Предварительный текст…",
+  "Refining transcript…": "Уточнение текста…",
+  "Recognize again": "Распознать заново",
+  "This recording is too long for the selected speech model.": "Запись слишком длинная для выбранной модели.",
+
   "Day / night mode": "Светлая / тёмная тема",
   "Archive is empty": "Архив пуст",
   "Customize sidebar": "Настроить боковую панель",

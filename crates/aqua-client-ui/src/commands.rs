@@ -2975,6 +2975,54 @@ pub struct DownloadResult {
     pub saved_path: String,
 }
 
+// Foreground and background media queues can overlap when a user leaves
+// a chat during a download. Serialize only identical ciphertext requests
+// within the same account/epoch; independent files keep their parallel lanes.
+type DownloadSlotKey = (PathBuf, u64, String);
+type DownloadSlot = tokio::sync::Mutex<()>;
+
+fn media_download_slot(dir: &std::path::Path, epoch: u64, cid: &str) -> Arc<DownloadSlot> {
+    type Slots = std::collections::HashMap<DownloadSlotKey, std::sync::Weak<DownloadSlot>>;
+    static SLOTS: std::sync::OnceLock<StdMutex<Slots>> = std::sync::OnceLock::new();
+    let key = (dir.to_path_buf(), epoch, cid.to_owned());
+    let mut slots = SLOTS.get_or_init(|| StdMutex::new(Slots::new()))
+        .lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Keep only active transfers and waiters, not a permanent entry per file.
+    slots.retain(|_, value| value.strong_count() != 0);
+    if let Some(slot) = slots.get(&key).and_then(std::sync::Weak::upgrade) {
+        return slot;
+    }
+    let slot = Arc::new(DownloadSlot::new(()));
+    slots.insert(key, Arc::downgrade(&slot));
+    slot
+}
+
+#[cfg(test)]
+mod media_download_slot_tests {
+    use super::media_download_slot;
+    use std::{path::Path, sync::Arc};
+
+    #[tokio::test]
+    async fn concurrent_views_share_a_download_but_other_accounts_epochs_and_files_do_not() {
+        let dir = Path::new("synthetic-primary");
+        let foreground = media_download_slot(dir, 1, "same-cid");
+        let background = media_download_slot(dir, 1, "same-cid");
+        assert!(Arc::ptr_eq(&foreground, &background));
+
+        let running = foreground.lock_owned().await;
+        assert!(background.try_lock().is_err());
+        for other in [
+            media_download_slot(Path::new("synthetic-secondary"), 1, "same-cid"),
+            media_download_slot(dir, 2, "same-cid"),
+            media_download_slot(dir, 1, "another-cid"),
+        ] {
+            assert!(other.try_lock().is_ok());
+        }
+        drop(running);
+        let _next = background.lock_owned().await;
+    }
+}
+
 #[tauri::command]
 pub async fn download_file(
     state: State<'_, StdMutex<AppState>>,
@@ -3019,6 +3067,16 @@ pub async fn download_file(
             _ => return Err("message is not a file".into()),
         };
         (envelope, s.media_download_epoch, s.data_dir.clone(), s.transport.clone(), book.summary.name.clone())
+    };
+
+    // Keep the guard across the existing-copy check and the final publish.
+    // Waiters revalidate the owning message/epoch in that check; if the
+    // first request failed, the next one may retry instead of reusing a
+    // partial file. View-once retains its separate consumption semantics.
+    let _download_guard = if envelope.category.as_deref() == Some("once") {
+        None
+    } else {
+        Some(media_download_slot(&data_dir, epoch, &envelope.cid).lock_owned().await)
     };
 
     // The same file (same blob) already saved for another message — a

@@ -56,6 +56,12 @@ if ($mt -notmatch 'dataExtractionRules') {
   Write-Host '[patch] Android backup excluded'
 }
 
+# Optional separately installed local speech provider (signature-only).
+$x = [IO.File]::ReadAllText($m)
+if ($x -notmatch 'pw.cezeos.tinyasr.ACCESS') {
+  $x = ([regex]'<application').Replace($x, '<uses-permission android:name="pw.cezeos.tinyasr.ACCESS" /><queries><package android:name="pw.cezeos.tinyasr" /></queries><application', 1)
+  [IO.File]::WriteAllText($m, $x)
+}
 # 1c. MainActivity that asks for local-network access on Android 17+.
 $x = [IO.File]::ReadAllText($m)
 if ($x -notmatch 'android:enableOnBackInvokedCallback') {
@@ -72,6 +78,7 @@ foreach ($permission in @('ACCESS_NETWORK_STATE', 'BLUETOOTH_ADVERTISE')) {
 $ma = Get-ChildItem -Path (Join-Path $app 'src\main\java') -Recurse -Filter MainActivity.kt | Select-Object -First 1
 if ($ma) {
   Copy-Item (Join-Path $PSScriptRoot 'MainActivity.kt') $ma.FullName -Force
+  Copy-Item (Join-Path $PSScriptRoot 'AquaTinyAsr.kt') (Join-Path $ma.Directory.FullName 'AquaTinyAsr.kt') -Force
   Copy-Item (Join-Path $PSScriptRoot 'AquaFilesPlugin.java') (Join-Path $ma.DirectoryName 'AquaFilesPlugin.java') -Force
   Write-Host '[patch] MainActivity requests local network access'
 }

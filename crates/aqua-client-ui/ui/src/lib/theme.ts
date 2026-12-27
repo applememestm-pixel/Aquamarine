@@ -220,8 +220,8 @@ export interface Settings {
   stickerSize: number;     // px
   mediaMaxWidth: number;   // px, photos / GIFs / videos in bubbles
   bubbleRadius: number;    // px
-  sttModel?: "whisper" | "gigaam" | "server";
-  sttLanguage?: "auto" | "ru" | "en";
+  sttModel?: "tinyasr" | "gigaam" | "server" | "whisper"; // whisper: legacy persisted preference only
+  sttLanguage?: "auto" | "ru" | "en" | "uk";
   autoplayGifs: boolean;   // GIFs animate in chats (off: tap to play)
   autoplayStickers: boolean; // animated stickers / emoji play
   autoplayVideos: boolean; // round videos & link videos start muted by themselves

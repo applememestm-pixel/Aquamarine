@@ -17,8 +17,6 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::state::AppState;
 
-#[cfg(not(target_os = "ios"))]
-use aqua_stt::whisper;
 /// Written after every file passed its SHA-256: the files are ready.
 const MARKER: &str = "verified";
 
@@ -50,12 +48,10 @@ pub fn stt_status(state: State<'_, StdMutex<AppState>>, model: Option<String>) -
     #[cfg(not(target_os = "ios"))]
     let (supported, installed, legacy, size) = {
         let root = stt_root(&state);
-        let installed = ready(&root.join(whisper::TAG), &[&whisper::FILE]);
-        let legacy = ready(&root.join(aqua_stt::RELEASE_TAG), &aqua_stt::needed());
+        let installed = ready(&root.join(aqua_stt::RELEASE_TAG), &aqua_stt::needed());
         match model.as_deref() {
-            Some("gigaam") => (aqua_stt::supported(), false, legacy, aqua_stt::needed().iter().map(|f| f.size).sum()),
-            Some("whisper") => (true, installed, false, whisper::FILE.size),
-            _ => (true, installed, !installed && legacy, whisper::FILE.size),
+            Some("gigaam") => (aqua_stt::supported(), installed, false, aqua_stt::needed().iter().map(|f| f.size).sum()),
+            _ => (false, false, false, 0),
         }
     };
     SttStatus {
@@ -83,11 +79,11 @@ pub async fn stt_download(app: AppHandle, state: State<'_, StdMutex<AppState>>, 
         Err("voice-to-text isn't available on this device".into())
     }
     #[cfg(not(target_os = "ios"))]
-    download_model(app, &state, model.as_deref() == Some("gigaam")).await
+    { if model.as_deref()!=Some("gigaam") {return Err("Choose the separate TinyASR provider or GigaAM".into());} download_model(app, &state).await }
 }
 
 #[cfg(not(target_os = "ios"))]
-async fn download_model(app: AppHandle, state: &State<'_, StdMutex<AppState>>, giga: bool) -> Result<(), String> {
+async fn download_model(app: AppHandle, state: &State<'_, StdMutex<AppState>>) -> Result<(), String> {
     if DOWNLOADING.swap(true, Ordering::SeqCst) {
         return Err("already downloading".into());
     }
@@ -98,12 +94,12 @@ async fn download_model(app: AppHandle, state: &State<'_, StdMutex<AppState>>, g
         }
     }
     let _done = Done;
-    if giga && !aqua_stt::supported() { return Err("GigaAM unavailable".into()); }
-    let tag = if giga { aqua_stt::RELEASE_TAG } else { whisper::TAG };
+    if !aqua_stt::supported() { return Err("GigaAM unavailable".into()); }
+    let tag = aqua_stt::RELEASE_TAG;
     let dir = stt_root(state).join(tag);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(dir.join(MARKER));
-    let needed = if giga { aqua_stt::needed() } else { vec![&whisper::FILE] };
+    let needed = aqua_stt::needed();
     let total: u64 = needed.iter().map(|f| f.size).sum();
     let have = |f: &aqua_stt::FileSpec| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.len() == f.size);
     let mut done = 0;
@@ -122,9 +118,7 @@ async fn download_model(app: AppHandle, state: &State<'_, StdMutex<AppState>>, g
             let _ = std::fs::remove_file(&part);
             got = 0;
         }
-        let mut req = if giga {
-            http.get(format!("{}{}/{}", aqua_core::release::DOWNLOAD_PREFIX, tag, f.name))
-        } else { http.get(whisper::URL) };
+        let mut req = http.get(format!("{}{}/{}", aqua_core::release::DOWNLOAD_PREFIX, tag, f.name));
         if got > 0 {
             req = req.header("Range", format!("bytes={got}-"));
         }
@@ -175,14 +169,14 @@ pub fn stt_delete(state: State<'_, StdMutex<AppState>>, model: Option<String>) -
     #[cfg(not(target_os = "ios"))]
     {
         *RECOGNIZER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        *WHISPER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     let root = stt_root(&state);
     #[cfg(not(target_os = "ios"))]
     let root = match model.as_deref() {
         Some("gigaam") => root.join(aqua_stt::RELEASE_TAG),
-        Some("whisper") => root.join(whisper::TAG),
-        _ => root,
+        // Legacy Whisper cache is never used; removal is explicit, not part of migration.
+        Some("whisper") => root.join("whisper-tiny-q5_1"),
+        _ => return Err("Select the model to delete".into()),
     };
     match std::fs::remove_dir_all(&root) {
         Ok(()) => Ok(()),
@@ -194,8 +188,6 @@ pub fn stt_delete(state: State<'_, StdMutex<AppState>>, model: Option<String>) -
 #[cfg(not(target_os = "ios"))]
 static RECOGNIZER: StdMutex<Option<aqua_stt::Recognizer>> = StdMutex::new(None);
 
-#[cfg(not(target_os = "ios"))]
-static WHISPER: StdMutex<Option<whisper::Recognizer>> = StdMutex::new(None);
 
 /// Text of a recording: 16 kHz mono s16le samples.
 #[tauri::command]
@@ -215,18 +207,10 @@ pub async fn stt_transcribe(state: State<'_, StdMutex<AppState>>, pcm: Vec<u8>, 
         // Reserve cores for the rest of the app while recognition runs.
         let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
         let threads = if cfg!(target_os = "android") { cores.clamp(1, 4) / 2 + 1 } else { (cores / 2).clamp(1, 6) };
-        let whisper_dir = root.join(whisper::TAG);
-        if model.as_deref() != Some("gigaam") && ready(&whisper_dir, &[&whisper::FILE]) {
-            let mut model = WHISPER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if model.is_none() {
-                *model = Some(whisper::Recognizer::load(&whisper_dir, threads)?);
-            }
-            let language = language.as_deref().filter(|code| matches!(*code, "ru" | "en"));
-            return model.as_mut().ok_or("not loaded")?.transcribe(&pcm, language);
-        }
+        let _ = language;
         let legacy_dir = root.join(aqua_stt::RELEASE_TAG);
-        if model.as_deref() == Some("whisper") || !ready(&legacy_dir, &aqua_stt::needed()) {
-            return Err("not downloaded".into());
+        if model.as_deref()!=Some("gigaam") || !ready(&legacy_dir, &aqua_stt::needed()) {
+            return Err("GigaAM not selected or downloaded".into());
         }
         let mut model = RECOGNIZER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if model.is_none() {

@@ -49,6 +49,7 @@ pub mod crashreport;
 pub mod music;
 pub mod nsfw;
 pub mod stt;
+pub mod tinyasr;
 
 use anyhow::Result;
 use tauri::Manager;
@@ -266,6 +267,9 @@ pub fn run() -> Result<()> {
             commands::fetch_attachment,
             commands::restore_story_file,
             nsfw::nsfw_check,
+            tinyasr::tinyasr_status,
+            tinyasr::tinyasr_cancel,
+            tinyasr::tinyasr_transcribe,
             stt::stt_status,
             stt::stt_download,
             stt::stt_delete,

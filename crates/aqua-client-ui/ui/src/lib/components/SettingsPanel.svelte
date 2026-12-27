@@ -7,7 +7,7 @@
   import { compositedMotionMs } from "../motion";
   import { ownAvatar } from "../people";
   import { processing as speechServices, refreshProcessing as refreshSpeech } from "../paid";
-  import { defaultSpeechLanguage, downloadModel, sttProgress } from "../stt";
+  import { defaultSpeechLanguage, downloadModel, sttProgress, speechStatus, selectedSpeechModel, type SpeechModel } from "../stt";
   import Select from "./Select.svelte";
   import { onBack, onScreenBack } from "../back";
   import MyQrSheet from "./MyQrSheet.svelte";
@@ -582,8 +582,8 @@
     const model = $settings.sttModel;
     void refreshSpeech();
     try {
-      const data = await api.sttStatus(model);
-      if ($settings.sttModel === model) stt = data;
+      const data = await speechStatus(model);
+      if (selectedSpeechModel($settings.sttModel) === selectedSpeechModel(model)) stt = data;
     } catch { stt = null; }
   }
   async function sttInstall() {
@@ -596,7 +596,7 @@
     if (!stt) return;
     const ok = await askConfirm({ title: tr("Delete the speech recognition model?"), text: tr("Existing transcripts stay. To make new ones, download a model again."), ok: tr("Delete"), danger: true });
     if (!ok) return;
-    try { await api.sttDelete($settings.sttModel ?? (stt.legacy ? "gigaam" : "whisper")); } catch (e) { showToast(String(e)); }
+    try { await api.sttDelete("gigaam"); } catch (e) { showToast(String(e)); }
     await sttLoad();
   }
   async function stPickFolder() {
@@ -2703,16 +2703,27 @@
         <div class="label">{$t("Speech recognition")}</div>
         <div class="row">
           <span class="row-label">{$t("Speech recognition")}</span>
-          <Select class="sel" value={$settings.sttModel ?? (stt.legacy ? "gigaam" : "whisper")}
-            options={[{value:"whisper", label:"Whisper Tiny"}, {value:"gigaam", label:"GigaAM v3 · RU"},
+          <Select class="sel" value={selectedSpeechModel($settings.sttModel)}
+            options={[{value:"tinyasr",label:"TinyASR · RU / EN / UK"},{value:"gigaam",label:"GigaAM v3 · RU"},
               ...($speechServices.speech || $settings.sttModel === "server" ? [{value:"server",label:$t("Transcribe on server") + " ★"}] : [])]}
-            onchange={(v) => { settings.update(x => ({...x, sttModel: v as "whisper" | "gigaam" | "server"})); void sttLoad(); }} />
+            onchange={(v) => { settings.update(x => ({...x, sttModel: v as SpeechModel})); void sttLoad(); }} />
         </div>
-        {#if $settings.sttModel === "server"}
+        {#if selectedSpeechModel($settings.sttModel) === "server"}
           <div class="foot-note">{$t($speechServices.speech ? "The selected content will be sent to your Aquamarine server for processing." : "Voice-to-text isn't available on this device yet.")}</div>
+        {:else if selectedSpeechModel($settings.sttModel) === "tinyasr"}
+          <div class="row"><span class="row-label st-model">TinyASR · 31.9 MiB + VAD / LID
+            <small class="st-sub">{$t(stt.ready ? "Local speech provider installed" : "Local speech provider not installed")}</small></span>
+            <button class="mini-btn" onclick={sttLoad}>{$t("Refresh")}</button></div>
+          {#if !stt.ready}<div class="foot-note">{$t("Install the separate TinyASR local speech provider signed by Aquamarine.")}</div>{/if}
+          <div class="row"><span class="row-label">{$t("Speech language")}</span>
+            <Select class="sel" value={$settings.sttLanguage ?? defaultSpeechLanguage()}
+              options={[{value:"auto",label:$t("Auto")},{value:"ru",label:"Русский"},{value:"en",label:"English"},{value:"uk",label:"Українська"}]}
+              onchange={(v)=>settings.update(x=>({...x,sttLanguage:v as "auto"|"ru"|"en"|"uk"}))} />
+          </div>
+          <div class="foot-note">{$t("TinyASR shows preliminary text during recognition, and then corrects it locally. No speech is sent to a server.")}</div>
         {:else if stt.supported}
         <div class="row">
-          <span class="row-label st-model">{$settings.sttModel === "gigaam" || stt.legacy ? "GigaAM v3 · RU" : "Whisper Tiny Q5_1"}
+          <span class="row-label st-model">{"GigaAM v3 · RU"}
             <small class="st-sub">{$t(stt.legacy ? "GigaAM is installed" : stt.ready ? "Model on this device" : "Model not downloaded")} · {(stt.size / 1_000_000).toFixed(1)} MB</small>
           </span>
           {#if !stt.ready}
@@ -2722,14 +2733,6 @@
           {/if}
           {#if stt.ready}<button class="mini-btn danger" onclick={sttRemove} disabled={sttBusy || $sttProgress !== null || stt.downloading}>{$t("Delete")}</button>{/if}
         </div>
-        {#if $settings.sttModel !== "gigaam" && !stt.legacy}
-        <div class="row">
-          <span class="row-label">{$t("Speech language")}</span>
-          <Select class="sel" value={$settings.sttLanguage ?? defaultSpeechLanguage($lang)}
-            options={[{value: "auto", label: $t("Auto")}, ...LANGS.map(({id, native}) => ({value: id, label: native}))]}
-            onchange={(v) => settings.update((s) => ({ ...s, sttLanguage: v as "auto" | "ru" | "en" }))} />
-        </div>
-        {/if}
         <div class="foot-note">{$t("Voice messages and circles turn into text right on this device — it's downloaded the first time you tap “to text”.")}</div>
         {:else}
           <div class="foot-note">{$t("Voice-to-text isn't available on this device yet.")}</div>

@@ -2,7 +2,7 @@
   /** "To text" under a voice message, a circle or an audio file: the
    *  transcript appears below it (made on this device — lib/stt.ts). */
   import { settings } from "../theme";
-  import type { Snippet } from "svelte";
+  import { onDestroy,type Snippet } from "svelte";
   import { t, tr } from "../i18n";
   import { transcribe, cachedTranscript, sttProgress } from "../stt";
   import { processing, refreshProcessing, consentToProcessing, processSpeech } from "../paid";
@@ -14,47 +14,55 @@
   let text = $state<string | null>(null);
   let open = $state(false);
   let busy = $state(false);
+  let partial = $state<string|null>(null);
+  let refining = $state(false);
+  let controller:AbortController|null=null;
+  function cancel(){controller?.abort();controller=null;busy=false;partial=null;refining=false;}
+  onDestroy(cancel);
 
   void refreshProcessing();
   $effect(() => {
     void $settings.sttModel; void $settings.sttLanguage;
+    cancel();
     text = shared ?? cachedTranscript(id);
     open = false;
   });
 
   async function server() {
-    if (!src || shared || !(await consentToProcessing())) return;
-    busy = true;
+    if (!src || shared || busy || !(await consentToProcessing())) return;
+    if (!src || shared || busy) return;
+    const run=new AbortController();controller=run;busy=true;
     try {
-      const response = await fetch(src);
+      const response = await fetch(src,{signal:run.signal});
       if (!response.ok) throw new Error(String(response.status));
-      text = await processSpeech(await decode16k(await response.arrayBuffer(), 600));
-      open = true;
+      const result = await processSpeech(await decode16k(await response.arrayBuffer(), 600));
+      if(controller===run&&!run.signal.aborted){text=result;open=true;}
     } catch (e) {
-      showToast(tr("Couldn't turn it into text: {e}", { e: String(e) }));
-    } finally { busy = false; }
+      if(controller===run&&!run.signal.aborted)showToast(tr("Couldn't turn it into text: {e}", { e: String(e) }));
+    } finally { if(controller===run){controller=null;busy=false;} }
   }
 
-  async function go() {
-    if (text != null) { open = !open; return; }
-    if (!src) return;
-    busy = true;
-    try {
-      const r = await transcribe(src, id);
-      if (r != null) { text = r; open = true; }
-    } catch (e) {
-      showToast(tr("Couldn't turn it into text: {e}", { e: String((e as Error)?.message ?? e) }), 4000);
-    } finally { busy = false; }
+  async function go(force=false) {
+    if(busy){cancel();return;}
+    if(!force&&text!=null){open=!open;return;}
+    if(!src)return;
+    const run=new AbortController();controller=run;busy=true;partial=null;refining=false;open=true;if(force)text=null;
+    try{
+      const r=await transcribe(src,id,p=>{if(controller===run&&!run.signal.aborted){partial=p.text;refining=p.stage==="refining";open=true}},run.signal,force);
+      if(controller===run&&!run.signal.aborted&&r!=null){text=r;open=true;}
+    }catch(e){if(controller===run&&!run.signal.aborted)showToast(tr("Couldn't turn it into text: {e}",{e:String((e as Error)?.message??e)}),4000);}
+    finally{if(controller===run){controller=null;busy=false;partial=null;refining=false;}}
   }
+
 </script>
 
 <div class="tr" class:compact class:rail class:circle-tr={rail}>
   <div class="tr-controls">
     {#if leading}{@render leading()}{/if}
-  <button type="button" class="tr-btn" class:on={open} onclick={go} disabled={busy || (!src && text == null)}
+  <button type="button" class="tr-btn" class:on={open} onclick={() => void go()} disabled={!src && text == null}
     title={$t(text != null ? (open ? "Hide the text" : "Show the text") : "Turn into text")} aria-label={$t("Turn into text")}>
     {#if busy}
-      <span class="spin"></span>
+      <span class="spin" aria-label={$t("Recognizing on device…")}></span>
       {#if $sttProgress != null}<span class="pct">{Math.round($sttProgress * 100)}%</span>{/if}
     {:else}
       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7V5h11v2M9.5 5v14M7 19h5M14 13v-1.5h7V13M17.5 11.5V19M16 19h3"/></svg>
@@ -64,9 +72,13 @@
   {#if $processing.speech && src && !shared && $settings.sttModel !== "server"}
     <button type="button" class="tr-btn tr-server" onclick={server} disabled={busy}>{$t("Transcribe on server")}</button>
   {/if}
-  {#if open && text != null}
+  {#if open && busy && partial!=null}
+    <div class="tr-text provisional" aria-live="polite"><small>{refining?$t("Refining transcript…"):$t("Preliminary transcript…")}</small>{partial}</div>
+  {:else if open && text!=null}
     <div class="tr-text" class:empty={!text}>{text || $t("No speech recognized.")}</div>
+    {#if src}<button class="tr-btn retry" onclick={()=>void go(true)}>{$t("Recognize again")}</button>{/if}
   {/if}
+  {#if busy}<button class="tr-btn" onclick={cancel}>{$t("Cancel")}</button>{/if}
 </div>
 
 <style>
@@ -82,6 +94,8 @@
   .spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: sp 0.8s linear infinite; }
   @keyframes sp { to { transform: rotate(1turn); } }
   .tr-text { width: 100%; overflow-wrap: anywhere; font-size: 14px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; user-select: text; color: var(--fg); max-width: 100%; }
+  .provisional small {display:block;color:var(--fg-muted);font-size:11px;margin-bottom:3px;}
+  .rail > .tr-btn {grid-column:1/-1;}
   .tr-text.empty { color: var(--fg-muted); font-style: italic; }
   .compact .tr-text { font-size: 13px; }
   .tr-controls { display:contents; }

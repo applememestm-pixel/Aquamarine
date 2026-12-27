@@ -66,12 +66,15 @@
   let sending = $state(false);
   let transcript = $state<string | null>(null);
   let transcriptBusy = $state(false);
+  let transcriptPartial = $state<string|null>(null);
+  let transcriptAbort:AbortController|null = null;
   let transcriptRequested = $state(false);
   let transcriptGeneration = 0;
   let recordOwner: string | null = null;
   function currentOwner() { return JSON.stringify([$info?.username, $info?.data_dir]); }
   function resetTranscript() {
     transcriptGeneration++;
+    transcriptAbort?.abort();transcriptAbort=null;transcriptPartial=null;
     transcript = null;
     transcriptBusy = false;
     transcriptRequested = false;
@@ -87,8 +90,9 @@
       $circleState === rec && currentOwner() === owner;
     transcriptRequested = true;
     transcriptBusy = true;
+    const abort=new AbortController();transcriptAbort=abort;
     try {
-      const result = await transcribeCircleLocal(blob, owns);
+      const result = await transcribeCircleLocal(blob, owns,p=>{if(owns()) transcriptPartial=p.text},abort.signal);
       if (owns()) {
         transcript = result;
         if (!result) {
@@ -101,7 +105,7 @@
         resetTranscript();
         showToast(tr("No local transcript available. Check the on-device model in Settings."));
       }
-    } finally { if (owns()) transcriptBusy = false; }
+    } finally { if (owns()) {transcriptBusy = false; transcriptPartial=null;transcriptAbort=null;} }
   }
   let errorMsg = $state<string | null>(null);
   let reviewVid = $state<HTMLVideoElement | null>(null);
@@ -432,7 +436,7 @@
         <button class="cr-text" class:approved={transcriptRequested} type="button" onclick={requestTranscript} aria-pressed={transcriptRequested}>
           {transcriptBusy ? $t("Recognizing on device…") : transcriptRequested ? $t("Remove transcript") : $t("Include transcript (on device)")}
         </button>
-        {#if transcript}<span class="cr-transcript-text">{transcript}</span>{/if}
+        {#if transcript}<span class="cr-transcript-text">{transcript}</span>{:else if transcriptBusy&&transcriptPartial}<span class="cr-transcript-text"><small>{$t("Preliminary transcript…")}</small> {transcriptPartial}</span>{/if}
         {#if transcriptBusy}<span class="cr-transcript-hint">{$t("Send now without waiting for transcript")}</span>{/if}
       </div>
     {/if}

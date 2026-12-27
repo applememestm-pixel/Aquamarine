@@ -40,10 +40,15 @@ for permission in ACCESS_NETWORK_STATE BLUETOOTH_ADVERTISE; do
     AQ_PERM="$permission" perl -0pi -e 's|<application|<uses-permission android:name="android.permission.$ENV{AQ_PERM}" />\n    <application|' "$M"
   fi
 done
+# Optional separately installed local speech provider (signature-only).
+if ! grep -q 'pw.cezeos.tinyasr.ACCESS' "$M"; then
+  perl -0pi -e 's|<application|<uses-permission android:name="pw.cezeos.tinyasr.ACCESS" />\n    <queries><package android:name="pw.cezeos.tinyasr" /></queries>\n    <application|' "$M"
+fi
 # 1c. MainActivity that asks for local-network access on Android 17+.
 MA="$(find "$APP/src/main/java" -name MainActivity.kt 2>/dev/null | head -1)"
 if [ -n "$MA" ]; then
   cp -f "$HERE/MainActivity.kt" "$MA"
+  cp -f "$HERE/AquaTinyAsr.kt" "$(dirname "$MA")/AquaTinyAsr.kt"
   echo '[patch] MainActivity requests local network access'
 fi
 

@@ -37,6 +37,7 @@ import androidx.core.view.WindowInsetsCompat
 // Copied over the Tauri-generated file by android/patch-project.ps1 and CI.
 class MainActivity : TauriActivity() {
   private var web: WebView? = null
+  private var tinyAsr: AquaTinyAsr? = null
   // The system bars / cutout and the WebView's own size, in device pixels,
   // as JSON for the page (ui/src/lib/insets.ts). The page works out the
   // padding itself from these: env(safe-area-inset-*) came out wrong at an
@@ -213,6 +214,12 @@ class MainActivity : TauriActivity() {
     super.onPause()
   }
 
+  override fun onDestroy() {
+    tinyAsr?.dispose()
+    tinyAsr = null
+    super.onDestroy()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
@@ -283,6 +290,8 @@ class MainActivity : TauriActivity() {
   // changes.
   override fun onWebViewCreate(webView: WebView) {
     web = webView
+    tinyAsr?.dispose()
+    tinyAsr = AquaTinyAsr(this,webView).also { it.install() }
     webView.addJavascriptInterface(InsetsBridge(), "AquaInsets")
     webView.addJavascriptInterface(ScreenBridge(), "AquaScreen")
     ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->

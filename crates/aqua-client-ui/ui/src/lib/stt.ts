@@ -6,11 +6,26 @@
 // downloaded once — always after the person agreed (askModel).
 import { writable, get } from "svelte/store";
 import { api } from "./tauri";
-import { lang, tr } from "./i18n";
+import { tr } from "./i18n";
+import { info } from "./stores";
+import { tinyStatus,tinyRecognize,TINYASR_REV,type SpeechProgress } from "./tinyAsr";
+import { IS_ANDROID,IS_DESKTOP } from "./platform";
 import { settings } from "./theme";
 
-export function defaultSpeechLanguage(ui: string): "ru" | "auto" {
-  return ui === "ru" ? "ru" : "auto";
+export function defaultSpeechLanguage(_ui?: string): "auto" { return "auto"; }
+export type SpeechModel = "tinyasr" | "gigaam" | "server";
+export function selectedSpeechModel(value = get(settings).sttModel): SpeechModel {
+  return value === "gigaam" || value === "server" ? value : "tinyasr";
+}
+export async function speechStatus(value = get(settings).sttModel) {
+  const model=selectedSpeechModel(value);
+  if(model === "tinyasr") {
+    const ready=await tinyStatus();
+    // Move only old Whisper/default state after the new verified provider exists.
+    if(ready && get(settings).sttModel===value && (value===undefined||value==="whisper"))settings.update(s=>({...s,sttModel:"tinyasr"}));
+    return {supported:IS_ANDROID||(IS_DESKTOP&&/linux/i.test(navigator.userAgent)),ready,legacy:false,size:41900000,downloading:false};
+  }
+  return api.sttStatus(model);
 }
 import { askConfirm } from "./components/Confirm.svelte";
 
@@ -26,7 +41,8 @@ const mb = (n: number) => `${Math.round(n / 1048576)} MB`;
 
 let asking: Promise<boolean> | null = null;
 /** True when the model is here (downloaded now if the person agreed). */
-export async function ensureModel(model = get(settings).sttModel): Promise<boolean> {
+export async function ensureModel(model = selectedSpeechModel()): Promise<boolean> {
+  if(model==="tinyasr") {if(await tinyStatus())return true;throw new Error(tr("Install the separate TinyASR local speech provider signed by Aquamarine."));}
   const st = await api.sttStatus(model);
   if (!st.supported) throw new Error(tr("Voice-to-text isn't available on this device yet."));
   if (st.ready) return true;
@@ -41,7 +57,8 @@ export async function ensureModel(model = get(settings).sttModel): Promise<boole
   return true;
 }
 
-export async function downloadModel(model = get(settings).sttModel): Promise<void> {
+export async function downloadModel(model = selectedSpeechModel()): Promise<void> {
+  if(model !== "gigaam") throw new Error(tr("Install the separate TinyASR local speech provider signed by Aquamarine."));
   follow();
   sttProgress.set(0);
   try { await api.sttDownload(model); }
@@ -65,7 +82,7 @@ export async function decode16k(data: ArrayBuffer, maxSeconds = Infinity): Promi
   try { buf = await ctx.decodeAudioData(data); }
   catch { throw new Error(tr("This recording's sound can't be read here.")); }
   finally { void ctx.close(); }
-  if (buf.duration > maxSeconds) throw new Error(tr("Server transcription supports recordings up to ten minutes."));
+  if (buf.duration > maxSeconds) throw new Error(tr("This recording is too long for the selected speech model."));
   const len = Math.max(1, Math.ceil(buf.duration * 16000));
   const off = new OfflineAudioContext(1, len, 16000);
   const src = off.createBufferSource();
@@ -79,12 +96,13 @@ export async function decode16k(data: ArrayBuffer, maxSeconds = Infinity): Promi
 }
 
 // Transcripts are kept on this device only (never synced): by message.
-const KEY = "aqua.transcripts.v1";
+const KEY = "aqua.transcripts.v2"; // Old texts are retained separately, never mistaken for a new model result.
 const MAX = 1500;
 function load(): Record<string, string> { try { return JSON.parse(localStorage.getItem(KEY) || "{}"); } catch { return {}; } }
 function transcriptKey(id: string) {
   const choice = get(settings);
-  return choice.sttModel ? choice.sttModel + ":" + (choice.sttLanguage ?? "auto") + ":" + id : id;
+  const model=selectedSpeechModel(choice.sttModel);
+  return `${model}:${model==="tinyasr"?TINYASR_REV:"v3-ctc/1"}:${choice.sttLanguage??"auto"}:${id}`;
 }
 export function cachedTranscript(id: string): string | null { return load()[transcriptKey(id)] ?? null; }
 function remember(id: string, text: string) {
@@ -100,39 +118,31 @@ function remember(id: string, text: string) {
 
 /** A circle explicitly approved in the review UI: only the already installed
  *  model, no download, no server fallback and no transcript cache. */
-export async function transcribeCircleLocal(blob: Blob, stillOwned: () => boolean): Promise<string | null> {
-  const { sttModel: model, sttLanguage } = get(settings);
-  if (model === "server" || !stillOwned()) return null;
-  const status = await api.sttStatus(model);
-  if (!status.supported || !status.ready || !stillOwned()) return null;
-  const pcm = await decode16k(await blob.arrayBuffer(), 60.5);
-  if (!stillOwned()) return null;
-  const language = sttLanguage ?? defaultSpeechLanguage(get(lang));
-  const text = await api.sttTranscribe(pcm, language === "auto" ? null : language, model);
-  return stillOwned() ? Array.from(text.trim()).slice(0, 4096).join("") || null : null;
+export async function transcribeCircleLocal(blob: Blob, stillOwned: () => boolean,onProgress?:(p:SpeechProgress)=>void,signal?:AbortSignal): Promise<string | null> {
+  const model=selectedSpeechModel();const {sttLanguage}=get(settings);
+  if(model === "server" || !stillOwned()) return null;
+  const status=await speechStatus(model);
+  if(!status.supported||!status.ready||!stillOwned())return null;
+  const pcm=await decode16k(await blob.arrayBuffer(),60.5);
+  if(!stillOwned()||signal?.aborted)return null;
+  const language=sttLanguage??"auto";
+  const text=model==="tinyasr"?await tinyRecognize(pcm,language,p=>{if(stillOwned())onProgress?.(p)},signal):await api.sttTranscribe(pcm,null,"gigaam");
+  return stillOwned()&&!signal?.aborted ? Array.from(text.trim()).slice(0,4096).join("")||null : null;
 }
-
-/** Text of a recording (a URL the WebView can fetch, or the bytes). `id`
- *  keys the local cache (a message id); null for a draft. Null when the
- *  person declined the model download. */
-export async function transcribe(src: string | Blob, id: string | null): Promise<string | null> {
-  if (id) { const c = cachedTranscript(id); if (c != null) return c; }
-  const model = get(settings).sttModel;
-  const key = id ? transcriptKey(id) : null;
-  if (model === "server") {
-    const paid = await import("./paid");
-    await paid.refreshProcessing();
-    if (!get(paid.processing).speech) throw new Error(tr("Voice-to-text isn't available on this device yet."));
-    if (!(await paid.consentToProcessing())) return null;
-    const data = typeof src === "string" ? await (await fetch(src)).arrayBuffer() : await src.arrayBuffer();
-    const result = (await paid.processSpeech(await decode16k(data, 600))).trim();
-    if (key) remember(key, result);
-    return result;
+/** On-device decoding. Only the final second-pass text is persisted. */
+export async function transcribe(src:string|Blob,id:string|null,onProgress?:(p:SpeechProgress)=>void,signal?:AbortSignal,force=false):Promise<string|null>{
+  if(id&&!force){const c=cachedTranscript(id);if(c!=null)return c;}
+  const model=selectedSpeechModel();const key=id?transcriptKey(id):null;
+  const owner=JSON.stringify([get(info)?.username,get(info)?.data_dir]);const own=()=>!signal?.aborted&&owner===JSON.stringify([get(info)?.username,get(info)?.data_dir]);
+  const input=async()=>{if(typeof src!=="string")return src.arrayBuffer();const r=await fetch(src,{signal});if(!r.ok)throw new Error(String(r.status));return r.arrayBuffer();};
+  if(model==="server"){
+    const paid=await import("./paid");await paid.refreshProcessing();if(!get(paid.processing).speech)throw new Error(tr("Voice-to-text isn't available on this device yet."));
+    if(!(await paid.consentToProcessing())||!own())return null;
+    const result=(await paid.processSpeech(await decode16k(await input(),600))).trim();if(!own())return null;if(key)remember(key,result);return result;
   }
-  if (!(await ensureModel(model))) return null;
-  const data = typeof src === "string" ? await (await fetch(src)).arrayBuffer() : await src.arrayBuffer();
-  const language = get(settings).sttLanguage ?? defaultSpeechLanguage(get(lang));
-  const text = (await api.sttTranscribe(await decode16k(data), language === "auto" ? null : language, model)).trim();
-  if (key) remember(key, text);
-  return text;
+  if(!(await ensureModel(model))||!own())return null;
+  const pcm=await decode16k(await input(),600);if(!own())return null;
+  const language=get(settings).sttLanguage??"auto";
+  const result=(model==="tinyasr"?await tinyRecognize(pcm,language,p=>{if(own())onProgress?.(p)},signal):await api.sttTranscribe(pcm,null,"gigaam")).trim();
+  if(!own())return null;if(key)remember(key,result);return result;
 }
