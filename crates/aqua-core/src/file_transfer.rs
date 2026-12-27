@@ -86,6 +86,8 @@ pub struct FileEnvelope {
     /// Text under a photo / video / file, sent in the same message (like
     /// Telegram). Older clients show the file without it.
     pub caption: Option<String>,
+    /// Optional sender-approved on-device speech recognition for a circle.
+    pub transcript: Option<String>,
     /// Maximum viewing time for a view-once photo. Older clients still see one-time media.
     pub view_seconds: Option<u8>,
     /// Streamed encryption: the plaintext is sealed in pieces of this many
@@ -112,9 +114,18 @@ struct WireEnvelope<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     cap:   Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    transcript: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ch:    Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     view:  Option<u8>,
+}
+
+/// Keep the optional field bounded and valid ONLY for circle media.
+pub fn circle_transcript(category: Option<&str>, text: Option<&str>) -> Option<String> {
+    if category != Some("circle") { return None; }
+    text.map(|t| t.trim().chars().take(4096).collect::<String>())
+        .filter(|t| !t.is_empty())
 }
 
 impl FileEnvelope {
@@ -130,6 +141,7 @@ impl FileEnvelope {
             cat:   self.category.as_deref(),
             pack:  self.pack.as_deref(),
             cap:   self.caption.as_deref().filter(|c| !c.is_empty()),
+            transcript: circle_transcript(self.category.as_deref(), self.transcript.as_deref()),
             ch:    self.chunk,
             view:  self.view_seconds,
         };
@@ -160,6 +172,8 @@ impl FileEnvelope {
             pack: Option<String>,
             #[serde(default)]
             cap: Option<String>,
+            #[serde(default)]
+            transcript: Option<String>,
             #[serde(default)]
             ch: Option<u32>,
             view: Option<u8>,
@@ -195,6 +209,7 @@ impl FileEnvelope {
             filename: w.name,
             size: w.size,
             mime: w.mime,
+            transcript: circle_transcript(w.cat.as_deref(), w.transcript.as_deref()),
             category: w.cat,
             pack: w.pack.filter(|p| p.len() <= 128),
             caption: w.cap.map(|c| c.chars().take(4096).collect::<String>()).filter(|c| !c.trim().is_empty()),
@@ -250,7 +265,7 @@ pub fn encrypt_file_with_category(
             mime,
             category,
             pack: None,
-            caption: None,
+            caption: None, transcript: None,
             view_seconds: None,
             chunk: None,
         },
@@ -343,7 +358,7 @@ pub fn encrypt_file_to(
     }
     Ok(FileEnvelope {
         cid: format!("{:x}", digest.finalize()), key, nonce, filename: filename.to_owned(),
-        size, mime, category, pack: None, caption: None, view_seconds: None, chunk: Some(STREAM_CHUNK),
+        size, mime, category, pack: None, caption: None, transcript: None, view_seconds: None, chunk: Some(STREAM_CHUNK),
     })
 }
 
@@ -436,6 +451,28 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn circle_transcript_compatible_and_bounded() {
+        let (mut env, ciphertext) = super::encrypt_file_with_category(b"clip", "v.webm", None, Some("circle".into())).unwrap();
+        let legacy = env.to_message_text();
+        assert!(!legacy.contains("transcript"));
+        assert_eq!(super::FileEnvelope::from_message_text(&legacy).unwrap().transcript, None);
+        env.transcript = Some("  Привет! ".into());
+        let wire = env.to_message_text();
+        let decoded = super::FileEnvelope::from_message_text(&wire).unwrap();
+        assert_eq!(decoded.transcript.as_deref(), Some("Привет!"));
+        assert_eq!(super::decrypt_file(&decoded, &ciphertext).unwrap(), b"clip");
+        #[derive(serde::Deserialize)]
+        struct Legacy { cid: String, name: String }
+        let old: Legacy = serde_json::from_str(wire.strip_prefix(super::OFFER_PREFIX).unwrap()).unwrap();
+        assert_eq!(old.cid, env.cid);
+        assert_eq!(old.name, "v.webm");
+        assert_eq!(super::circle_transcript(Some("circle"), Some(&"я".repeat(5000))).unwrap().chars().count(), 4096);
+        env.category = Some("once".into());
+        assert!(!env.to_message_text().contains("transcript"));
+        assert_eq!(super::circle_transcript(Some("circle"), Some("  ")), None);
+    }
+
     #[test]
     fn disk_transfer_opens_chunks_and_checks_the_digest() {
         let source = vec![17; super::STREAM_CHUNK as usize + 31];

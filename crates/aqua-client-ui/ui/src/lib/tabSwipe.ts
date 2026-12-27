@@ -5,6 +5,7 @@ import { get } from "svelte/store";
 import { activeTab } from "./stores";
 import { folders, activeFolder } from "./folders";
 import { settings } from "./theme";
+import { circleOwnsGesture } from "./circleGesture";
 
 /** A touch that starts this close to a side edge is the system's (Back
  *  gesture, Xiaomi's sidebar, Samsung's edge panel): the app leaves it alone. */
@@ -33,12 +34,13 @@ export function startTabSwipe(): () => void {
     return !!el?.closest("input, textarea, [contenteditable], .sh-freq, .search-tabs, .stories, [data-hscroll], [role=dialog], .main-pane, .rail, .settings-open");
   };
   const down = (e: TouchEvent) => {
-    if (e.touches.length !== 1 || document.body.classList.contains("chat-open") || desktop.matches) { start = null; return; }
+    if (circleOwnsGesture(e) || e.defaultPrevented || e.touches.length !== 1 || document.body.classList.contains("chat-open") || desktop.matches) { start = null; return; }
     const tg = e.target as Element | null;
     if (!tg?.closest(".chat-tab:not([hidden]) .chats:not([data-search])") || fromEdge(e.touches[0].clientX) || skip(tg) || document.body.classList.contains("settings-open")) { start = null; return; }
     start = { x: e.touches[0].clientX, y: e.touches[0].clientY, t: performance.now() };
   };
   const up = (e: TouchEvent) => {
+    if (circleOwnsGesture(e) || e.defaultPrevented) { start = null; return; }
     if (!start) return;
     const p = e.changedTouches[0];
     if (!p || e.touches.length) { start = null; return; }

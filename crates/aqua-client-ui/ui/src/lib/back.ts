@@ -13,6 +13,7 @@
  *
  * Settings registers its list and detail page in the same stack.
  */
+import { circleOwnsGesture } from "./circleGesture";
 import { compositedMotionMs } from "./motion";
 
 type BackDirection = -1 | 1;
@@ -55,26 +56,42 @@ export function onScreenBack(element: () => HTMLElement | null, close: () => voi
   let offset = 0;
   let animation: Animation | undefined;
   let finishing = false;
+  let moving: HTMLElement | null = null;
+  // A full-screen dialog often lives inside a fixed backdrop. Move the
+  // whole layer, not just its sheet, so the backdrop cannot hide the real
+  // previous page. Nested settings details only move their own content.
+  function screenLayer(el: HTMLElement): HTMLElement {
+    const parent = el.parentElement;
+    if (!el.hasAttribute("data-phone-full") || !parent || getComputedStyle(parent).position !== "fixed") return el;
+    const r = parent.getBoundingClientRect();
+    return r.width >= innerWidth - 2 && r.height >= innerHeight - 2 ? parent : el;
+  }
   function slide(x: number) { return 'translate3d(' + x + 'px,0,0)'; }
   function settle(direction?: BackDirection) {
     const el = element();
     const duration = compositedMotionMs(230);
-    if (!el || !duration || !direction && !offset) {
+    if (!el || !matchMedia("(max-width: 720px)").matches || !duration || !direction && !offset) {
       if (el) el.style.removeProperty("translate");
+      moving?.style.removeProperty("translate");
+      moving = null;
       if (finishing) close();
       return;
     }
     animation?.cancel();
-    el.style.removeProperty("translate");
-    animation = el.animate([{transform: slide(offset)}, {transform: slide((direction ?? 0) * window.innerWidth)}],
+    const layer = moving ?? screenLayer(el);
+    moving = layer;
+    layer.style.removeProperty("translate");
+    animation = layer.animate([{transform: slide(offset)}, {transform: slide((direction ?? 0) * window.innerWidth)}],
       {duration, easing:"cubic-bezier(.22,.72,.22,1)", fill:"both"});
     offset = 0;
     animation.onfinish = () => {
-      animation?.cancel();
       if (finishing) {
+        // Keep the filled final frame until Svelte has committed the close.
+        // Cancelling first can briefly repaint the outgoing screen.
         el.dataset.backComplete = "true";
         close();
-      }
+        queueMicrotask(() => { animation?.cancel(); delete el.dataset.backComplete; });
+      } else { animation?.cancel(); moving = null; }
     };
   }
   const release = onBack(direction => {
@@ -83,14 +100,16 @@ export function onScreenBack(element: () => HTMLElement | null, close: () => voi
   }, {
     move(direction, progress) {
       const el = element();
-      if (!el || !compositedMotionMs(1)) return;
+      if (!el || !matchMedia("(max-width: 720px)").matches || !compositedMotionMs(1)) return;
       animation?.cancel();
       offset = direction * progress * window.innerWidth;
-      el.style.translate = offset + "px";
+      const layer = moving ?? screenLayer(el);
+      moving = layer;
+      layer.style.translate = offset + "px";
     },
     cancel() { settle(); }
   });
-  return () => { release(); animation?.cancel(); element()?.style.removeProperty("translate"); };
+  return () => { release(); animation?.cancel(); moving?.style.removeProperty("translate"); moving = null; element()?.style.removeProperty("translate"); };
 }
 
 function onBackEl(el: Element, close: () => void): () => void {
@@ -119,7 +138,7 @@ export function startBack(): () => void {
   const touch = (e: TouchEvent) => {
     const x = e.touches[0]?.clientX;
     cancelledAt = -Infinity;
-    edge = e.touches.length !== 1 ? undefined : x <= 32 ? 1 : x >= window.innerWidth - 32 ? -1 : undefined;
+    edge = circleOwnsGesture(e) || e.touches.length !== 1 ? undefined : x <= 32 ? 1 : x >= window.innerWidth - 32 ? -1 : undefined;
   };
   const taken = () => { cancelledAt = performance.now(); };
   const resetEdge = () => { edge = undefined; cancelledAt = -Infinity; };

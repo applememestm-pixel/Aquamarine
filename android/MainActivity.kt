@@ -145,6 +145,25 @@ class MainActivity : TauriActivity() {
 
   // Older and OEM gesture navigation may only send a final key event.
   // Record an intercepted edge touch without consuming any input.
+  // Hardware volume remains an Android/system action. Only notify the active
+  // WebView on a deliberate first key-down; never consume the volume key.
+  override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+    val circleVolumeKey = event.action == android.view.KeyEvent.ACTION_DOWN &&
+        event.repeatCount == 0 && hasWindowFocus() &&
+        (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+         event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
+    val handled = super.dispatchKeyEvent(event)
+    if (circleVolumeKey) {
+      val view = web
+      view?.post {
+        if (web === view && hasWindowFocus() && !isFinishing && !isDestroyed) {
+          view.evaluateJavascript("window.__aquaCircleVolumeKey?.()", null)
+        }
+      }
+    }
+    return handled
+  }
+
   override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
     val density = resources.displayMetrics.density
     when (event.actionMasked) {

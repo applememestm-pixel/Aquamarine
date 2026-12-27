@@ -342,6 +342,7 @@ export const DEFAULTS: Settings = {
  * drive it on Android).
  */
 let uiScaleNow = 1;
+let androidWindowWidth = 0;
 const PHONE_UA = typeof navigator !== "undefined" && /android|iphone|ipad/i.test(navigator.userAgent);
 function applyUiScale(scale: number, force = false) {
   const s = Math.max(0.8, Math.min(1.3, Number(scale) || 1));
@@ -359,12 +360,18 @@ function applyUiScale(scale: number, force = false) {
   // The width is spelled out: with only a scale, Android's WebView laid the
   // page out at the screen's width and then shrank it — the app filled 90%
   // of the screen with empty strips on the right and at the bottom.
-  const w = Math.round((screen.width || innerWidth) / s);
+  const w = Math.round((androidWindowWidth || screen.width || innerWidth) / s);
   meta.setAttribute("content", s === 1
     ? "width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     : `width=${w}, initial-scale=${s}, minimum-scale=${s}, maximum-scale=${s}, user-scalable=no, viewport-fit=cover`);
 }
 if (typeof window !== "undefined" && PHONE_UA) {
+  window.addEventListener("aqua-window-width", (event) => {
+    const w = (event as CustomEvent<number>).detail;
+    if (!Number.isFinite(w) || w <= 0 || w === androidWindowWidth) return;
+    androidWindowWidth = w;
+    if (uiScaleNow !== 1) applyUiScale(uiScaleNow, true);
+  });
   // Turning the phone changes the screen's width.
   window.addEventListener("orientationchange", () => setTimeout(() => applyUiScale(uiScaleNow, true), 250));
 }

@@ -164,8 +164,8 @@ html.wk-lowfx .eq i:nth-child(3) { transform: scaleY(0.75); }
   .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .app > .main-pane { grid-column: 1 !important; grid-row: 1 !important; }
   /* Single column: show either the chat list or the open conversation. */
-  body.chat-open:not(.chat-moving) .chat-tab > .list { display: none; }
-  body.chat-moving .app > .main-pane { position: relative; z-index: 2; }
+  body.chat-open:not(.chat-moving) .chat-tab > .list { visibility: hidden; pointer-events: none; grid-column: 1; grid-row: 1; }
+  body.chat-open .app > .main-pane { position: relative; z-index: 2; }
   body.chat-moving .chat-tab > .list { grid-column: 1; grid-row: 1; pointer-events: none; }
   body.chat-exiting .app > .main-pane { pointer-events: none; }
   body:not(.chat-open) .main-pane { display: none; }

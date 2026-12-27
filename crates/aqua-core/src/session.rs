@@ -145,6 +145,25 @@ mod tests {
     }
 
     #[test]
+    fn circle_transcript_is_inside_e2ee_offer() {
+        let (alice, bob, bob_spk, bob_opk, bundle) = setup();
+        let (mut a, initial) = Session::start_as_initiator(&alice, &bundle, b"hello").unwrap();
+        let (mut b, _) = Session::accept_initial(&bob, bob_spk, Some(bob_opk), &initial).unwrap();
+        let (mut media, blob) = crate::file_transfer::encrypt_file_with_category(
+            b"synthetic clip", "clip.webm", Some("video/webm".into()), Some("circle".into())).unwrap();
+        let transcript = "private synthetic speech transcript";
+        media.transcript = Some(transcript.into());
+        let plain = media.to_message_text();
+        let message = a.encrypt(plain.as_bytes()).unwrap();
+        assert!(!message.ciphertext.windows(transcript.len()).any(|w| w == transcript.as_bytes()));
+        assert!(!blob.windows(transcript.len()).any(|w| w == transcript.as_bytes()));
+        let opened = b.decrypt(&message).unwrap();
+        let received = crate::file_transfer::FileEnvelope::from_message_text(std::str::from_utf8(&opened).unwrap()).unwrap();
+        assert_eq!(received.transcript.as_deref(), Some(transcript));
+        assert_eq!(crate::file_transfer::decrypt_file(&received, &blob).unwrap(), b"synthetic clip");
+    }
+
+    #[test]
     fn end_to_end_conversation() {
         let (alice, bob, bob_spk, bob_opk, bundle) = setup();
 

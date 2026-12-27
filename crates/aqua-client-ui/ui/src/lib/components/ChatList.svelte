@@ -1663,7 +1663,7 @@
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
       <div class="fab-veil" onclick={() => (fabOpen = false)} transition:fade={{ duration: compositedMotionMs(135) }}></div>
     {/if}
-    <div class="fab-wrap" class:open={fabOpen} style:--fab-menu-height={`${FAB_ITEMS.length * FAB_CELL + 12}px`}>
+    <div class="fab-wrap" class:open={fabOpen} style:--fab-menu-height={`${FAB_ITEMS.length * FAB_CELL + 10}px`}>
       {#if !$storiesOff}
         <!-- Telegram: a small camera above the pencil — a new story; with the
              menu open it rides up above it, still its own circle. -->
@@ -2396,15 +2396,15 @@
   .avatar.story-ring.story-seen { box-shadow: 0 0 0 2px var(--bg-list), 0 0 0 4px var(--border-strong); }
   .avatar.story-ring.story-close { box-shadow: 0 0 0 2px var(--bg-list), 0 0 0 4px #34C759; }
   /* Phones: the pencil (Telegram) above the bottom bar; it unfolds upwards. */
-  .fab-wrap { position: fixed; right: 16px; bottom: calc(14px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 60; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .fab-wrap { position: fixed; right: calc(16px + env(safe-area-inset-right, 0px)); bottom: calc(14px + var(--sab, env(safe-area-inset-bottom, 0px))); z-index: 60; width: 56px; display: flex; flex-direction: column; align-items: center; gap: 12px; }
   :global(body.chat-open) .fab-wrap, :global(body.chat-open) .fab-veil { display: none; }
   /* Camera, menu and pencil share one vertical axis (their centres line up,
      open or closed — the camera used to sit 5 px off the open menu). */
-  .fab-cam { position: relative; z-index: 1; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--border-strong); display: grid; place-items: center; cursor: pointer;
+  .fab-cam { position: relative; z-index: 1; box-sizing: border-box; padding: 0; width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--border-strong); display: grid; place-items: center; cursor: pointer;
     background: linear-gradient(var(--bg-surface), var(--bg-surface)), #0d0f16; color: var(--fg); box-shadow: 0 8px 20px -10px rgba(0,0,0,.6); animation: fab-cam-in .22s cubic-bezier(.2,.9,.3,1.2); }
   .fab-cam svg { width: 21px; height: 21px; }
   @keyframes fab-cam-in { from { transform: scale(.4) translateY(20px); opacity: 0; } }
-  .fab { width: 64px; height: 56px; border-radius: calc(28px * var(--rk, 1)); border: none; display: grid; place-items: center; color: #06070c;
+  .fab { box-sizing: border-box; padding: 0; width: 56px; height: 56px; border-radius: 50%; border: none; display: grid; place-items: center; color: #06070c;
     background: linear-gradient(135deg, var(--accent), var(--accent-2)); box-shadow: 0 12px 28px -10px var(--accent-glow), 0 2px 6px rgba(0,0,0,.3);
     transition: transform 135ms ease-out; }
   .fab svg { width: 24px; height: 24px; transition: transform .25s ease; }
@@ -2418,16 +2418,16 @@
   .fab-wrap { transition: transform var(--motion-screen) var(--ease-out); }
   .fab-veil { position: fixed; inset: 0; z-index: 59; background: rgba(0,0,0,.55); }
   /* The menu floats above the compose button without changing its layout. */
-  .fab-panel { position: absolute; bottom: 68px; right: 3px; width: 58px; }
-  .fab-items { position: relative; display: flex; flex-direction: column; padding: 5px; border-radius: calc(26px * var(--rk, 1));
+  .fab-panel { position: absolute; bottom: 68px; right: 0; width: 56px; }
+  .fab-items { position: relative; box-sizing: border-box; width: 56px; flex: none; display: flex; flex-direction: column; padding: 4px; border-radius: calc(26px * var(--rk, 1));
     /* Solid, whatever the theme's transparency: the list must not show through. */
     background: var(--bg-shell);
     border: 1px solid var(--border-strong); box-shadow: 0 4px 12px #0003; touch-action: none; user-select: none; -webkit-user-select: none; }
-  .fab-thumb { position: absolute; left: 5px; top: 5px; width: 46px; height: 46px; border-radius: calc(21px * var(--rk, 1));
+  .fab-thumb { position: absolute; box-sizing: border-box; left: 4px; top: 4px; width: 46px; height: 46px; border-radius: calc(21px * var(--rk, 1));
     background: color-mix(in srgb, var(--accent) 18%, transparent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
     opacity: 0; transition: transform .24s cubic-bezier(.3,1.3,.5,1), opacity .15s ease; pointer-events: none; }
   .fab-thumb.on { opacity: 1; }
-  .fab-item { position: relative; width: 46px; height: 46px; display: grid; place-items: center; border: none; background: transparent; padding: 0; color: var(--fg-muted);
+  .fab-item { position: relative; box-sizing: border-box; flex: none; width: 46px; height: 46px; display: grid; place-items: center; border: none; background: transparent; padding: 0; color: var(--fg-muted);
     transition: color .12s ease, transform .12s ease; }
   .fab-item svg { width: 22px; height: 22px; }
   .fab-item.sel { color: var(--accent); }
@@ -2446,8 +2446,9 @@
   @media (max-height: 410px) {
     .fab-wrap.open .fab-cam-wrap { visibility:hidden; }
     .fab-panel { max-height:calc(100dvh - 96px - var(--sat,0px) - var(--sab,0px));
-      overflow-y:auto; width:calc(100vw - 36px); display:flex; justify-content:flex-end; }
+      overflow-y:auto; overflow-x:hidden; width:calc(100vw - 36px - env(safe-area-inset-right, 0px)); display:flex; justify-content:flex-end; scrollbar-width:none; }
     .fab-panel .fab-items { height:max-content; touch-action:pan-y; }
+    .fab-panel::-webkit-scrollbar { display:none; }
   }
   .fab-item svg { flex:none; }
   .fab-label { position: absolute; right: calc(100% + 10px); transform: translateY(-50%); white-space: nowrap; padding: 7px 12px;

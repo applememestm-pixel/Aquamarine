@@ -11,7 +11,8 @@
   import Select from "./Select.svelte";
   import { onBack, onScreenBack } from "../back";
   import MyQrSheet from "./MyQrSheet.svelte";
-  import { emojiFonts } from "../reactionPack";
+  import { emojiFonts, chooseEmojiStyle } from "../reactionPack";
+  import { emojiFontPacks, emojiPreviewStatus, emojiFontStatus, EMOJI_FONT_SAMPLE, loadEmojiPreviews } from "../emojiFonts";
   import { paginateThemeOptions } from "../themePages";
   import { visibleEmojiPackPreviews } from "../emojiPackPreview";
   import { chatLines } from "../listLook";
@@ -48,7 +49,7 @@
   let themeStrip = $state<HTMLDivElement>();
   const themeOptions = [null, ...THEMES];
   const pagesOfThemes = paginateThemeOptions(themeOptions);
-  const fontPacks = ["system","google","microsoft","apple"];
+  $effect(() => { if ($settingsOpen && section === "stickers") void loadEmojiPreviews(); });
   const ruUI = navigator.language.startsWith("ru");
   let blockPick = $state("");
   async function testNotification() {
@@ -153,7 +154,6 @@
       { id: "nearby", label: "Without internet", color: "#0A84FF", icon: ic(`<path d="M7 7l10 10-5 5V2l5 5L7 17"/>`) },
       { id: "bots", label: "Bots", color: "#00C7BE", icon: ic(`<rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1"/><line x1="9" y1="13" x2="9.01" y2="13"/><line x1="15" y1="13" x2="15.01" y2="13"/>`) },
       { id: "shortcuts", label: "Keyboard shortcuts", color: "#5AC8FA", icon: ic(`<rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6.01" y2="10"/><line x1="10" y1="10" x2="10.01" y2="10"/><line x1="14" y1="10" x2="14.01" y2="10"/><line x1="18" y1="10" x2="18.01" y2="10"/><line x1="7" y1="14" x2="17" y2="14"/>`), hint: "Ctrl+/" },
-      { id: "advanced", label: "Advanced", color: "#636366", icon: ic(`<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>`) },
       { id: "plugins", label: "Plugins", color: "#BF5AF2", icon: ic(`<path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3h7z"/>`) },
       { id: "music", label: "Music", color: "#FF2D55", icon: ic(`<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`) },
     ],
@@ -311,7 +311,7 @@
     closeSettings();
   }
   $effect(() => {
-    if (!$settingsOpen) { detail = false; pvFull = qrActions = navMenu = phoneSearch = false; return; }
+    if (!$settingsOpen) { detail = false; pvFull = qrSheetOpen = qrActions = navMenu = phoneSearch = false; return; }
     return onScreenBack(() => settingsSheet, closeAll);
   });
   $effect(() => {
@@ -655,6 +655,18 @@
   }
   function setAutoDl(k: "private" | "groups" | "channels" | "limitMb", v: boolean | number) {
     settings.update((x) => ({ ...x, autoDl: { ...AUTODL_DEFAULT, ...(x.autoDl ?? {}), [k]: v } }));
+  }
+  // Reset only this media policy; never enable downloads if the user switched them off.
+  async function resetAutoDl() {
+    const account = JSON.stringify([$info?.server_url, $info?.username, $info?.data_dir]);
+    const ok = await askConfirm({
+      title: tr("Reset auto-download settings?"),
+      text: tr("Restore the default chat types and 25 MB limit. Existing files and the auto-download switch stay unchanged."),
+      ok: tr("Reset"),
+    });
+    if (ok && account === JSON.stringify([$info?.server_url, $info?.username, $info?.data_dir])) {
+      settings.update(x => ({ ...x, autoDl: { ...AUTODL_DEFAULT } }));
+    }
   }
   const pw = $derived({ ...POWER_DEFAULT, ...($settings.power ?? {}) });
   const pwMode = $derived(powerMode($settings));
@@ -1279,11 +1291,11 @@
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="sz-grip" onpointerdown={startSheetResize} ondblclick={() => setSheetSize(null)} title={$t("Drag to resize the window · double-click to reset")}></div>
       <div class="layout">
-        <nav class="nav">
+        <nav class="nav" inert={IS_MOBILE && detail}>
           <!-- Phones: Telegram's top bar — my QR on the left, search and ⋮ in
                a pill on the right; no title (the profile below is the title). -->
           <div class="list-head phone-only">
-            <button class="tg-round" aria-expanded={qrActions} onclick={() => { navMenu = false; qrActions = !qrActions; }} aria-label={$t("My QR code")}>
+            <button class="tg-round" aria-expanded={qrSheetOpen} disabled={!$info?.username} onclick={() => { navMenu = false; qrActions = false; qrSheetOpen = true; }} aria-label={$t("My QR code")}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3M21 14v.01M14 21h.01M17.5 21H21v-3.5"/></svg>
             </button>
             {#if IS_MOBILE && (phoneSearch || navQuery)}{@render searchBar()}{/if}
@@ -1296,21 +1308,12 @@
               </button>
             </div>
             <button data-x class="close" onclick={closeAll} title={$t("Close")}>×</button>
-            {#if qrActions}
-              <button class="nm-veil" aria-label={$t("Close")} onclick={() => (qrActions = false)}></button>
-              <div class="nm qr-actions" role="menu">
-                <button role="menuitem" disabled={!$info?.username} onclick={() => { qrActions = false; qrSheetOpen = true; }}>{$t("My QR codes")}</button>
-              </div>
-            {/if}
             {#if navMenu}
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
               <div class="nm-veil" onclick={() => (navMenu = false)}></div>
               <div class="nm" role="menu">
                 <button role="menuitem" class="danger" onclick={() => { navMenu = false; void logOut(); }}>{$t("Log out")}</button>
               </div>
-            {/if}
-            {#if qrSheetOpen && $info?.username}
-              <MyQrSheet username={$info.username} server={$info.server_url ?? ""} name={$profile.display_name} onClose={() => (qrSheetOpen = false)} />
             {/if}
           </div>
           <button class="me-card" onclick={() => closeThen(() => openProfile())} title={$t("Edit profile")}>
@@ -1537,29 +1540,40 @@
       <section class="group">
         <div class="label">{$t("Emoji pack")}</div>
         <div class="pack-options" role="group" aria-label={$t("Emoji pack")}>
-          {#each fontPacks as key}
-            <button aria-pressed={$emojiStyle === key} onclick={() => ($emojiStyle = key)}>
-              {key === "system" ? $t("System default") : key[0].toUpperCase()+key.slice(1)}
-              <span style:font-family={emojiFonts[key] ?? "system-ui"}>😀 ❤️ 🎉</span>
+          <button class="emoji-font-option" aria-pressed={$emojiStyle === "system"} onclick={() => void chooseEmojiStyle("system")}>
+            <span class="emoji-font-name">{$t("System default")}</span>
+            <span class="emoji-font-sample">{EMOJI_FONT_SAMPLE}</span><span class="emoji-font-radio" aria-hidden="true"></span>
+          </button>
+          {#each emojiFontPacks as pack (pack.id)}
+            <button class="emoji-font-option" data-emoji-font={pack.id} aria-pressed={$emojiStyle === pack.id} disabled={$emojiPreviewStatus[pack.id] !== "ready"} onclick={() => void chooseEmojiStyle(pack.id)}>
+              <span class="emoji-font-name">{pack.label}
+                {#if $emojiFontStatus.pending === pack.id}<small>{$t("Loading…")}</small>
+                {:else if $emojiFontStatus.error === pack.id}<small>{ruUI ? "Не удалось загрузить. Повторить" : "Could not load. Retry"}</small>
+                {:else if $emojiPreviewStatus[pack.id] === "unavailable"}<small>{ruUI ? "Не поддерживается на устройстве" : "Unavailable on this device"}</small>{/if}
+              </span>
+              {#if $emojiPreviewStatus[pack.id] === "ready"}<span class="emoji-font-sample" style:font-family={'"' + pack.preview + '"'}>{EMOJI_FONT_SAMPLE}</span>
+              {:else if $emojiPreviewStatus[pack.id] !== "unavailable"}<small>{$t("Loading…")}</small>{/if}
+              <span class="emoji-font-radio" aria-hidden="true"></span>
             </button>
           {/each}
           {#each visibleEmojiPackPreviews({name: REACTION_PACK,title:"El Taller",items:$reactionPack.items}, $emojiPacks) as pack (pack.name)}
-            <button aria-pressed={$emojiStyle === "pack:"+pack.name} onclick={() => ($emojiStyle = "pack:"+pack.name)}>
+            <button aria-pressed={$emojiStyle === "pack:"+pack.name} onclick={() => void chooseEmojiStyle("pack:"+pack.name)}>
               {pack.title}
               <span>{#each pack.items.slice(0,3) as item}
-                {#if item.mime.startsWith("image/")}<img src={item.url} alt={item.emoji} />{:else}{item.emoji}{/if}
+                <AnimatedMedia src={item.url} mime={item.mime} alt={item.emoji} play="auto" emoji />
               {/each}</span>
             </button>
           {/each}
         </div>
-        <small>{navigator.language.startsWith("ru") ? "Если шрифта нет на устройстве, используются системные эмодзи. Можно выбрать импортированный набор." : "Missing fonts use system emoji. Imported packs are also available."}</small>
+        <div class="foot-note">{ruUI ? "Сначала загружаются шесть образцов, полный набор — только при выборе. Google может совпадать с системным. SwiftKey использует системные эмодзи; Apple и Microsoft не встроены. Для отсутствующих символов используется система." : "Six samples load first; the full font loads only when selected. Google may match your system. SwiftKey uses system emoji; Apple and Microsoft are not bundled. Missing symbols use system emoji."}</div>
+        <div class="foot-note"><a href="https://github.com/googlefonts/noto-emoji" target="_blank" rel="noopener">Noto Emoji · OFL 1.1</a> · <a href="https://github.com/mozilla/twemoji-colr" target="_blank" rel="noopener">Twemoji / Mozilla · CC BY 4.0</a></div>
       </section>
       <section class="group">
         <div class="label">{$t("Reactions")}</div>
         <div class="rp-row">
           {#each [...new Set(quickReactions($reactionPack.items))] as r (r)}
             {@const ru = reactionUrl(r, $reactionPack.items, $emojiStyle)}
-            <span class="rp-cell">{#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="auto" />{:else}{r}{/if}</span>
+            <span class="rp-cell" style:font-family={emojiFonts[$emojiStyle] ?? undefined}>{#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="auto" />{:else}{r}{/if}</span>
           {/each}
         </div>
         {#if $reactionPack.source === "bundled"}
@@ -1671,12 +1685,12 @@
 
       {#if section === "appearance"}
       <div class="ap-split">
-      <nav class="ap-tabs" bind:this={appearanceNav} aria-label={$t("Appearance sections")}>
+      <nav class="ap-tabs" inert={pvFull} bind:this={appearanceNav} aria-label={$t("Appearance sections")}>
         {#each appearanceTabs as [id, label] (id)}
           <button type="button" aria-pressed={appearanceTab === id} disabled={!!aceDraft && id !== "ace"} onclick={() => chooseAppearanceTab(id)}>{$t(label)}</button>
         {/each}
       </nav>
-      <div class="ap-controls" use:accordion>
+      <div class="ap-controls" inert={pvFull} use:accordion>
       {#if appearanceTab === "themes"}
       <section class="group" id="ap-themes">
         <div class="label">{$t("Themes")}</div>
@@ -2617,6 +2631,9 @@
             <SegFit label={$t("Up to")} value={ad.limitMb} onpick={(v) => setAutoDl("limitMb", v)}
               options={[1, 5, 25, 100, 500].map((v) => ({ id: v, label: `${v} ${$t("MB")}` }))} />
           </div>
+          <button class="toggle-row" onclick={resetAutoDl} disabled={ad.private && ad.groups && ad.channels && ad.limitMb === AUTODL_DEFAULT.limitMb}>
+            <div class="tr-text"><div class="tr-title">{$t("Reset auto-download settings")}</div><div class="tr-sub">{$t("Restore default media download preferences")}</div></div>
+          </button>
         {/if}
       </section>
       <section class="group">
@@ -3272,6 +3289,9 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     </div>
   </div>
 {/if}
+{#if $settingsOpen && qrSheetOpen && $info?.username}
+  <MyQrSheet username={$info.username} server={$info.server_url ?? ""} name={$profile.display_name} onClose={() => (qrSheetOpen = false)} />
+{/if}
 
 <style>
   .radio-row { width: 100%; display: flex; align-items: center; gap: 12px; padding: 9px 4px; border: none; background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; border-radius: calc(10px * var(--rk, 1)); }
@@ -3523,14 +3543,16 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
 
   /* ---- Phone: one screen at a time (list, or the open section) ---- */
   @media (max-width: 720px) {
-    .backdrop { padding: 0; background: var(--bg-shell); backdrop-filter: none; }
+    .backdrop { padding: 0; background: transparent; backdrop-filter: none; }
     .sheet {
       width: 100vw !important; height: 100% !important; border: none; border-radius: 0; box-shadow: none;
       padding: var(--sat, env(safe-area-inset-top, 0px)) var(--sar, env(safe-area-inset-right, 0px))
                var(--sab, env(safe-area-inset-bottom, 0px)) var(--sal, env(safe-area-inset-left, 0px));
       box-sizing: border-box;
     }
-    .layout { grid-template-columns: 1fr; }
+    .layout { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); position: relative; overflow: hidden; }
+    .layout > :is(.nav,.content) { grid-area: 1 / 1; min-width: 0; min-height: 0; }
+    .layout > .content { position: relative; z-index: 1; background: var(--bg-shell); }
     .nav { border-right: none; padding: 12px 12px 20px; }
     .nav-item { padding: 9px 12px; font-size: 14.5px; }
     .nav-item.active { background: transparent; }
@@ -3538,8 +3560,10 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     .tile { width: 28px; height: 28px; }
     .phone-only { display: flex; }
     .sheet:not(.detail) .content { display: none; }
-    .sheet.detail .nav { display: none; }
-    :global(html.phone.wk-lowfx) :is(.sheet.detail .content, .sheet:not(.detail) .nav) {
+    /* Keep the actual prior page laid out underneath. During Back the
+       content slides over its sibling instead of exposing an empty surface. */
+    .sheet.detail .nav { position: relative; z-index: 0; pointer-events: none; }
+    :global(html.phone.wk-lowfx) .sheet.detail .content {
       animation: aq-reveal var(--motion-quick) var(--ease-out);
     }
     .sheet .foot { display: none; }
@@ -3785,7 +3809,16 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .pack-options button { display:flex; justify-content:space-between; align-items:center; min-height:46px; border-radius:14px; padding:8px 12px; color:var(--fg); background:var(--bg-surface); border:1px solid var(--border); }
   .pack-options button[aria-pressed=true] { border-color:var(--accent); background:var(--accent-soft); }
   .pack-options span { display:flex; gap:6px; font-size:20px; }
-  .pack-options img { width:24px; height:24px; object-fit:contain; }
+  .pack-options .emoji-font-option { gap:8px; text-align:left; min-height:58px; }
+  .pack-options .emoji-font-name { display:flex; flex-direction:column; font-size:14px; flex:1; min-width:0; gap:3px; }
+  .emoji-font-name small { color:var(--fg-muted); font-size:11px; font-weight:400; }
+  .pack-options .emoji-font-sample { font-size:18px; white-space:nowrap; flex-shrink:0; display:block; }
+  .pack-options .emoji-font-radio { width:18px; height:18px; border:2px solid var(--fg-dim); border-radius:50%; flex:0 0 18px; box-sizing:border-box; display:grid; place-items:center; }
+  .emoji-font-option[aria-pressed="true"] .emoji-font-radio { border-color:var(--accent); }
+  .emoji-font-option[aria-pressed="true"] .emoji-font-radio:after { content:""; width:8px; height:8px; border-radius:50%; background:var(--accent); }
+  .emoji-font-option:disabled { opacity:.6; cursor:default; }
+  @media (max-width:390px) { .pack-options .emoji-font-sample {font-size:15px; word-spacing:-1px;} }
+  .pack-options :global(.am) { width:24px; height:24px; flex:0 0 24px; }
   :global(html.phone) .tc-prev { height: 70px; }
   .acc-row { display: flex; flex-wrap: wrap; gap: 10px; padding: 12px 2px 4px; }
   .acc-dot { width: 32px; height: 32px; border-radius: 50%; border: none; padding: 0; cursor: pointer; background: linear-gradient(135deg, var(--pa), var(--pb));
@@ -4216,7 +4249,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   :global(html.phone) .nm:not(.qr-actions) { top:4px; min-width:120px; }
   :global(html.phone) .nav-search.open { position:static; min-width:0; flex:1; height:44px; margin:0 8px; align-self:center; pointer-events:auto; }
   .sheet.previewing { width:100%; height:100%; max-width:none; max-height:none; border-radius:0; }
-  .sheet.previewing :is(.ap-controls,.list-head,.nav-search,.me-card) { display:none; }
+  @media (min-width:721px) { .sheet.previewing :is(.ap-controls,.list-head,.nav-search,.me-card) { display:none; } }
   .sheet.previewing .ap-preview { position:static; }
   @media (prefers-reduced-motion:no-preference) {
     .nm, .nav-search.open, .pv-card.full { animation:aq-enter 160ms ease-out; }

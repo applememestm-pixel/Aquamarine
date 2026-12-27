@@ -7,6 +7,7 @@
     avatar?: boolean;
     name?: string;
     path?: string | null;
+    messageId?: string;
     size?: number;
     from?: string;
     time?: string;
@@ -19,6 +20,7 @@
     index: number;
     presentation?: "profile";
     origin?: DOMRectReadOnly;
+    restricted?: boolean;
   }
 
   export const gallery = writable<GalleryState | null>(null);
@@ -27,10 +29,10 @@
 
   let enteredFullscreen = false;
 
-  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile", origin?: DOMRectReadOnly): void {
+  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile", origin?: DOMRectReadOnly, restricted = false): void {
     if (!items || items.length === 0) return;
     const i = Math.max(0, Math.min(items.length - 1, Math.floor(index) || 0));
-    gallery.set({ items: [...items], index: i, presentation, origin });
+    gallery.set({ items: [...items], index: i, presentation, origin, restricted });
   }
 
   export function openLightbox(item: GalleryItem): void {
@@ -84,6 +86,7 @@
   });
   const isImage = $derived(cur?.kind === "image");
   const isProfile = $derived($gallery?.presentation === "profile");
+  const restricted = $derived(!!$gallery?.restricted);
   const fitPad = $derived(isProfile ? 0 : FIT_PAD);
 
   // ── Per-item view state ─────────────────────────────────────
@@ -430,6 +433,7 @@
   async function editCur() {
     const it = cur;
     const peer = getStore(activeId);
+    if (restricted) return;
     if (!it || !peer) { showToast(tr("Open a chat to send the edited picture to")); return; }
     try {
       const bytes = it.path ? await api.readUserImage(it.path) : Array.from(new Uint8Array(await (await fetch(it.url)).arrayBuffer()));
@@ -452,7 +456,7 @@
 
   async function saveAs() {
     const it = cur;
-    if (!it || busy) return;
+    if (!it || busy || restricted) return;
     busy = true;
     try {
       const name = fileName(it);
@@ -484,7 +488,7 @@
   import { renderPng, copyPng } from "../imageClipboard";
   async function copyImage() {
     const it = cur;
-    if (!it || it.kind !== "image" || busy) return;
+    if (!it || it.kind !== "image" || busy || restricted) return;
     busy = true;
     try {
       // Pass a promise so the clipboard call happens inside the user gesture (WebKit requirement).
@@ -600,10 +604,10 @@
             {@render ico("M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7")}
           </button>
         {/if}
-        {#if !IS_MOBILE || !isImage}<button class="gbtn" onclick={saveAs} disabled={busy} title={$t("Save as…")} aria-label={$t("Save as…")}>
+        {#if !restricted && (!IS_MOBILE || !isImage)}<button class="gbtn" onclick={saveAs} disabled={busy} title={$t("Save as…")} aria-label={$t("Save as…")}>
           {@render ico("M12 4v11M7 10l5 5 5-5M5 20h14")}
         </button>{/if}
-        {#if isImage}
+        {#if isImage && !restricted}
           <button class="gbtn" onclick={copyImage} disabled={busy || loading || failed} title={$t("Copy image")} aria-label={$t("Copy image")}>
             {@render ico("M9 9h11v11H9zM5 15H4V4h11v1")}
           </button>
@@ -710,7 +714,7 @@
           {@render ico("M15 5l-7 7 7 7")}
         </button>
       {/if}
-      {#if isImage && IS_MOBILE}
+      {#if isImage && IS_MOBILE && !restricted}
         <div class="phbar">
           <button class="phb" onclick={() => void editCur()} disabled={loading || failed}>
             {@render ico("M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z")}<span>{$t("Edit")}</span>

@@ -34,7 +34,8 @@
   import { startRecorder, VIDEO_TYPES, extFor } from "../recorder";
   import { onMount, onDestroy } from "svelte";
   import { api } from "../tauri";
-  import { loadActiveMessages } from "../stores";
+  import { loadActiveMessages, info } from "../stores";
+  import { transcribeCircleLocal } from "../stt";
   import { showToast } from "./Toast.svelte";
   import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -63,10 +64,49 @@
   let recordedUrl = $state<string | null>(null);
   let recordedBlob: Blob | null = null;
   let sending = $state(false);
+  let transcript = $state<string | null>(null);
+  let transcriptBusy = $state(false);
+  let transcriptRequested = $state(false);
+  let transcriptGeneration = 0;
+  let recordOwner: string | null = null;
+  function currentOwner() { return JSON.stringify([$info?.username, $info?.data_dir]); }
+  function resetTranscript() {
+    transcriptGeneration++;
+    transcript = null;
+    transcriptBusy = false;
+    transcriptRequested = false;
+  }
+  async function requestTranscript() {
+    if (transcriptRequested) { resetTranscript(); return; }
+    const blob = recordedBlob;
+    const owner = currentOwner();
+    const rec = $circleState;
+    if (!blob || !rec || recordOwner !== owner || !$info?.username || !$info?.data_dir) return;
+    const generation = ++transcriptGeneration;
+    const owns = () => generation === transcriptGeneration && recordedBlob === blob &&
+      $circleState === rec && currentOwner() === owner;
+    transcriptRequested = true;
+    transcriptBusy = true;
+    try {
+      const result = await transcribeCircleLocal(blob, owns);
+      if (owns()) {
+        transcript = result;
+        if (!result) {
+          resetTranscript();
+          showToast(tr("No local transcript available. Check the on-device model in Settings."));
+        }
+      }
+    } catch {
+      if (owns()) {
+        resetTranscript();
+        showToast(tr("No local transcript available. Check the on-device model in Settings."));
+      }
+    } finally { if (owns()) transcriptBusy = false; }
+  }
   let errorMsg = $state<string | null>(null);
   let reviewVid = $state<HTMLVideoElement | null>(null);
   let reviewPaused = $state(false);
-  type CircleTransfer = { token: string; id: string | null; peerId: string; name: string; mime: string; size: number; staged: number; phase: "staging" | "sending" | "error"; sent: number; total: number; blob: Blob | null; error: string | null };
+  type CircleTransfer = { token: string; id: string | null; peerId: string; name: string; mime: string; size: number; staged: number; phase: "staging" | "sending" | "error"; sent: number; total: number; blob: Blob | null; error: string | null; transcript: string | null; account?: string; dataDir?: string };
   let transfer = $state<CircleTransfer | null>(null);
   let stopProgress: UnlistenFn | null = null;
 
@@ -76,6 +116,7 @@
 
   async function openCamera() {
     const want = $circleState;
+    recordOwner = currentOwner();
     try {
       const s = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(facing), audio: true });
       // Closed while the camera was coming up: before, it stayed on.
@@ -201,6 +242,7 @@
     if (recordedUrl) URL.revokeObjectURL(recordedUrl);
     recordedUrl = null;
     recordedBlob = null;
+    resetTranscript();
     phase = "preview";
     elapsedMs = 0;
     attach();
@@ -209,11 +251,12 @@
   async function sendCircle() {
     const s = $circleState;
     if (!s || !recordedBlob || sending || transfer) return;
+    if (recordOwner !== currentOwner()) { close(); return; }
     sending = true;
     const blob = recordedBlob;
     const name = `circle-${new Date().toISOString().replace(/[:.]/g, "-")}.${extFor(blob.type, "webm")}`;
     const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    transfer = { token, id: null, peerId: s.peerId, name, mime: blob.type || "video/webm", size: blob.size, staged: 0, phase: "staging", sent: 0, total: 0, blob, error: null };
+    transfer = { token, id: null, peerId: s.peerId, name, mime: blob.type || "video/webm", size: blob.size, staged: 0, phase: "staging", sent: 0, total: 0, blob, error: null, transcript: transcriptRequested ? transcript : null, account: $info?.username ?? undefined, dataDir: $info?.data_dir ?? undefined };
     // Return to the chat immediately. Only bounded chunks cross IPC.
     close();
     void runCircleTransfer(token);
@@ -223,6 +266,7 @@
     const job = transfer;
     if (!job || job.token !== token) return;
     try {
+      if (job.account !== ($info?.username ?? undefined) || job.dataDir !== ($info?.data_dir ?? undefined)) throw new Error("circle account changed");
       const id = job.id ?? await api.beginCircleVideoUpload();
       if (transfer?.token !== token) { await api.cancelCircleVideoUpload(id).catch(() => {}); return; }
       transfer = { ...transfer, id, error: null };
@@ -240,7 +284,8 @@
       }
       if (transfer?.token !== token) return;
       transfer = { ...transfer, phase: "sending", blob: null, sent: 0, total: 0, error: null };
-      await api.finishCircleVideoUpload(job.peerId, id, job.name, job.mime, job.size);
+      if (job.account !== ($info?.username ?? undefined) || job.dataDir !== ($info?.data_dir ?? undefined)) throw new Error("circle account changed");
+      await api.finishCircleVideoUpload(job.peerId, id, job.name, job.mime, job.size, job.transcript, job.account, job.dataDir);
       if (transfer?.token === token) transfer = null;
       await loadActiveMessages();
       showToast(tr("Video message sent"));
@@ -270,6 +315,7 @@
     if (recordedUrl) URL.revokeObjectURL(recordedUrl);
     recordedUrl = null;
     recordedBlob = null;
+    resetTranscript();
     phase = "preview";
     elapsedMs = 0;
     errorMsg = null;
@@ -381,6 +427,15 @@
       </div>
     {/if}
 
+    {#if phase === "review"}
+      <div class="cr-transcript">
+        <button class="cr-text" class:approved={transcriptRequested} type="button" onclick={requestTranscript} aria-pressed={transcriptRequested}>
+          {transcriptBusy ? $t("Recognizing on device…") : transcriptRequested ? $t("Remove transcript") : $t("Include transcript (on device)")}
+        </button>
+        {#if transcript}<span class="cr-transcript-text">{transcript}</span>{/if}
+        {#if transcriptBusy}<span class="cr-transcript-hint">{$t("Send now without waiting for transcript")}</span>{/if}
+      </div>
+    {/if}
     <div class="cr-bar">
       {#if phase === "review"}
         <button class="cr-ic danger" onclick={close} disabled={sending} title={$t("Delete")} aria-label={$t("Delete")}>
@@ -452,6 +507,11 @@
 {/if}
 
 <style>
+  .cr-transcript { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; width: min(90vw, 352px); align-self: center; flex-shrink: 0; color: #fff; }
+  .cr-transcript .approved { background: var(--accent-soft); color: var(--accent); }
+  .cr-transcript-text { max-height: 64px; overflow: auto; overflow-wrap: anywhere; padding: 4px 12px; border-radius: 8px; background: #161616b0; font-size: 13px; }
+  .cr-transcript-hint { font-size: 11px; color: #ddd; }
+
   .cr {
     position: fixed; inset: 0; z-index: 125;
     display: flex; flex-direction: column;

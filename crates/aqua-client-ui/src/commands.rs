@@ -58,6 +58,7 @@ pub fn log_out(app: AppHandle, state: State<'_, StdMutex<AppState>>) -> Result<I
     crate::push::on_log_out(&app, s.transport.clone());
     crate::storage::on_log_out(&mut s);
     s.log_out();
+    cancel_media_streams();
     Ok(s.init_info())
 }
 
@@ -1162,6 +1163,8 @@ pub async fn prepare_banner_video(
     app: AppHandle,
     path: String,
     square: Option<bool>,
+    crop_x: Option<f64>,
+    crop_y: Option<f64>,
 ) -> Result<String, String> {
     let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
     let path = if is_uri_pick(&path) { materialize_picked(&app, &data_dir, &path)? } else { path };
@@ -1176,7 +1179,17 @@ pub async fn prepare_banner_video(
     let out_dir = data_dir.join("outbox");
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let out = out_dir.join(format!("banner-{}.webm", crate::state::uuid_like()));
-    let filter = if square.unwrap_or(false) {
+    let positioned = crop_x.is_some() || crop_y.is_some();
+    let x = crop_x.unwrap_or(0.5);
+    let y = crop_y.unwrap_or(0.5);
+    if !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        return Err("invalid banner position".into());
+    }
+    let custom_filter;
+    let filter = if positioned && !square.unwrap_or(false) {
+        custom_filter = format!("crop='trunc(min(iw,ih*3)/2)*2':'trunc(min(ih,iw/3)/2)*2':'(iw-ow)*{x}':'(ih-oh)*{y}',scale='min(960,iw)':-2");
+        custom_filter.as_str()
+    } else if square.unwrap_or(false) {
         "crop='min(iw,ih)':'min(iw,ih)',scale='min(360,iw)':-2,fps=18"
     } else {
         "crop='min(iw,ih*3)':'min(ih,iw/3)',scale='min(960,iw)':-2"
@@ -1205,6 +1218,7 @@ pub async fn prepare_banner_video(
             Ok(out.to_string_lossy().into_owned())
         }
         Ok(o) => Err(format!("ffmpeg: {}", String::from_utf8_lossy(&o.stderr).lines().last().unwrap_or("failed"))),
+        Err(_) if positioned => Err("Video positioning requires a working ffmpeg encoder on this device; the original was not changed".into()),
         Err(_) if size <= 4 * 1024 * 1024 => Ok(path),
         Err(_) => Err("install ffmpeg so the banner can be shrunk, or pick a file under 4 MB".into()),
     }
@@ -1756,7 +1770,8 @@ pub async fn send_edited_video(
         }
     }
 
-    let result = attach_file_fwd(state, app, peer_id, destination, None, Some("video/mp4".into()), None, caption, None).await;
+    let category = mute.then(|| "gif".to_owned());
+    let result = attach_file_fwd(state, app, peer_id, destination, category, Some("video/mp4".into()), None, caption, None).await;
     if result.is_ok() { let _ = dir.keep(); }
     result
 }
@@ -2176,8 +2191,16 @@ pub async fn cancel_circle_video_upload(state: State<'_, StdMutex<AppState>>, id
 #[tauri::command]
 pub async fn finish_circle_video_upload(
     state: State<'_, StdMutex<AppState>>, app: AppHandle, peer_id: String, id: String,
-    name: String, mime: String, size: u64,
+    name: String, mime: String, size: u64, transcript: Option<String>,
+    account: Option<String>, data_dir: Option<String>,
 ) -> Result<AttachResult, String> {
+    {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.media_download_suspended || account.as_deref().is_some_and(|a| s.username.as_deref() != Some(a)) || data_dir.as_deref().is_some_and(|d| s.data_dir.to_string_lossy() != d) {
+            return Err("circle account changed".into());
+        }
+    }
+    let transcript = if account.is_some() && data_dir.is_some() { aqua_core::file_transfer::circle_transcript(Some("circle"), transcript.as_deref()) } else { None };
     if size == 0 || size > aqua_core::MAX_FILE_SIZE { return Err("invalid circle video size".into()); }
     let path = circle_upload_path(&state, &id, &name)?;
     let actual = tokio::fs::metadata(&path).await.map_err(|e| e.to_string())?.len();
@@ -2186,7 +2209,7 @@ pub async fn finish_circle_video_upload(
     circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone(), cancelled.clone());
     let result = attach_file_fwd_with_progress(
         state.clone(), app, peer_id, path.to_string_lossy().into_owned(), Some("circle".into()), Some(mime),
-        None, None, None, Some(id.clone()), cancelled,
+        None, None, None, transcript, Some(id.clone()), cancelled,
     ).await;
     circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     if result.is_ok() { let _ = cancel_circle_video_upload(state, id).await; }
@@ -2433,7 +2456,7 @@ async fn attach_file_fwd(
     caption: Option<String>,
     view_seconds: Option<u8>,
 ) -> Result<AttachResult, String> {
-    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None, Arc::new(std::sync::atomic::AtomicBool::new(false))).await
+    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None, None, Arc::new(std::sync::atomic::AtomicBool::new(false))).await
 }
 
 async fn attach_file_fwd_with_progress(
@@ -2446,6 +2469,7 @@ async fn attach_file_fwd_with_progress(
     fwd: Option<String>,
     caption: Option<String>,
     view_seconds: Option<u8>,
+    transcript: Option<String>,
     progress_id: Option<String>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<AttachResult, String> {
@@ -2459,6 +2483,7 @@ async fn attach_file_fwd_with_progress(
             return Err("Bots take only text — files can't be sent to a bot".into());
         }
     }
+    let transcript = aqua_core::file_transfer::circle_transcript(category.as_deref(), transcript.as_deref());
     let caption = caption.map(|c| c.trim().chars().take(4096).collect::<String>()).filter(|c| !c.is_empty());
     // 1. Read the file from disk (phone picks arrive as content:// URIs).
     let file_path = if is_uri_pick(&file_path) {
@@ -2511,6 +2536,7 @@ async fn attach_file_fwd_with_progress(
         let mut envelope = pending.envelope.clone();
         if envelope.category.as_deref() == Some("sticker") { envelope.pack = sticker_pack_ref(&path); }
         envelope.caption = caption;
+        envelope.transcript = transcript;
         envelope.view_seconds = view_seconds;
         let progress_app = app.clone();
         let progress_id = progress_id.clone();
@@ -2593,6 +2619,7 @@ async fn attach_file_fwd_with_progress(
                 pack: lo.5.clone(),
                 saved_at: Some(saved_path),
                 caption: lo.4.clone(),
+                transcript: transcript.clone(),
                 view_seconds: None,
                 chunk: None,
             },
@@ -2636,6 +2663,7 @@ async fn attach_file_fwd_with_progress(
         envelope.pack = sticker_pack_ref(&path);
     }
     envelope.caption = caption;
+    envelope.transcript = transcript.clone();
     envelope.view_seconds = view_seconds;
     let cid = envelope.cid.clone();
     let size = envelope.size;
@@ -2681,6 +2709,7 @@ async fn publish_file_offer(
     fwd: Option<String>,
     saved_path: Option<String>,
 ) -> Result<AttachResult, String> {
+    if envelope.category.as_deref() == Some("circle") && state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).media_download_suspended { return Err("circle account changed".into()); }
     let cid = envelope.cid.clone();
     let size = envelope.size;
     let source = (envelope.category.as_deref() != Some("once")).then_some(file_path);
@@ -2954,12 +2983,13 @@ pub async fn download_file(
     message_id: String,
 ) -> Result<DownloadResult, String> {
     // Extract envelope from the stored message.
-    let envelope = {
+    let (envelope, epoch, data_dir, transport, chat_name) = {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.media_download_suspended { return Err("account switching".into()); }
         let book = s.chats.get(&peer_id).ok_or("unknown peer")?;
         let msg = book.messages.iter().find(|m| m.id == message_id)
             .ok_or("unknown message id")?;
-        match &msg.kind {
+        let envelope = match &msg.kind {
             MessageKind::File { cid, key_b64, nonce_b64, name, size, mime, category, chunk, .. } => {
                 if category.as_deref() == Some("once-seen")
                     || (category.as_deref() == Some("once") && once_consumed(&s, cid)?)
@@ -2981,13 +3011,14 @@ pub async fn download_file(
                     mime: mime.clone(),
                     category: category.clone(),
                     pack: None,
-                    caption: None,
+                    caption: None, transcript: None,
                     view_seconds: None,
                     chunk: *chunk,
                 }
             }
             _ => return Err("message is not a file".into()),
-        }
+        };
+        (envelope, s.media_download_epoch, s.data_dir.clone(), s.transport.clone(), book.summary.name.clone())
     };
 
     // The same file (same blob) already saved for another message — a
@@ -2995,6 +3026,7 @@ pub async fn download_file(
     // downloading it again as "name (1).jpg".
     let have = if envelope.category.as_deref() == Some("once") { None } else {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid)?;
         s.chats.values().flat_map(|b| b.messages.iter()).find_map(|m| match &m.kind {
             MessageKind::File { cid, category, saved_at: Some(p), .. }
                 if *cid == envelope.cid && category.as_deref() != Some("once")
@@ -3003,7 +3035,11 @@ pub async fn download_file(
         })
     };
     if let Some(saved_str) = have {
-        set_saved_at(&state, &peer_id, &message_id, &saved_str)?;
+        {
+            let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid)?;
+            set_saved_at_in_state(&mut s, &peer_id, &message_id, &saved_str)?;
+        }
         let _ = app.emit("aqua://chats_updated", ());
         return Ok(DownloadResult { saved_path: saved_str });
     }
@@ -3013,7 +3049,6 @@ pub async fn download_file(
     if !aqua_core::valid_cid(&envelope.cid) {
         return Err("this file is not available".into());
     }
-    let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
     // Save to Downloads/Aquamarine.
     // View once: inside the app's own data, never in Downloads (and wiped
     // once looked at, `once_burn`).
@@ -3022,20 +3057,26 @@ pub async fn download_file(
     let base = if envelope.category.as_deref() == Some("once") {
         data_dir.join("once")
     } else {
-        let name = {
-            let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.chats.get(&peer_id).map(|b| b.summary.name.clone()).unwrap_or_default()
-        };
-        media_folder(&data_dir, &envelope).join(chat_folder(&name, &peer_id))
+        media_folder(&data_dir, &envelope).join(chat_folder(&chat_name, &peer_id))
     };
     std::fs::create_dir_all(&base).map_err(|e| format!("mkdir: {e}"))?;
     if envelope.size > aqua_core::MAX_FILE_SIZE {
-        let transport = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .transport.clone().ok_or("not connected")?;
-        let path = pick_unique_path(&base, &envelope.filename);
-        crate::large_files::download(&transport, envelope, path.clone()).await?;
-        let saved_path = path.to_string_lossy().into_owned();
-        set_saved_at(&state, &peer_id, &message_id, &saved_path)?;
+        let transport = transport.ok_or("not connected")?;
+        // Stage into an automatically cleaned directory on the same filesystem.
+        let staged = tempfile::tempdir_in(&base).map_err(|e| e.to_string())?;
+        let staged_path = staged.path().join("payload");
+        let cid = envelope.cid.clone();
+        let filename = envelope.filename.clone();
+        crate::large_files::download(&transport, envelope, staged_path.clone()).await?;
+        let saved_path = {
+            let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            ensure_download_owner(&s, epoch, &peer_id, &message_id, &cid)?;
+            let path = pick_unique_path(&base, &filename);
+            std::fs::rename(&staged_path, &path).map_err(|e| e.to_string())?;
+            let saved_path = path.to_string_lossy().into_owned();
+            set_saved_at_in_state(&mut s, &peer_id, &message_id, &saved_path)?;
+            saved_path
+        };
         let _ = app.emit("aqua://chats_updated", ());
         return Ok(DownloadResult { saved_path });
     }
@@ -3046,10 +3087,7 @@ pub async fn download_file(
     let ciphertext = match nearby {
         Some(b) => b,
         None => {
-            let transport = {
-                let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                s.transport.clone().ok_or("not connected")?
-            };
+            let transport = transport.ok_or("not connected")?;
             transport.download_blob(&envelope.cid).await
                 .map_err(|e| format!("download_blob: {e}"))?
         }
@@ -3059,36 +3097,41 @@ pub async fn download_file(
     let plaintext = decrypt_file(&envelope, &ciphertext)
         .map_err(|e| format!("decrypt_file: {e}"))?;
 
-    // A file of that name with exactly these bytes is already there: reuse it.
+    // Stage and sync without holding AppState: even a large clip must not
+    // pause the chat UI. Publish only while the original account is valid.
+    use std::io::Write;
     let same = base.join(sanitize_name(&envelope.filename));
-    let save_path = if std::fs::read(&same).map(|b| b == plaintext).unwrap_or(false) {
-        same
-    } else {
-        // Publish fully written bytes without exposing a partial picture to the viewer.
-        use std::io::Write;
-        let mut tmp = tempfile::NamedTempFile::new_in(&base).map_err(|e| e.to_string())?;
-        tmp.write_all(&plaintext).map_err(|e| format!("write: {e}"))?;
-        tmp.as_file().sync_all().map_err(|e| format!("sync: {e}"))?;
-        let mut attempts = 0;
-        loop {
-            let path = pick_unique_path(&base, &envelope.filename);
-            match tmp.persist_noclobber(&path) {
-                Ok(_) => break path,
-                Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 10 => {
-                    tmp = e.file;
-                    attempts += 1;
+    let reusable = std::fs::read(&same).map(|b| b == plaintext).unwrap_or(false);
+    let mut tmp = tempfile::NamedTempFile::new_in(&base).map_err(|e| e.to_string())?;
+    tmp.write_all(&plaintext).map_err(|e| format!("write: {e}"))?;
+    tmp.as_file().sync_all().map_err(|e| format!("sync: {e}"))?;
+    let save_path = {
+        let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid)?;
+        let path = if reusable && same.is_file() {
+            same
+        } else {
+            let mut attempts = 0;
+            loop {
+                let path = pick_unique_path(&base, &envelope.filename);
+                match tmp.persist_noclobber(&path) {
+                    Ok(_) => break path,
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 10 => {
+                        tmp = e.file;
+                        attempts += 1;
+                    }
+                    Err(e) => return Err(format!("save: {}", e.error)),
                 }
-                Err(e) => return Err(format!("save: {}", e.error)),
             }
-        }
+        };
+        set_saved_at_in_state(&mut s, &peer_id, &message_id, &path.to_string_lossy())?;
+        crate::storage::trim(&mut s);
+        path
     };
     let saved_str = save_path.to_string_lossy().to_string();
-    set_saved_at(&state, &peer_id, &message_id, &saved_str)?;
     if from_nearby {
         crate::mesh::blob_used(&app, &envelope.cid);
     }
-    // Keep within the limits (Settings → Data and storage).
-    if let Ok(mut s) = state.lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { crate::storage::trim(&mut s); }
     let _ = app.emit("aqua://chats_updated", ());
     Ok(DownloadResult { saved_path: saved_str })
 }
@@ -3120,6 +3163,19 @@ fn chat_folder(name: &str, id: &str) -> String {
     clean.trim().trim_end_matches('.').to_string()
 }
 
+/// Native download commit is tied to the originating account and message.
+pub(crate) fn ensure_download_owner(s: &AppState, epoch: u64, peer_id: &str, message_id: &str, cid: &str) -> Result<(), String> {
+    if s.media_download_suspended || s.media_download_epoch != epoch {
+        return Err("account changed during download".into());
+    }
+    let message = s.chats.get(peer_id).and_then(|b| b.messages.iter().find(|m| m.id == message_id));
+    if message.is_some_and(|m| matches!(&m.kind, MessageKind::File { cid: c, category, .. } if c == cid && category.as_deref() != Some("once-seen")) && !m.meta.as_ref().is_some_and(|meta| meta.deleted)) {
+        Ok(())
+    } else {
+        Err("download message changed".into())
+    }
+}
+
 pub(crate) fn set_saved_at_in_state(s: &mut AppState, peer_id: &str, message_id: &str, path: &str) -> Result<(), String> {
     let mut changed = false;
     if let Some(book) = s.chats.get_mut(peer_id) {
@@ -3133,11 +3189,6 @@ pub(crate) fn set_saved_at_in_state(s: &mut AppState, peer_id: &str, message_id:
     }
     if changed { crate::history::mark_dirty(s, peer_id); }
     Ok(())
-}
-
-fn set_saved_at(state: &State<'_, StdMutex<AppState>>, peer_id: &str, message_id: &str, path: &str) -> Result<(), String> {
-    let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    set_saved_at_in_state(&mut s, peer_id, message_id, path)
 }
 
 // ---------- Streamed video: plays while it downloads ------------------------
@@ -3154,6 +3205,22 @@ type StreamSlot = Arc<(StdMutex<StreamProg>, std::sync::Condvar)>;
 fn streams() -> &'static StdMutex<std::collections::HashMap<String, (StreamSlot, String)>> {
     static S: std::sync::OnceLock<StdMutex<std::collections::HashMap<String, (StreamSlot, String)>>> = std::sync::OnceLock::new();
     S.get_or_init(|| StdMutex::new(std::collections::HashMap::new()))
+}
+
+/// A logout/relaunch invalidates active progressive video streams and URLs.
+pub(crate) fn cancel_media_streams() {
+    let mut active = streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, (slot, _)) in active.drain() {
+        let (lock, cv) = &*slot;
+        let mut progress = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        progress.err = Some("account changed during stream".into());
+        cv.notify_all();
+    }
+    crate::media_server::unregister_streams();
+}
+
+fn generic_stream_category_allowed(category: Option<&str>) -> bool {
+    !matches!(category, Some("once" | "once-seen"))
 }
 
 /// Reads a streamed file from `pos` to `end`, waiting for bytes that
@@ -3182,9 +3249,8 @@ impl std::io::Read for WaitReader {
                     return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "the download stalled"));
                 }
             }
-            if g.avail <= self.pos {
-                return match &g.err { Some(e) => Err(std::io::Error::other(e.clone())), None => Ok(0) };
-            }
+            if let Some(e) = &g.err { return Err(std::io::Error::other(e.clone())); }
+            if g.avail <= self.pos { return Ok(0); }
             (g.avail, g.path.clone())
         };
         if self.file.is_none() {
@@ -3226,33 +3292,37 @@ pub async fn stream_file(
     peer_id: String,
     message_id: String,
 ) -> Result<String, String> {
-    let (envelope, saved) = {
+    let (envelope, saved, epoch, data_dir, transport, chat_name) = {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.media_download_suspended { return Err("account switching".into()); }
         let book = s.chats.get(&peer_id).ok_or("unknown peer")?;
         let msg = book.messages.iter().find(|m| m.id == message_id).ok_or("unknown message id")?;
-        match &msg.kind {
+        let (envelope, saved) = match &msg.kind {
             MessageKind::File { cid, key_b64, nonce_b64, name, size, mime, category, chunk, saved_at, .. } => {
+                if !generic_stream_category_allowed(category.as_deref()) { return Err("view once requires its own player".into()); }
                 let key: [u8; 32] = URL_SAFE_NO_PAD.decode(key_b64).map_err(|e| format!("bad key: {e}"))?
                     .try_into().map_err(|_| "bad key length".to_string())?;
                 let nonce: [u8; 12] = URL_SAFE_NO_PAD.decode(nonce_b64).map_err(|e| format!("bad nonce: {e}"))?
                     .try_into().map_err(|_| "bad nonce length".to_string())?;
                 (FileEnvelope { cid: cid.clone(), key, nonce, filename: name.clone(), size: *size, mime: mime.clone(),
-                    category: category.clone(), pack: None, caption: None, view_seconds: None, chunk: *chunk }, saved_at.clone())
+                    category: category.clone(), pack: None, caption: None, transcript: None, view_seconds: None, chunk: *chunk }, saved_at.clone())
             }
             _ => return Err("message is not a file".into()),
-        }
+        };
+        (envelope, saved, s.media_download_epoch, s.data_dir.clone(), s.transport.clone(), book.summary.name.clone())
     };
     if let Some(p) = saved.filter(|p| std::path::Path::new(p).is_file()) {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid)?;
         return crate::media_server::url_for(std::path::Path::new(&p));
     }
-    if envelope.category.as_deref() == Some("once") { return Err("view once requires its own player".into()); }
     let chunk = envelope.chunk.ok_or("this file isn't streamed")?;
     // The CID names the part file below: only a real hash.
     if !aqua_core::valid_cid(&envelope.cid) {
         return Err("this file is not available".into());
     }
     // It came nearby (mesh.rs): open the local copy whole, no streaming.
-    let here = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); crate::mesh::has_blob(&s.data_dir, &envelope.cid) };
+    let here = crate::mesh::has_blob(&data_dir, &envelope.cid);
     if here {
         let r = download_file(state, app, peer_id, message_id).await?;
         return crate::media_server::url_for(std::path::Path::new(&r.saved_path));
@@ -3261,28 +3331,26 @@ pub async fn stream_file(
     let mime = envelope.mime.clone().unwrap_or_else(|| "video/mp4".into());
     // Already streaming: the same URL — unless that download failed (then
     // it goes, and a new one starts below).
+    let stream_key = format!("{epoch}:{}", envelope.cid);
     {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid)?;
         let mut m = streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((slot, url)) = m.get(&envelope.cid) {
+        if let Some((slot, url)) = m.get(&stream_key) {
             let dead = slot.0.lock().map(|g| g.err.is_some()).unwrap_or(true);
             if !dead {
                 return Ok(url.clone());
             }
-            m.remove(&envelope.cid);
+            m.remove(&stream_key);
         }
     }
     // No relay: say so now, before a URL with nothing behind it is handed
     // out (that was a player stuck at 0:00 forever, opened before connecting).
-    let transport = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).transport.clone().ok_or("not connected")? };
-
-    let (data_dir, chat_name) = {
-        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        (s.data_dir.clone(), s.chats.get(&peer_id).map(|b| b.summary.name.clone()).unwrap_or_default())
-    };
+    let transport = transport.ok_or("not connected")?;
     // The chat's own folder, like download_file.
     let base = media_folder(&data_dir, &envelope).join(chat_folder(&chat_name, &peer_id));
     std::fs::create_dir_all(&base).map_err(|e| format!("mkdir: {e}"))?;
-    let part = base.join(format!(".{}.aqpart", &envelope.cid[..16.min(envelope.cid.len())]));
+    let part = base.join(format!(".{}-{}.aqpart", &envelope.cid[..16.min(envelope.cid.len())], crate::state::uuid_like()));
     std::fs::write(&part, b"").map_err(|e| format!("write: {e}"))?;
     let slot: StreamSlot = Arc::new((StdMutex::new(StreamProg { path: part.clone(), avail: 0, done: false, err: None }), std::sync::Condvar::new()));
 
@@ -3313,8 +3381,24 @@ pub async fn stream_file(
             body: Box::new(WaitReader { slot: sl.clone(), file: None, pos: start, end }),
         })
     });
-    let url = crate::media_server::remote_url(&format!("stream:{}", envelope.cid), &ext, f)?;
-    streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(envelope.cid.clone(), (slot.clone(), url.clone()));
+    let url = {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Err(e) = ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        let mut active = streams().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, existing_url)) = active.get(&stream_key) {
+            let _ = std::fs::remove_file(&part);
+            return Ok(existing_url.clone());
+        }
+        let url = match crate::media_server::remote_url(&format!("stream:{stream_key}"), &ext, f) {
+            Ok(url) => url,
+            Err(e) => { let _ = std::fs::remove_file(&part); return Err(e); }
+        };
+        active.insert(stream_key.clone(), (slot.clone(), url.clone()));
+        url
+    };
 
     let app2 = app.clone();
     let (fail_peer, fail_msg) = (peer_id.clone(), message_id.clone());
@@ -3328,8 +3412,12 @@ pub async fn stream_file(
             // First off the list and off the loopback server (its URL answers
             // 404 now), then marked failed: a retry that sees the mark starts a
             // fresh stream that this one can no longer tear down. Its half file goes.
-            if let Ok(mut m) = streams().lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { m.remove(&cid); }
-            crate::media_server::unregister_remote(&format!("stream:{cid}"));
+            if let Ok(mut m) = streams().lock().or_else(|e| Ok::<_, ()>(e.into_inner())) {
+                if m.get(&stream_key).is_some_and(|(current, _)| Arc::ptr_eq(current, &slot)) {
+                    m.remove(&stream_key);
+                    crate::media_server::unregister_remote(&format!("stream:{stream_key}"));
+                }
+            }
             let _ = std::fs::remove_file(&part_f);
             if let Ok(mut g) = lock.lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { g.err = Some(e.clone()); }
             cv.notify_all();
@@ -3365,13 +3453,15 @@ pub async fn stream_file(
             Ok(())
         };
         let r = transport.download_blob_with(&envelope.cid, |bytes| {
+            if lock.lock().map(|g| g.err.is_some()).unwrap_or(true) { return false; }
             hasher.update(bytes);
             buf.extend_from_slice(bytes);
             if let Err(e) = open_ready(&mut buf, &mut i, &mut written, false) { broken = Some(e); return false; }
             true
         }).await;
-        if let Some(e) = broken { fail(e); return; }
-        if let Err(e) = r { fail(format!("download: {e}")); return; }
+        if let Some(e) = broken { drop(out); fail(e); return; }
+        if let Err(e) = r { drop(out); fail(format!("download: {e}")); return; }
+        if lock.lock().map(|g| g.err.is_some()).unwrap_or(true) { drop(out); fail("account changed during stream".into()); return; }
         if let Err(e) = open_ready(&mut buf, &mut i, &mut written, true) { fail(e); return; }
         if i != pieces || written != envelope.size || hex::encode(hasher.finalize()) != envelope.cid {
             fail("the file arrived damaged".into());
@@ -3380,15 +3470,21 @@ pub async fn stream_file(
         if let Err(e) = out.sync_all() { drop(out); fail(format!("sync: {e}")); return; }
         drop(out);
         // Done: give it its real name, like a normal download.
-        let dest = pick_unique_path(&base, &envelope.filename);
-        if let Err(e) = std::fs::rename(&part, &dest) { fail(format!("save: {e}")); return; }
-        let final_path = dest;
+        let st = app2.state::<StdMutex<AppState>>();
+        let final_path = {
+            let mut s = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(e) = ensure_download_owner(&s, epoch, &peer_id, &message_id, &envelope.cid) {
+                fail(e); return;
+            }
+            let dest = pick_unique_path(&base, &envelope.filename);
+            if let Err(e) = std::fs::rename(&part, &dest) { fail(format!("save: {e}")); return; }
+            let _ = set_saved_at_in_state(&mut s, &peer_id, &message_id, &dest.to_string_lossy());
+            dest
+        };
         if let Ok(mut g) = lock.lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { g.path = final_path.clone(); g.done = true; }
         cv.notify_all();
-        let st = app2.state::<StdMutex<AppState>>();
-        let _ = set_saved_at(&st, &peer_id, &message_id, &final_path.to_string_lossy());
         let _ = app2.emit("aqua://chats_updated", ());
-        if let Ok(mut m) = streams().lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { m.remove(&envelope.cid); }
+        if let Ok(mut m) = streams().lock().or_else(|e| Ok::<_, ()>(e.into_inner())) { m.remove(&stream_key); }
     });
     Ok(url)
 }
@@ -3604,7 +3700,7 @@ pub async fn fetch_attachment(
     let envelope = FileEnvelope {
         cid: media.cid.clone(), key, nonce,
         filename: media.name.clone(), size: media.size,
-        mime: media.mime.clone(), category: Some(media.kind.clone()), pack: None, caption: None, view_seconds: None, chunk: None,
+        mime: media.mime.clone(), category: Some(media.kind.clone()), pack: None, caption: None, transcript: None, view_seconds: None, chunk: None,
     };
     let transport = {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4708,7 +4804,7 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
         let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
         let (gid, user, inner) = (v["gid"].as_str().unwrap_or(""), v["user"].as_str().unwrap_or(""), v["body"].as_str().unwrap_or(""));
         if gid.is_empty() || user.is_empty() || inner.is_empty() || inner.len() > 16 * 1024 { return true; }
-        let (chat, time, preview) = {
+        let (chat, time, preview, scope) = {
             let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let me = s.username.clone().unwrap_or_default();
             let Some(g) = s.groups.get(gid).cloned() else { return true };
@@ -4740,11 +4836,11 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                 }
                 Some(preview)
             };
-            (chat, time, preview)
+            (chat, time, preview, notification_scope(&s))
         };
         if let Some(preview) = preview {
-            crate::bgnotify::incoming(app, &chat, &preview);
-            let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: Some(preview), peer_id: chat, text: inner.to_string(), time, is_new_chat: false });
+            crate::bgnotify::incoming(app, &chat, &preview, from, inner, &scope);
+            let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: Some(scope), preview: Some(preview), peer_id: chat, text: inner.to_string(), time, is_new_chat: false });
         } else {
             let _ = app.emit("aqua://own_sent", serde_json::json!({ "peer_id": chat }));
         }
@@ -4811,7 +4907,7 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
             // reconnect): it showed twice in the chat, the thread and Replies.
             if post_id.is_none() && group_repeat(&gid, &author, &inner) { return true; }
             let time = hhmm_now();
-            let (mine, preview) = {
+            let (mine, preview, scope) = {
                 let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 // Only accept messages for groups we know about, from members
                 // who are allowed to post this (in this room).
@@ -4885,20 +4981,21 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                     let gname = s.groups.get(&gid).map(|g| g.title.clone()).unwrap_or_default();
                     if let Some(note) = reply_note(&me, &author, &gname, &inner) {
                         push_replies(&mut s, note, &time);
-                        let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: None,
+                        let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: None, preview: None,
                             peer_id: crate::state::REPLIES_ID.into(), text: format!("@{author}: {}", reply_text(&inner)), time: time.clone(), is_new_chat: false,
                         });
                     }
                 }
-                (mine, (!silent).then(|| format!("@{author}: {preview}")))
+                (mine, (!silent).then(|| format!("@{author}: {preview}")), notification_scope(&s))
             };
             if mine {
                 let _ = app.emit("aqua://chats_updated", ());
                 let _ = app.emit("aqua://own_sent", serde_json::json!({ "peer_id": gid }));
                 return true;
             }
-            if let Some(preview) = &preview { crate::bgnotify::incoming(app, &gid, preview); }
+            if let Some(preview) = &preview { crate::bgnotify::incoming(app, &gid, preview, &author, &inner, &scope); }
             let _ = app.emit("aqua://incoming", IncomingEventPayload {
+                account_scope: Some(scope),
                 preview,
                 peer_id: gid,
                 text: if silent { String::new() } else { inner },
@@ -5034,7 +5131,7 @@ fn route_group_payload(app: &AppHandle, from: &str, text: &str) -> bool {
                         }
                     }
                     let _ = app.emit("aqua://chats_updated", ());
-                    let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: None, peer_id: gid.clone(), text: String::new(), time: hhmm_now(), is_new_chat: false });
+                    let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: None, preview: None, peer_id: gid.clone(), text: String::new(), time: hhmm_now(), is_new_chat: false });
                 }
             }
         }
@@ -5155,7 +5252,7 @@ async fn on_incoming_plaintext(app: &AppHandle, from: String, text: String) {
     }
     if is_control_text(text.trim_start()) { return; }
     let is_new_chat;
-    let preview = {
+    let (preview, scope) = {
         let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         is_new_chat = !s.chats.contains_key(&from);
         if is_new_chat {
@@ -5177,10 +5274,10 @@ async fn on_incoming_plaintext(app: &AppHandle, from: String, text: String) {
         if is_new_chat {
             if let Some(b) = s.chats.get_mut(&from) { b.summary.preview = crate::state::strip_bot_keyboard(&text); }
         }
-        preview
+        (preview, notification_scope(&s))
     };
-    crate::bgnotify::incoming(&app, &from, &preview);
-    let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: Some(preview),
+    crate::bgnotify::incoming(&app, &from, &preview, &from, &text, &scope);
+    let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: Some(scope), preview: Some(preview),
         peer_id: from,
         text: crate::state::strip_bot_keyboard(&text),
         time,
@@ -5504,7 +5601,7 @@ async fn on_incoming_text(app: &AppHandle, addr: &str, text: String) {
                 apply_edit_at(&mut s, &from, &from, old, new, v.get("at").and_then(|x| x.as_i64()), None);
             }
             let _ = app.emit("aqua://chats_updated", ());
-            let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: None,
+            let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: None, preview: None,
                 peer_id: from, text: String::new(), time: hhmm_now(), is_new_chat: false,
             });
         }
@@ -5529,7 +5626,7 @@ async fn on_incoming_text(app: &AppHandle, addr: &str, text: String) {
                 }
             }
             let _ = app.emit("aqua://chats_updated", ());
-            let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: None,
+            let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: None, preview: None,
                 peer_id: from, text: String::new(), time: hhmm_now(), is_new_chat: false,
             });
         }
@@ -5543,7 +5640,7 @@ async fn on_incoming_text(app: &AppHandle, addr: &str, text: String) {
             crate::autodelete::handle_control(&mut s, &from, body, &from);
         }
         let _ = app.emit("aqua://chats_updated", ());
-        let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: None,
+        let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: None, preview: None,
             peer_id: from, text: String::new(), time: hhmm_now(), is_new_chat: false,
         });
         return;
@@ -5560,7 +5657,7 @@ async fn on_incoming_text(app: &AppHandle, addr: &str, text: String) {
     if is_control_text(text.trim_start()) { return; }
     let time = hhmm_now();
     let mut is_new_chat = false;
-    let preview = {
+    let (preview, scope) = {
         let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // No chat with them here (new, or deleted on this device): open
         // one — before, only a session's first message did, and later ones
@@ -5586,12 +5683,12 @@ async fn on_incoming_text(app: &AppHandle, addr: &str, text: String) {
         let preview = push_peer_message(&mut s, &from, text.clone(), &time);
         // An encrypted message: the chat is an encrypted one.
         if let Some(b) = s.chats.get_mut(&from) { b.summary.has_lock = true; }
-        preview
+        (preview, notification_scope(&s))
     };
     // Phones in the background: before, only a session's first message
     // was announced (bgnotify.rs) — the ordinary ones stayed silent.
-    crate::bgnotify::incoming(app, &from, &preview);
-    let _ = app.emit("aqua://incoming", IncomingEventPayload { preview: Some(preview),
+    crate::bgnotify::incoming(app, &from, &preview, &from, &text, &scope);
+    let _ = app.emit("aqua://incoming", IncomingEventPayload { account_scope: Some(scope), preview: Some(preview),
         peer_id: from,
         text,
         time,
@@ -5974,7 +6071,7 @@ pub fn set_tz_offset(app: AppHandle, state: State<'_, StdMutex<AppState>>, minut
 /// zeroed it, and the next chat-list refresh brought every message read in
 /// the open chat back as "unread".
 #[tauri::command]
-pub fn mark_chat_read(app: AppHandle, state: State<'_, StdMutex<AppState>>, peer_id: String) -> Result<(), String> {
+pub fn mark_chat_read(app: AppHandle, state: State<'_, StdMutex<AppState>>, peer_id: String, clear_mentions: Option<bool>) -> Result<(), String> {
     let through = crate::state::msg_secs();
     let (was_unread, t, me) = {
         let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -5982,7 +6079,7 @@ pub fn mark_chat_read(app: AppHandle, state: State<'_, StdMutex<AppState>>, peer
         if let Some(book) = s.chats.get_mut(&peer_id) {
             book.summary.unread = 0;
         }
-        let pings = clear_ping_markers(&mut s, &peer_id, "", through);
+        let pings = clear_mentions.unwrap_or(true) && clear_ping_markers(&mut s, &peer_id, "", through);
         (was || pings, s.transport.clone(), s.username.clone().unwrap_or_default())
     };
     // Read here — read on my other devices too: they kept the counter and
@@ -5993,7 +6090,7 @@ pub fn mark_chat_read(app: AppHandle, state: State<'_, StdMutex<AppState>>, peer
         tauri::async_runtime::spawn_blocking(move || crate::bgnotify::clear_chat(&handle, &peer));
         let _ = app.emit("aqua://chats_updated", ());
         if let Some(t) = t {
-            let payload = format!("{READ_PREFIX}{}", serde_json::json!({ "peer": peer_id, "through": through }));
+            let payload = format!("{READ_PREFIX}{}", serde_json::json!({ "peer": peer_id, "through": through, "clear_mentions": clear_mentions.unwrap_or(true) }));
             tauri::async_runtime::spawn(async move { crate::multidev::to_my_devices(&app, &t, &me, &payload).await; });
         }
     }
@@ -6016,7 +6113,7 @@ pub(crate) fn on_read_elsewhere(app: &AppHandle, body: &str) {
             if !clear_ping_markers(&mut s, peer, thread, through) { return; }
         } else {
             if let Some(book) = s.chats.get_mut(peer) { book.summary.unread = 0; }
-            clear_ping_markers(&mut s, peer, "", through);
+            if value["clear_mentions"].as_bool().unwrap_or(true) { clear_ping_markers(&mut s, peer, "", through); }
         }
     }
     if value["thread"].is_null() {
@@ -6234,6 +6331,11 @@ pub(crate) fn blob_kind(category: Option<&str>, mime: Option<&str>, name: &str) 
 
 /// The words of a group message, whatever wraps them (reply, comment).
 fn reply_text(inner: &str) -> String {
+    // A transcript is optional speech metadata, not a deliberate @mention.
+    // Never put raw file keys, JSON or transcript in Replies notifications.
+    if inner.starts_with(aqua_core::file_transfer::OFFER_PREFIX) {
+        return FileEnvelope::from_message_text(inner).ok().and_then(|e| e.caption).unwrap_or_default();
+    }
     for p in ["[reply:v1]", "[cmt:v1]"] {
         if let Some(j) = inner.strip_prefix(p) {
             let v: serde_json::Value = serde_json::from_str(j).unwrap_or_default();
@@ -6263,12 +6365,14 @@ fn reply_note(me: &str, author: &str, group: &str, inner: &str) -> Option<String
     let text = reply_text(inner);
     let mentioned = || {
         let lower = text.to_lowercase();
+        if me_l.is_empty() { return false; }
         let tag = format!("@{me_l}");
-        lower.match_indices(&tag).any(|(i, _)| !lower[i + tag.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_'))
+        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '@');
+        lower.match_indices(&tag).any(|(i, _)| !lower[..i].ends_with(word) && !lower[i + tag.len()..].starts_with(word))
     };
     let quoted = match quoted {
         Some(q) => q,
-        None if !inner.starts_with('[') && mentioned() => String::new(),
+        None if (!inner.starts_with('[') || inner.starts_with("[reply:v1]") || inner.starts_with("[cmt:v1]")) && mentioned() => String::new(),
         None => return None,
     };
     let where_ = if group.is_empty() { String::new() } else { format!(" · {group}") };
@@ -6280,7 +6384,10 @@ fn reply_note(me: &str, author: &str, group: &str, inner: &str) -> Option<String
     })
 }
 
-fn mention_key(me: &str, author: &str, text: &str) -> Option<String> {
+fn notification_scope(s: &AppState) -> (String,String) {
+    (s.username.clone().unwrap_or_default(), s.data_dir.display().to_string())
+}
+pub(crate) fn mention_key(me: &str, author: &str, text: &str) -> Option<String> {
     if reply_note(me, author, "", text).is_some() {
         return Some(text.strip_prefix(crate::state::COMMENT_PREFIX)
             .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
@@ -6304,6 +6411,38 @@ fn clear_ping_markers(s: &mut AppState, peer: &str, thread: &str, through: i64) 
     }
     if changed { crate::history::mark_dirty(s, peer); }
     changed
+}
+
+fn clear_visible_ping_ids(messages: &mut [ChatMessage], ids: &[String]) -> bool {
+    let ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut changed = false;
+    for m in messages {
+        if ids.contains(m.id.as_str()) {
+            if let Some(meta) = m.meta.as_mut().filter(|m| !m.deleted) {
+                changed |= meta.unread_ping.take().is_some();
+            }
+        }
+    }
+    changed
+}
+
+fn ping_account_matches(current_user: Option<&str>, current_dir: &std::path::Path, account: &str, data_dir: &str) -> bool {
+    current_user == Some(account) && current_dir.to_string_lossy() == data_dir
+}
+
+/// Mark only the locally displayed message IDs, never every ping in a room.
+#[tauri::command]
+pub fn mark_visible_mentions(app: AppHandle, state: State<'_, StdMutex<AppState>>, peer_id: String, ids: Vec<String>, account: String, data_dir: String) {
+    if ids.is_empty() || ids.len() > 128 { return; }
+    let changed = {
+        let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !ping_account_matches(s.username.as_deref(), &s.data_dir, &account, &data_dir) { return; }
+        let Some(book) = s.chats.get_mut(&peer_id) else { return; };
+        let changed = clear_visible_ping_ids(&mut book.messages, &ids);
+        if changed { crate::history::mark_dirty(&mut s, &peer_id); }
+        changed
+    };
+    if changed { let _ = app.emit("aqua://chats_updated", ()); }
 }
 
 const THREAD_READ_PREFIX: &str = "[thread-pings-read:v1]";
@@ -6375,11 +6514,82 @@ fn push_replies(s: &mut AppState, text: String, time: &str) {
 mod replies_tests {
     use super::reply_note;
     #[test]
+    fn circle_transcripts_never_trigger_mentions_or_replies() {
+        let (mut env, _) = aqua_core::file_transfer::encrypt_file_with_category(b"video", "clip.webm", None, Some("circle".into())).unwrap();
+        env.transcript = Some("spoken @anna".into());
+        assert_eq!(super::mention_key("anna", "bob", &env.to_message_text()), None);
+        assert_eq!(super::reply_text(&env.to_message_text()), "");
+        env.caption = Some("actual written @anna".into());
+        assert_eq!(super::reply_text(&env.to_message_text()), "actual written @anna");
+        assert!(super::mention_key("anna", "bob", &env.to_message_text()).is_some());
+    }
+
+    #[test]
     fn unread_pings_include_explicit_replies_without_matching_username_prefixes() {
         assert_eq!(super::mention_key("anna", "bob", "Привет, @anna!"), Some(String::new()));
         assert_eq!(super::mention_key("anna", "bob", "Привет, @annabel!"), None);
         assert_eq!(super::mention_key("anna", "bob", r#"[reply:v1]{"quoted_author":"anna","quoted_text":"a","text":"b"}"#), Some(String::new()));
         assert_eq!(super::mention_key("anna", "bob", r#"[cmt:v1]{"to":"post-1","t":"b","re":{"a":"anna","t":"a"}}"#), Some("post-1".into()));
+    }
+
+    #[test]
+    fn visible_mentions_are_exact_and_account_scoped() {
+        use super::{ChatMessage, MessageKind};
+        let msg = |id: &str, thread: &str, deleted: bool| {
+            let mut meta = crate::state::MsgMeta::default();
+            meta.deleted = deleted;
+            meta.unread_ping = Some(thread.into());
+            ChatMessage { id: id.into(), from: "bob".into(), time: "00:00".into(), at: Some(1), kind: MessageKind::Text { text: "test".into() }, meta: Some(meta) }
+        };
+        let mut messages = vec![msg("top", "", false), msg("bottom", "", false), msg("comment", "thread", false), msg("deleted", "", true)];
+        assert!(super::clear_visible_ping_ids(&mut messages, &["bottom".into(), "deleted".into()]));
+        assert!(messages[0].meta.as_ref().unwrap().unread_ping.is_some());
+        assert!(messages[1].meta.as_ref().unwrap().unread_ping.is_none());
+        assert!(messages[2].meta.as_ref().unwrap().unread_ping.is_some());
+        assert!(messages[3].meta.as_ref().unwrap().unread_ping.is_some());
+        assert!(!super::clear_visible_ping_ids(&mut messages, &["bottom".into()]));
+        assert!(!super::ping_account_matches(Some("bob"), std::path::Path::new("/a"), "alice", "/a"));
+        assert!(!super::ping_account_matches(Some("alice"), std::path::Path::new("/b"), "alice", "/a"));
+        assert_eq!(super::mention_key("anna", "bob", "x@anna"), None);
+        assert_eq!(super::mention_key("anna", "bob", r#"[reply:v1]{"quoted_author":"eve","quoted_text":"@anna","text":"hi"}"#), None);
+        assert_eq!(super::mention_key("anna", "bob", r#"[reply:v1]{"quoted_author":"eve","quoted_text":"old","text":"hi @anna!"}"#), Some(String::new()));
+        assert_eq!(super::mention_key("anna", "bob", r#"[file:v1]{"caption":"@anna","category":"once"}"#), None);
+    }
+
+    #[test]
+    fn progressive_stream_rejects_view_once_and_revokes_old_session() {
+        use super::{generic_stream_category_allowed, cancel_media_streams, streams, StreamSlot, StreamProg, WaitReader};
+        use std::{io::{Read, Write}, sync::{Arc, Mutex as StdMutex}};
+        assert!(!generic_stream_category_allowed(Some("once")));
+        assert!(!generic_stream_category_allowed(Some("once-seen")));
+        assert!(generic_stream_category_allowed(Some("video")));
+        assert!(generic_stream_category_allowed(None));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.aqpart");
+        std::fs::write(&path, b"synthetic video bytes").unwrap();
+        let slot: StreamSlot = Arc::new((StdMutex::new(StreamProg { path, avail: 20, done: false, err: None }), std::sync::Condvar::new()));
+        let provider: crate::media_server::RemoteFn = Arc::new(|_| Ok(crate::media_server::Remote { status: 200, headers: vec![], len: Some(1), body: Box::new(std::io::Cursor::new(vec![1u8])) }));
+        let url = crate::media_server::remote_url("stream:regression:active", "mp4", provider.clone()).unwrap();
+        let completed = crate::media_server::remote_url("stream:regression:completed", "mp4", provider.clone()).unwrap();
+        let unrelated = crate::media_server::remote_url("regression:unrelated", "mp3", provider).unwrap();
+        streams().lock().unwrap().insert("regression:active".into(), (slot.clone(), url.clone()));
+        let get = |u: &str| -> u16 {
+            let (host, path) = u.strip_prefix("http://").unwrap().split_once('/').unwrap();
+            let mut s = std::net::TcpStream::connect(host).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+            write!(s, "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").unwrap();
+            let mut raw = Vec::new(); s.read_to_end(&mut raw).unwrap();
+            String::from_utf8_lossy(&raw).split_whitespace().nth(1).unwrap().parse().unwrap()
+        };
+        assert_eq!(get(&url), 200);
+        assert_eq!(get(&completed), 200);
+        cancel_media_streams();
+        assert_eq!(get(&url), 404);
+        assert_eq!(get(&completed), 404);
+        assert_eq!(get(&unrelated), 200);
+        let mut reader = WaitReader { slot, file: None, pos: 0, end: 10 };
+        assert!(reader.read(&mut [0; 10]).is_err(), "an existing reader must not read buffered bytes after cancellation");
+        crate::media_server::unregister_remote("regression:unrelated");
     }
 
     #[test]

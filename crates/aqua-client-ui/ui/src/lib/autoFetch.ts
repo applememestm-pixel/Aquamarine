@@ -23,7 +23,7 @@ import { groupMap } from "./groups";
 import { mayWriteMe } from "./privacy";
 import { showToast } from "./components/Toast.svelte";
 import { lang } from "./i18n";
-import { pendingAccountKey, pendingEntryKey } from "./downloadQueueKeys";
+import { pendingAccountKey, pendingEntryKey, backgroundQueueDecision } from "./downloadQueueKeys";
 
 const pending = new Map<string, Set<string>>();
 const retries = new Map<string, number>();
@@ -91,17 +91,18 @@ export function wanted(chatId: string, m: ChatMessage): boolean {
 }
 
 async function fetchChat(id: string, account: string) {
-  if (!account || get(activeId) === id || !get(settings).autoDownloadMedia) return;
+  if (backgroundQueueDecision(account, accountKey(), id, get(activeId), get(settings).autoDownloadMedia) !== "run") return false;
   if (!get(chats).some(c => c.id === id) || (id.startsWith("grp_") && !get(groupMap)[id])) {
     throw new Error("metadata pending");
   }
   const messages = await api.getMessages(id, LOOK_BACK);
   let failed = false;
   for (const m of messages) {
-    if (get(activeId) === id || account !== accountKey()) return;
+    if (backgroundQueueDecision(account, accountKey(), id, get(activeId), get(settings).autoDownloadMedia) !== "run") return false;
     if (!wanted(id, m)) continue;
-    if (await api.getChatTtl(id)) return;
-    if (account !== accountKey() || get(activeId) === id || !wanted(id, m)) continue;
+    if (await api.getChatTtl(id)) return true;
+    if (backgroundQueueDecision(account, accountKey(), id, get(activeId), get(settings).autoDownloadMedia) !== "run") return false;
+    if (!wanted(id, m)) continue;
     try { await api.downloadFile(id, m.id); }
     catch (error) {
       if (/no space|disk full|read.only file system|os error (?:28|30|112|19)\b|device not ready|no such device/i.test(String(error))) {
@@ -112,7 +113,9 @@ async function fetchChat(id: string, account: string) {
       failed = true; // Other photos in the album can still succeed.
     }
   }
+  if (backgroundQueueDecision(account, accountKey(), id, get(activeId), get(settings).autoDownloadMedia) !== "run") return false;
   if (failed) throw new Error("incomplete downloads");
+  return true;
 }
 
 function schedule(account: string, id: string, delay: number) {
@@ -123,11 +126,16 @@ function schedule(account: string, id: string, delay: number) {
     queue = queue.then(async () => {
       // A delayed task must never read a different account's same-named chat
       // after an account switch. Leave its persisted queue entry for resume.
-      if (account !== accountKey()) return;
+      if (backgroundQueueDecision(account, accountKey(), id, get(activeId), get(settings).autoDownloadMedia) !== "run") return;
       if (Date.now() < pausedUntil) { schedule(account, id, pausedUntil - Date.now()); return; }
       try {
-        await fetchChat(id, account);
+        const complete = await fetchChat(id, account);
         if (account !== accountKey()) return;
+        if (!complete) {
+          // Foreground owns the open chat. Retain pending until it closes.
+          if (get(activeId) !== id && get(settings).autoDownloadMedia) schedule(account, id, 450);
+          return;
+        }
         retries.delete(taskKey);
         const accountPending = pendingFor(account);
         if (!timers.has(taskKey)) accountPending.delete(id);
@@ -144,10 +152,20 @@ function schedule(account: string, id: string, delay: number) {
 }
 
 export function autoFetchSoon(id: string) {
-  if (!id || (id.startsWith("__") && id !== "__saved__") || get(activeId) === id || !get(settings).autoDownloadMedia) return;
+  if (!id || (id.startsWith("__") && id !== "__saved__") || !get(settings).autoDownloadMedia) return;
   const account = accountKey();
   if (!account) return;
   const accountPending = pendingFor(account);
   if (!accountPending.has(id)) { accountPending.add(id); persist(account); }
-  schedule(account, id, 450);
+  if (get(activeId) !== id) schedule(account, id, 450);
 }
+
+let previousActive = get(activeId);
+activeId.subscribe(id => {
+  const previous = previousActive;
+  previousActive = id;
+  const account = accountKey();
+  if (previous && previous !== id && account && pending.get(account)?.has(previous)) {
+    schedule(account, previous, 450);
+  }
+});

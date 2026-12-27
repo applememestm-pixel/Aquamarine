@@ -14,6 +14,8 @@
 import { writable, get } from "svelte/store";
 import { api, assetUrl } from "./tauri";
 import type { StickerItem } from "./types";
+import { emojiFonts, emojiFontStatus, isEmojiFontPack, validEmojiStyle, loadFullEmojiFont } from "./emojiFonts";
+export { emojiFonts };
 
 export const REACTION_PACK = "eltaller47";
 export const REACTION_PACK_LINK = "https://t.me/addemoji/eltaller47";
@@ -78,16 +80,29 @@ export function parseReaction(r: string): { file: string | null; emoji: string; 
  */
 export interface EmojiPack { name: string; title: string; items: ReactionItem[] }
 export const emojiPacks = writable<EmojiPack[]>([]);
-export const emojiStyle = writable((() => {
-  try { return localStorage.getItem("aqua.emojiStyle") || "system"; }
+const savedEmojiStyle = (() => {
+  try { const style = localStorage.getItem("aqua.emojiStyle") || "system"; return validEmojiStyle(style) ? style : "system"; }
   catch { return "system"; }
-})());
-export const emojiFonts: Record<string, string> = {
-  google: '"Noto Color Emoji"', microsoft: '"Segoe UI Emoji"', apple: '"Apple Color Emoji"'
-};
-emojiStyle.subscribe(style => {
-  try { localStorage.setItem("aqua.emojiStyle", style); } catch { /* private mode */ }
-});
+})();
+export const emojiStyle = writable(isEmojiFontPack(savedEmojiStyle) ? "system" : savedEmojiStyle);
+let committingStyle = 0;
+export async function chooseEmojiStyle(style: string): Promise<boolean> {
+  if (!validEmojiStyle(style)) return false;
+  const run = ++committingStyle;
+  emojiFontStatus.set({ pending: isEmojiFontPack(style) ? style : "", error: "" });
+  try {
+    if (isEmojiFontPack(style)) await loadFullEmojiFont(style);
+    if (run !== committingStyle) return false;
+    emojiStyle.set(style);
+    try { localStorage.setItem("aqua.emojiStyle", style); } catch { /* private mode */ }
+    emojiFontStatus.set({ pending: "", error: "" });
+    return true;
+  } catch {
+    if (run === committingStyle) emojiFontStatus.set({ pending: "", error: style });
+    return false; // old working choice stays active
+  }
+}
+if (isEmojiFontPack(savedEmojiStyle)) void chooseEmojiStyle(savedEmojiStyle);
 let graphemes: Intl.Segmenter | undefined;
 export function emojiRuns(text: string) {
   if (!/[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(text) || !Intl.Segmenter) return [{ text, emoji: false }];

@@ -91,6 +91,7 @@ export interface TelegraphPage {
 }
 
 export interface IncomingPayload {
+  account_scope?: [string,string];
   preview?: string;
   peer_id: string;
   text: string;
@@ -316,7 +317,8 @@ export const api = {
   deleteMessagesLocal: (peerId: string, ids: string[]): Promise<number> => invoke("delete_messages_local", { peerId, ids }),
   messageKeys: (peerId: string, ids: string[]): Promise<{ id: string; key: string; author: string; preview: string; at?: number | null }[]> => invoke("message_keys", { peerId, ids }),
   deleteChat:         (peerId: string): Promise<void> => invoke("delete_chat", { peerId }),
-  markChatRead:       (peerId: string): Promise<void> => invoke("mark_chat_read", { peerId }),
+  markChatRead:       (peerId: string, clearMentions = true): Promise<void> => invoke("mark_chat_read", { peerId, clearMentions }),
+  markVisibleMentions: (peerId: string, ids: string[], account: string, dataDir: string): Promise<void> => invoke("mark_visible_mentions", { peerId, ids, account, dataDir }),
   attachFile:         (peer_id: string, file_path: string, caption?: string): Promise<AttachResult>  => invoke("attach_file", { peerId: peer_id, filePath: file_path, caption: caption || null }),
   /** Re-send a file with a "Forwarded from" header (JSON). */
   forwardFile:        (peer_id: string, file_path: string, header: string | null, category?: string | null): Promise<AttachResult> => invoke("forward_file", { peerId: peer_id, filePath: file_path, header, category: category ?? null }),
@@ -365,7 +367,7 @@ export const api = {
   /** The on-device detector's look at a local picture (src/nsfw.rs); null: not a picture it reads. */
   nsfwCheck:          (path: string): Promise<{ explicit: boolean; level: number } | null> => invoke("nsfw_check", { path }),
   restoreStoryFile:   (media: ArticleMedia, local?: string): Promise<boolean>      => invoke("restore_story_file", { media, local: local ?? null }),
-  prepareBannerVideo: (path: string, square = false): Promise<string>                  => invoke("prepare_banner_video", { path, square }),
+  prepareBannerVideo: (path: string, square = false, cropX?: number, cropY?: number): Promise<string> => invoke("prepare_banner_video", { path, square, cropX, cropY }),
   gpuStatus:          (): Promise<GpuStatus> => invoke("gpu_status"),
   setDmabuf:          (on: boolean): Promise<void> => invoke("set_dmabuf", { on }),
   confirmDmabuf:      (): Promise<void> => invoke("confirm_dmabuf"),
@@ -409,8 +411,8 @@ export const api = {
   appendCircleVideoUploadChunk: (id: string, name: string, offset: number, bytes: number[]): Promise<number> =>
     invoke("append_circle_video_upload_chunk", { id, name, offset, bytes }),
   cancelCircleVideoUpload: (id: string): Promise<void> => invoke("cancel_circle_video_upload", { id }),
-  finishCircleVideoUpload: (peer_id: string, id: string, name: string, mime: string, size: number): Promise<AttachResult> =>
-    invoke("finish_circle_video_upload", { peerId: peer_id, id, name, mime, size }),
+  finishCircleVideoUpload: (peer_id: string, id: string, name: string, mime: string, size: number, transcript?: string | null, account?: string, dataDir?: string): Promise<AttachResult> =>
+    invoke("finish_circle_video_upload", { peerId: peer_id, id, name, mime, size, transcript: transcript ?? null, account: account ?? null, dataDir: dataDir ?? null }),
   sendEditedImage:    (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_edited_image",  { peerId: peer_id, name, mime, bytes }),
 
   // Sticker editor: save a user-created sticker PNG into the local

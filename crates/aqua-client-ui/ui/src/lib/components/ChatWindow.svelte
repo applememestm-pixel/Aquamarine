@@ -1,4 +1,6 @@
 <script lang="ts">
+  import {locked} from "../lock";
+  import {activeTab as mentionActiveTab} from "../stores";
   import Select from "./Select.svelte";
   import { ownAvatar } from "../people";
   import { power } from "../power";
@@ -51,6 +53,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import { icons } from "../icons";
   import { fromEdge } from "../tabSwipe";
+  import { circleOwnsGesture } from "../circleGesture";
   import { activeChat, activeMessages, drafts, activeId, sendCurrent, loadActiveMessages, info, chats, silentChans, selectChat } from "../stores";
   import { meshStatus, meshSyncNow, nearbyVia } from "../mesh";
   import { noShare, setNoShare, startNoShare } from "../noShare";
@@ -76,7 +79,7 @@
   import ChatDetailActions, { type DetailAction } from "./ChatDetailActions.svelte";
   import ProfileMedia from "./ProfileMedia.svelte";
   import SharedMedia from "./SharedMedia.svelte";
-  import { emojiStyle, reactionPack, quickReactions, parseReaction, reactionUrl, loadReactionPack, REACTION_PACK, emojiPacks, reactionSource, loadEmojiPacks } from "../reactionPack";
+  import { emojiFonts, emojiStyle, emojiRuns, reactionPack, quickReactions, parseReaction, reactionUrl, loadReactionPack, REACTION_PACK, emojiPacks, reactionSource, loadEmojiPacks } from "../reactionPack";
   import { editAndSend, editVideoAndSend } from "../panels/photoEditor";
   import { transcribe, sttProgress } from "../stt";
   import { processing, refreshProcessing, translateSelected } from "../paid";
@@ -227,18 +230,21 @@
       const c = m.kind.content;
       const rk = renderKind(c);
       const doc = rk === "file" ? docMedia(c) : null;
+      if (mediaCovered(m)) continue;
       if (rk !== "image" && rk !== "video" && rk !== "gif" && !doc) continue;
       out.push({
-        url: assetUrl(c.saved_at!), kind: rk === "video" || doc === "video" ? "video" : "image", name: c.name,
-        path: c.saved_at, size: c.size ?? undefined, from: m.outgoing ? $t("You") : m.from, time: m.time,
+        url: assetUrl(c.saved_at!), kind: rk === "video" || (rk === "gif" && c.mime?.startsWith("video/")) || doc === "video" ? "video" : "image", name: c.name,
+        path: c.saved_at, messageId: m.id, size: c.size ?? undefined, from: m.outgoing ? $t("You") : m.from, time: m.time,
       });
     }
     return out;
   }
-  function openInGallery(path: string | null) {
+  function openInGallery(path: string | null, messageId: string) {
     const items = chatGallery();
-    const i = Math.max(0, items.findIndex((x) => x.path === path));
-    if (items.length) openGallery(items, i);
+    const i = items.findIndex((x) => x.path === path && x.messageId === messageId);
+    // Never fall back to the first/last image if the exact target is absent
+    // (hidden, view-once, deleted, or missing file).
+    if (i >= 0) openGallery(items, i, undefined, undefined, protectedChat);
   }
   /** Every audio file of the chat as a queue, starting at `path`. */
   function playChatAudio(path: string | null) {
@@ -363,7 +369,7 @@
       try { path = (await api.downloadFile(chat.id, m.id)).saved_path; await loadActiveMessages(); }
       catch (e) { showToast(tr("Could not download: {e}", { e: String(e) })); return; }
     }
-    if (docMedia(c)) openInGallery(path);
+    if (docMedia(c)) openInGallery(path, m.id);
     else api.openSavedFile(path).catch((e) => showToast(String(e)));
   }
 
@@ -1277,11 +1283,11 @@
   }
 
   import { renderPng, copyPng } from "../imageClipboard";
-  async function copyPhoto(path: string) {
+  async function copyPhoto(row: Row) {
     closeMenu();
-    if (protectedChat) return;
+    if (row.kind.type !== "file" || !canExportMedia(row)) return;
     try {
-      const png = renderPng(assetUrl(path), 0);
+      const png = renderPng(assetUrl(row.kind.content.saved_at), 0);
       await copyPng(png);
       showToast(tr("Image copied"));
     } catch { showToast(tr("Could not copy image")); }
@@ -1444,91 +1450,6 @@
     untrack(() => { if (!galleryLoaded && !askingGallery) void galleryLoad(); });
     return () => { galleryRequest++; galleryBusy = false; };
   });
-  // Keep one decoder playing round videos at a time. History can contain
-  // dozens of mounted videos outside the scroll viewport.
-  const visibleCircles = new Set<HTMLVideoElement>();
-  let circleObserver: IntersectionObserver | undefined;
-  let autoCircle: HTMLVideoElement | undefined;
-  let manualCircle: HTMLVideoElement | undefined;
-  let circleAutoplay = false;
-
-  function updateCircleAutoplay() {
-    const visible = autoCircle && visibleCircles.has(autoCircle) ? autoCircle : visibleCircles.values().next().value;
-    const next = circleAutoplay && !manualCircle && !document.hidden
-      ? visible
-      : undefined;
-    if (next === autoCircle) return;
-    autoCircle?.pause();
-    autoCircle = next;
-    if (next?.hasAttribute("src")) void next.play().catch(() => {});
-  }
-
-  const galleryOpen = $derived(!!$viewerGallery);
-  $effect(() => {
-    circleAutoplay = $power.videos && !galleryOpen && !pickedPreviewOpen;
-    updateCircleAutoplay();
-  });
-  $effect(() => {
-    document.addEventListener("visibilitychange", updateCircleAutoplay);
-    return () => {
-      document.removeEventListener("visibilitychange", updateCircleAutoplay);
-      circleObserver?.disconnect();
-    };
-  });
-
-  function observeCircle(video: HTMLVideoElement, url: string) {
-    const source = streamSrc(video, url, () => {
-      if (autoCircle === video || (manualCircle === video && !video.paused)) {
-        void video.play().catch(() => {});
-      }
-    });
-    if (typeof IntersectionObserver !== "function") return source;
-    circleObserver ??= new IntersectionObserver((entries) => {
-      for (const entry of entries) {
-        const target = entry.target as HTMLVideoElement;
-        if (target.isConnected && entry.isIntersecting && entry.intersectionRatio >= 0.5) visibleCircles.add(target);
-        else visibleCircles.delete(target);
-      }
-      updateCircleAutoplay();
-    }, { threshold: 0.5 });
-    circleObserver.observe(video);
-    return {
-      update: source.update,
-      destroy() {
-        source.destroy();
-        circleObserver?.unobserve(video);
-        visibleCircles.delete(video);
-        if (manualCircle === video) {
-          video.pause();
-          manualCircle = undefined;
-        }
-        updateCircleAutoplay();
-      },
-    };
-  }
-
-  function circleTap(v: HTMLVideoElement) {
-    if (v.muted) {
-      const previous = manualCircle;
-      manualCircle = v;
-      if (previous) circleDone(previous);
-      updateCircleAutoplay();
-      v.muted = false; v.loop = false; v.currentTime = 0;
-      v.classList.add("live");
-      void v.play().catch(() => {});
-    } else if (v.paused) {
-      void v.play().catch(() => {});
-    } else {
-      v.pause();
-    }
-  }
-  function circleDone(v: HTMLVideoElement) {
-    v.classList.remove("live");
-    v.muted = true; v.loop = true;
-    v.pause();
-    if (manualCircle === v) manualCircle = undefined;
-    updateCircleAutoplay();
-  }
   let mediaMode = $state<"voice" | "circle">("voice");
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
   let holdFired = false;
@@ -1829,6 +1750,11 @@
         composerEl?.focus();
       }],
       ["aqua:chat-search", () => { if ($activeChat) openSearch(); }],
+      ["aqua:circle-jump", (e: Event) => {
+        const detail = (e as CustomEvent<{ chatId: string; messageId: string }>).detail;
+        if (detail?.chatId !== $activeChat?.id) return;
+        void ensureShown(detail.messageId).then(() => document.querySelector(`[data-msg-id="${CSS.escape(detail.messageId)}"]`)?.scrollIntoView({ block: "nearest" }));
+      }],
       ["aqua:jump-bottom", () => jumpToBottom()],
       ["aqua:call", () => startVoiceCall()],
       ["aqua:toggle-emoji", () => {
@@ -2521,6 +2447,36 @@
     return () => io.disconnect();
   });
 
+  // A ping is consumed only when its own message bubble is visible in the
+  // current room and no modal or lock covers it. Scroll/history can keep
+  // other pings unread, even after the chat's ordinary unread count is zero.
+  $effect(() => {
+    const el=messagesEl, peer=$activeChat?.id, account=$info?.username, dataDir=$info?.data_dir;
+    const pending=shownRows.filter(r=>r.meta?.unread_ping===""&&!r.outgoing&&!r.meta?.deleted).map(r=>r.id);
+    if(!el||!peer||!account||!dataDir||lockedNow||$locked||$mentionActiveTab!=="chats"||!pending.length)return;
+    const sent=new Set<string>();
+    let disposed=false;
+    async function check() {
+      if(!el||!peer||!account||!dataDir||disposed||document.visibilityState!=="visible"||$activeId!==peer||$info?.username!==account||$info?.data_dir!==dataDir||lockedNow||$locked||$mentionActiveTab!=="chats"||thread)return;
+      if(phoneUI&&!document.body.classList.contains("chat-open"))return;
+      const ids=pending.filter(id=>{
+        if(sent.has(id))return false;
+        const row=el.querySelector<HTMLElement>(`[data-id="${CSS.escape(id)}"] .bubble`);
+        if(!row)return false;
+        const r=row.getBoundingClientRect(),root=el.getBoundingClientRect();
+        const top=Math.max(root.top,r.top,0),bottom=Math.min(root.bottom,r.bottom,innerHeight);
+        if(bottom-top<Math.min(30,r.height*.5))return false;
+        const x=Math.max(0,Math.min(innerWidth-1,(r.left+r.right)/2)),y=(top+bottom)/2;
+        return row.contains(document.elementFromPoint(x,y));
+      }).slice(0,128);
+      if(!ids.length)return;
+      ids.forEach(id=>sent.add(id));
+      try{await api.markVisibleMentions(peer,ids,account,dataDir);}catch{ids.forEach(id=>sent.delete(id));}
+    }
+    const timer=setInterval(()=>void check(),350);
+    return()=>{disposed=true;clearInterval(timer);};
+  });
+
   let statPosts = $derived.by<StatPost[]>(() => {
     if (!amChanAdmin || $statsFor !== $activeChat?.id) return [];
     return rows.filter((r) => r.kind.type !== "system" && r.kind.type !== "date_separator").map((r) => {
@@ -2744,7 +2700,7 @@
         const key = row.meta?.post_id ?? old;
         const legacy = comments.filter(comment => comment.to === old || comment.to === key);
         const author = authorOf(row);
-        if (legacy.length) void api.markThreadMentions(source, old).catch(() => {});
+
         await selectChat(group);
         await tick();
         if ($activeId !== group) return;
@@ -2764,10 +2720,25 @@
   }
 
   $effect(() => {
-    if (!thread || thread.kind !== "comments" || !$activeId || !$activeChat?.unread_mentions) return;
-    if (document.visibilityState === "visible" && !lockedNow) {
-      void api.markThreadMentions($activeId, thread.linked?.key ?? reactionKey(thread.root)).catch(() => {});
+    const th=thread, peer=$activeId, account=$info?.username, dataDir=$info?.data_dir;
+    if(!th||!peer||!account||!dataDir||lockedNow||$locked)return;
+    const sent=new Set<string>();let disposed=false;
+    async function check(){
+      if(!th||!peer||!account||!dataDir||disposed||thread!==th||$activeId!==peer||$info?.username!==account||$info?.data_dir!==dataDir||lockedNow||$locked||document.visibilityState!=="visible")return;
+      const byPeer=new Map<string,string[]>();
+      for(const el of document.querySelectorAll<HTMLElement>(".th-list [data-thread-message]")){
+        const id=el.dataset.threadMessage;if(!id||sent.has(id))continue;
+        const r=el.getBoundingClientRect(),root=el.closest(".th-list")!.getBoundingClientRect(),top=Math.max(root.top,r.top,0),bottom=Math.min(root.bottom,r.bottom,innerHeight);
+        if(bottom-top<Math.min(30,r.height*.5))continue;
+        if(!el.contains(document.elementFromPoint((r.left+r.right)/2,(top+bottom)/2)))continue;
+        const source=id.startsWith("source:")?th.linked?.source:peer;if(!source)continue;
+        const list=byPeer.get(source)??[];if(list.length>=128)continue;
+        list.push(id.startsWith("source:")?id.slice(7):id);byPeer.set(source,list);sent.add(id);
+      }
+      for(const [target,ids] of byPeer)try{await api.markVisibleMentions(target,ids,account,dataDir);}catch{for(const id of ids){sent.delete(id);sent.delete("source:"+id);}}
     }
+    const timer=setInterval(()=>void check(),350);
+    return()=>{disposed=true;clearInterval(timer);};
   });
 
   async function sendThread(text: string, re: { a: string; t: string } | null) {
@@ -2883,6 +2854,7 @@
 
   // ---- Auto-delete timer + read receipts of this chat (header ⏱ menu) ----
   let chatTtl = $state(0);
+  let chatTtlKnownFor = $state("");
   let ttlMenu = $state(false);
   // ---- Header: one call button (audio / video), one tools menu ----
   let callMenu = $state(false);
@@ -2957,10 +2929,11 @@
     const id = $activeChat?.id;
     void $chats;
     ttlMenu = false;
+    if (untrack(() => chatTtlKnownFor) !== id) chatTtlKnownFor = "";
     if (!id) { chatTtl = 0; return; }
     const g = $groupMap[id];
-    if (g) { chatTtl = g.settings.ttl ?? 0; return; }
-    api.getChatTtl(id).then((v) => { if ($activeChat?.id === id) chatTtl = v; }).catch(() => { chatTtl = 0; });
+    if (g) { chatTtl = g.settings.ttl ?? 0; chatTtlKnownFor = id; return; }
+    api.getChatTtl(id).then((v) => { if ($activeChat?.id === id) { chatTtl = v; chatTtlKnownFor = id; } }).catch(() => { if ($activeChat?.id === id) chatTtl = 0; });
   });
   /** May I change this chat's timer? (1:1 with a live session; group admins) */
   let ttlEditable = $derived(
@@ -3463,11 +3436,21 @@
     }
     adultShown.add(id);
   }
-  function coverMedia(m: Row, path: string | null | undefined): boolean {
+  function coverMedia(m: Pick<Row, "outgoing" | "from" | "id">, path: string | null | undefined): boolean {
     if (!path || m.outgoing || adultShown.has(m.id) || $sensitiveBlur === "off") return false;
     if ($activeChat?.id === "__saved__") return false;
-    if ($sensitiveBlur === "strangers" && $contacts[whoOf(m)]) return false;
+    if ($sensitiveBlur === "strangers" && $contacts[m.outgoing ? myUsername : isGroup ? m.from : ($activeChat?.id ?? m.from)]) return false;
     return $nsfwOf(path) !== "clean";
+  }
+  function mediaCovered(m: ChatMessage): boolean {
+    if (m.kind.type !== "file") return false;
+    const c = m.kind.content;
+    const kind = renderKind(c);
+    if (kind !== "image" && kind !== "gif" && kind !== "sticker") return false;
+    return coverMedia({ id: m.id, from: m.from, outgoing: m.from === "me" || (!!myUsername && m.from === myUsername) }, c.saved_at);
+  }
+  function canExportMedia(m: ChatMessage): boolean {
+    return !protectedChat && m.kind.type === "file" && !!m.kind.content.saved_at && renderKind(m.kind.content) !== "once" && !mediaCovered(m);
   }
   // Custom (non-Chromium) context menu.
   let menu = $state<{ open: boolean; x: number; y: number; row: Row | null; media?: Row; touch?: boolean }>({ open: false, x: 0, y: 0, row: null });
@@ -3730,7 +3713,7 @@
     if (k.type === "article") return { kind: "text", text: [k.content.title, k.content.body].filter(Boolean).join("\n\n"), author };
     if (k.type === "reply") return { kind: "text", text: k.content.text, author };
     if (k.type === "file") {
-      if (k.content.saved_at) return { kind: "file", path: k.content.saved_at, name: k.content.name, author, category: k.content.category };
+      if (canExportMedia(m) && k.content.saved_at) return { kind: "file", path: k.content.saved_at, name: k.content.name, author, category: k.content.category };
       return null; // not downloaded → can't re-send
     }
     return null;
@@ -4173,7 +4156,7 @@
       setTimeout(() => { node.style.transition = ""; node.classList.remove("swiping"); }, 240);
     };
     const start = (e: TouchEvent) => {
-      if (e.touches.length !== 1 || selecting || !isPhone()) { g = null; return; }
+      if (circleOwnsGesture(e) || e.defaultPrevented || e.touches.length !== 1 || selecting || !isPhone()) { g = null; return; }
       const t = e.touches[0];
       // The screen's side edges belong to the system (Back gesture, Xiaomi's
       // sidebar…): it takes the finger midway, and the chat stayed shifted.
@@ -4185,6 +4168,7 @@
       g = { x0: t.clientX, y0: t.clientY, t0: performance.now(), dir: 0, backSide: 1, dx: 0, rowEl, id: rowEl?.dataset.id ?? null, buzzed: false };
     };
     const move = (e: TouchEvent) => {
+      if (circleOwnsGesture(e)) { drop(); return; }
       if (!g || g.dir === -1) return;
       const t = e.touches[0];
       const dx = t.clientX - g.x0, dy = t.clientY - g.y0;
@@ -4216,7 +4200,8 @@
       if (dir === 1) reset(rowEl, "transform");
       else if (dir === 2) cancelChatBackDrag();
     };
-    const end = () => {
+    const end = (e: TouchEvent) => {
+      if (circleOwnsGesture(e)) { drop(); return; }
       if (!g) return;
       const { dir, dx, rowEl, id, t0, backSide } = g;
       g = null;
@@ -4609,7 +4594,7 @@
   // ---- Save to your collection (Telegram's "Add to stickers / Save GIF") ----
   async function saveToCollection(row: Row, target: "stickers" | "gifs") {
     closeMenu();
-    if (row.kind.type !== "file" || !row.kind.content.saved_at) return;
+    if (row.kind.type !== "file" || !row.kind.content.saved_at || !canExportMedia(row)) return;
     try {
       const n = await api.addMediaFiles(target, target === "stickers" ? "Saved stickers" : null, [row.kind.content.saved_at]);
       showToast(n ? (target === "gifs" ? "Saved to your GIFs" : "Added to “Saved stickers”") : "This file type can't be saved there");
@@ -4645,7 +4630,30 @@
   });
   /** Which pin the bar shows; a tap on it goes to the next one (older). */
   let pinAt = $state(0);
-  $effect(() => { void pinKey; pinAt = 0; });
+  let pinListOpen = $state(false);
+  let pinGesture: {id:number;x:number;y:number;t:number}|null = null;
+  let suppressPinTap = false;
+  $effect(() => { void pinKey; pinAt = 0; pinListOpen = false; });
+  $effect(() => { if (lockedNow || !$activeChat) pinListOpen = false; });
+  $effect(() => { if (pinListOpen) return onBack(() => {pinListOpen=false;}); });
+  function showPinList(el: HTMLDialogElement) { el.showModal(); return {destroy(){if(el.open)el.close();}}; }
+  function pinDown(e: PointerEvent) {
+    if (!e.isPrimary || e.button !== 0) return;
+    suppressPinTap = false;
+    pinGesture = {id:e.pointerId,x:e.clientX,y:e.clientY,t:e.timeStamp};
+    try { (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId); } catch { /* pointer ended */ }
+  }
+  function pinUp(e: PointerEvent) {
+    const g=pinGesture;pinGesture=null;
+    if(!g || g.id!==e.pointerId)return;
+    if(pinnedRows.length>1 && (e.timeStamp-g.t>350 || e.clientY-g.y>26)) {
+      suppressPinTap=true;
+      // Open after the pointer's click has completed; never activate a list
+      // item with the same gesture that triggered the list.
+      const scope = pinKey;
+      setTimeout(()=> {if(scope === pinKey && !lockedNow && pinnedRows.length>1) pinListOpen=true;},0);
+    }
+  }
   let pinned = $derived(pinnedRows.length ? pinnedRows[Math.min(pinAt, pinnedRows.length - 1)] : null);
   let pinnedSet = $derived(new Set(pinnedRows.map((r) => r.id)));
   function pinRow(row: Row) {
@@ -4672,18 +4680,18 @@
     return () => window.removeEventListener("aqua:jump", onJump);
   });
 
-  async function scrollToPinned() {
-    if (!pinned || !messagesEl) return;
-    await ensureShown(pinned.id);
-    const el = messagesEl.querySelector(`[data-id="${pinned.id}"]`);
+  async function scrollToPinned(row: Row | null = pinned, cycle = true) {
+    if (!row || !messagesEl || lockedNow) return;
+    const id = row.id, scope = pinKey;
+    await ensureShown(id);
+    if (scope !== pinKey || lockedNow) return;
+    const el = messagesEl.querySelector(`[data-id="${CSS.escape(id)}"]`);
     el?.scrollIntoView({ behavior: compositedMotionMs(100) ? "smooth" : "instant", block: "center" });
-    // Show which one it was, like Telegram: a short glow on it.
     el?.classList.remove("flash");
     void (el as HTMLElement | null)?.offsetWidth;
     el?.classList.add("flash");
     setTimeout(() => el?.classList.remove("flash"), 1400);
-    // Several pins: the next tap goes to the next (older) one.
-    if (pinnedRows.length > 1) pinAt = (pinAt + 1) % pinnedRows.length;
+    if (cycle && pinnedRows.length > 1) pinAt = (pinnedRows.findIndex(p=>p.id===id) + 1) % pinnedRows.length;
   }
 
   /** One readable line for a message: the pinned bar, quotes, previews.
@@ -4851,7 +4859,7 @@
 
 {#snippet richText(str: string)}
   {#each richParts(str) as part}
-    {#if part.t === "text"}{part.v}{:else if emojiMap[part.key]}<span class="inline-emoji" title={ceFallback(part.key)}><AnimatedMedia emoji src={emojiMap[part.key].url} mime={emojiMap[part.key].mime} alt={ceFallback(part.key)} play="auto" /></span>{:else}{ceFallback(part.key)}{/if}
+    {#if part.t === "text"}{#if $emojiStyle === "system"}{part.v}{:else}{#each emojiRuns(part.v) as run}{#if run.emoji}<span class="styled-emoji"><EmojiArt token={run.text} /></span>{:else}{run.text}{/if}{/each}{/if}{:else if emojiMap[part.key]}<span class="inline-emoji" title={ceFallback(part.key)}><AnimatedMedia emoji src={emojiMap[part.key].url} mime={emojiMap[part.key].mime} alt={ceFallback(part.key)} play="auto" /></span>{:else}{ceFallback(part.key)}{/if}
   {/each}
 {/snippet}
 
@@ -5224,7 +5232,7 @@
             {@const ru = reactionUrl(r.emoji, $reactionPack.items, $emojiStyle)}
             <button class="sb-react" class:on={searchReact === r.emoji} title={parseReaction(r.emoji).emoji}
               onclick={() => { searchReact = searchReact === r.emoji ? "" : r.emoji; searchIdx = Math.max(0, searchHits.length - 1); void tick().then(scrollToHit); }}>
-              {#if ru}<span class="sbr-media"><AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r.emoji).emoji} play="hover" /></span>{:else}{parseReaction(r.emoji).emoji}{/if}
+              {#if ru}<span class="sbr-media"><AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r.emoji).emoji} play="hover" /></span>{:else}<span style:font-family={emojiFonts[$emojiStyle]}>{parseReaction(r.emoji).emoji}</span>{/if}
               <i>{r.n}</i>
             </button>
           {/each}
@@ -5234,9 +5242,9 @@
 
     {#snippet missingPhoto(id: string, cid: string, url: string | null, albumCell: boolean)}
       {#if cid.startsWith("local-")}
-        <div class="missing-photo" class:alb-cell={albumCell}>{$t("Photo unavailable")}</div>
+        <div class="missing-photo" class:alb-cell={albumCell} data-album-id={albumCell ? id : undefined}>{$t("Photo unavailable")}</div>
       {:else}
-        <button class="missing-photo" class:alb-cell={albumCell} disabled={loadingInlineMedia.has(id)} onclick={() => retryPhoto(id, url)}>
+        <button class="missing-photo" class:alb-cell={albumCell} data-album-id={albumCell ? id : undefined} disabled={loadingInlineMedia.has(id)} onclick={() => retryPhoto(id, url)}>
           {@html icons.download}
           <span>{$t(loadingInlineMedia.has(id) ? "Downloading…" : "Download photo")}</span>
         </button>
@@ -5248,7 +5256,7 @@
       {@const photo = pinned.kind.type === "file" && renderKind(pinned.kind.content) === "image" ? pinned.kind.content : null}
       {@const thumb = photo && !coverMedia(pinned, photo.saved_at) ? inlineUrl(photo.saved_at, photo.mime) : null}
       <div class="pin-bar">
-        <button class="pin-main" onclick={scrollToPinned} title={$t("Go to pinned message")}>
+        <button class="pin-main" onpointerdown={pinDown} onpointerup={pinUp} onpointercancel={()=>{pinGesture=null;suppressPinTap=true;}} oncontextmenu={(e)=>{e.preventDefault();if(!pinGesture&&pinnedRows.length>1){suppressPinTap=true;pinListOpen=true;}}} onclick={()=>{if(suppressPinTap){suppressPinTap=false;return;}void scrollToPinned();}} title={$t("Go to pinned message")}>
           {#if thumb && !failedPhotos.has(photoKey(pinned.id, thumb))}
             {@const key = photoKey(pinned.id, thumb)}
             <img class="pin-thumb" src={thumb} alt="" onerror={() => failedPhotos.add(key)} />
@@ -5260,10 +5268,24 @@
             <div class="pin-preview">{pv}</div>
           </div>
         </button>
+        {#if pinnedRows.length > 1}<button class="pin-x pin-all" onclick={()=>{pinListOpen=true;}} aria-label={$t("Pinned messages")} title={$t("Pinned messages")}>≡</button>{/if}
         <button class="pin-x" onclick={() => unpin()} title={$t("Unpin")}>×</button>
       </div>
     {/if}
 
+    {#if pinListOpen && !lockedNow}
+      <dialog class="pin-dialog" use:showPinList data-own-back aria-label={$t("Pinned messages")}
+        oncancel={(e)=>{e.preventDefault();pinListOpen=false;}} onkeydown={(e)=>{if(e.key==="Escape"){e.preventDefault();e.stopImmediatePropagation();pinListOpen=false;}}}>
+        <header><b>{$t("Pinned messages")} · {pinnedRows.length}</b><button class="pin-x" onclick={()=>{pinListOpen=false;}} aria-label={$t("Close")}>×</button></header>
+        <div class="pin-list">
+          {#each pinnedRows as row (row.id)}
+            <button class="pin-list-row" onclick={()=>{pinListOpen=false;void scrollToPinned(row,false);}}>
+              <small>{row.outgoing ? $t("You") : row.from} · {row.time}</small><span>{previewLine(row)}</span>
+            </button>
+          {/each}
+        </div>
+      </dialog>
+    {/if}
     {#if IS_MOBILE}<MiniPlayer inChat />{/if}
 
     {#if dmNoShare || activeGroup?.settings.protected_content}
@@ -5350,7 +5372,7 @@
                       {@const ru = reactionUrl(chip.emoji, $reactionPack.items, $emojiStyle)}
                       {@const src = reactionSource(chip.emoji)}
                       <button class="reaction-chip" class:mine={chip.mine} onclick={() => toggleChipReaction(m, chip.emoji)} oncontextmenu={(e) => reactionInfo(e, chip.emoji)} title={src ? tr("From “{title}” — right-click for the pack", { title: src.title }) : parseReaction(chip.emoji).emoji} in:scaleIn={{ start: 0.3, duration: motionMs(280), easing: backOut }}>
-                        {#if ru}<span class="rc-media"><AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(chip.emoji).emoji} play="auto" /></span>{:else}{parseReaction(chip.emoji).emoji}{/if}{#if chip.count > 1}{#key chip.count}<span class="rc-count" in:scaleIn={{ start: 0.5, duration: motionMs(220), easing: backOut }}>{chip.count}</span>{/key}{/if}
+                        {#if ru}<span class="rc-media"><AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(chip.emoji).emoji} play="auto" /></span>{:else}<span style:font-family={emojiFonts[$emojiStyle]}>{parseReaction(chip.emoji).emoji}</span>{/if}{#if chip.count > 1}{#key chip.count}<span class="rc-count" in:scaleIn={{ start: 0.5, duration: motionMs(220), easing: backOut }}>{chip.count}</span>{/key}{/if}
                       </button>
                     {/each}
 {/snippet}
@@ -5526,12 +5548,12 @@
                         {#if failedPhotos.has(key) || !au}
                           {@render missingPhoto(a.id, ac.cid, au, true)}
                         {:else if coverMedia(a, ac.saved_at)}
-                          <button class="media-img-btn media-18 alb-cell" onclick={() => { if ($nsfwOf(ac.saved_at) !== "pending") revealAdult(a.id, false); }} title={$t("Sensitive content — tap to show")}>
+                          <button class="media-img-btn media-18 alb-cell" data-album-id={a.id} onclick={() => { if ($nsfwOf(ac.saved_at) !== "pending") revealAdult(a.id, false); }} title={$t("Sensitive content — tap to show")}>
                             <img class="media-img" src={au} alt="" onerror={() => failedPhotos.add(key)} />
                             {#if $nsfwOf(ac.saved_at) === "explicit"}<span class="m18"><b>18+</b></span>{/if}
                           </button>
                         {:else}
-                          <button class="media-img-btn alb-cell" data-album-id={a.id} onclick={() => openInGallery(ac.saved_at)} title={$t("Open")}><img class="media-img" src={au} alt={ac.name} onerror={() => failedPhotos.add(key)} /></button>
+                          <button class="media-img-btn alb-cell" data-album-id={a.id} onclick={() => openInGallery(ac.saved_at, a.id)} title={$t("Open")}><img class="media-img" src={au} alt={ac.name} onerror={() => failedPhotos.add(key)} /></button>
                         {/if}
                       {/if}
                     {/each}
@@ -5556,14 +5578,24 @@
                         {#if $nsfwOf(content.saved_at) === "explicit"}<span class="m18"><b>18+</b><small>{$t("Sensitive content — tap to show")}</small></span>{/if}
                       </button>
                     {:else}
-                      {#if rk === "gif" && !$power.gifs && !gifPlaying.has(m.id)}
+                      {#if rk === "gif" && content.mime?.startsWith("video/")}
+                        {#if $power.gifs || gifPlaying.has(m.id)}
+                          <button class="media-img-btn" onclick={() => openInGallery(content.saved_at, m.id)} title={$t("Open")}>
+                            <video class="media-img" use:streamSrc={url} autoplay playsinline muted loop></video>
+                          </button>
+                        {:else}
+                          <button class="media-img-btn gif-still" onclick={() => gifPlaying.add(m.id)} title={$t("Play GIF")}>
+                            <span>GIF ▶</span>
+                          </button>
+                        {/if}
+                      {:else if rk === "gif" && !$power.gifs && !gifPlaying.has(m.id)}
                         <!-- Autoplay off: a still frame until clicked. -->
                         <button class="media-img-btn gif-still" onclick={() => gifPlaying.add(m.id)} title={$t("Play GIF")}>
                           {#await gifStill(url) then still}<img class="media-img" src={still} alt={content.name} onerror={() => failedPhotos.add(key)} />{/await}
                           <span class="gif-badge">GIF ▶</span>
                         </button>
                       {:else}
-                        <button class="media-img-btn" onclick={() => openInGallery(content.saved_at)} title={$t("Open")}>
+                        <button class="media-img-btn" onclick={() => openInGallery(content.saved_at, m.id)} title={$t("Open")}>
                           <img class="media-img" src={url} alt={content.name} onerror={() => failedPhotos.add(key)} />
                         </button>
                       {/if}
@@ -5597,7 +5629,7 @@
                 {:else if rk === "circle"}
                   <div class="circle-wrap">
                     {#if url}
-                      <CircleVideo src={url} observe={observeCircle} onTap={circleTap} onEnded={circleDone} />
+                      <CircleVideo src={url} chatId={$activeChat.id} messageId={m.id} outgoing={m.outgoing && !isChannel} transcript={content.transcript} allowFloat={chatTtlKnownFor === $activeChat.id && chatTtl === 0 && !protectedChat && !activeGroup?.settings.protected_content && !$chatLocks[$activeChat.id]} />
                     {:else}
                       <div class="circle-placeholder"></div>
                     {/if}
@@ -5605,7 +5637,7 @@
                       {m.time}
                       {@render statusTick(m.outgoing, m.id, m)}
                     </span>
-                    {#if url}<div class="circle-tr"><Transcript src={url} id={m.id} compact /></div>{/if}
+                    {#if !url && content.transcript}<div class="circle-tr"><Transcript src={url} id={m.id} shared={content.transcript} compact /></div>{/if}
                   </div>
                 {:else if rk === "voice" || rk === "audio"}
                   <div class="bubble audio-bubble">
@@ -5640,10 +5672,10 @@
                   <div class="bubble media-bubble">
                     {#if streamUrls[m.id]}
                       <!-- Plays while it downloads; kept until the chat changes so the position isn't lost. -->
-                      <MediaPlayer src={streamUrls[m.id]} kind="video" name={content.name} size={content.size} autoplay={streamTapped.includes(m.id)} onExpand={() => content.saved_at && openInGallery(content.saved_at)}
+                      <MediaPlayer src={streamUrls[m.id]} kind="video" name={content.name} size={content.size} autoplay={streamTapped.includes(m.id)} onExpand={() => content.saved_at && openInGallery(content.saved_at, m.id)}
                         onRetry={() => { if ($activeChat) void streamFallback($activeChat.id, m.id); }} />
                     {:else if url}
-                      <MediaPlayer src={url} kind="video" name={content.name} size={content.size} onExpand={() => openInGallery(content.saved_at)} />
+                      <MediaPlayer src={url} kind="video" name={content.name} size={content.size} onExpand={() => openInGallery(content.saved_at, m.id)} />
                     {:else if loadingInlineMedia.has(m.id)}
                       <div class="media-placeholder" role="status" style="aspect-ratio:16/9">{$t("Downloading…")}</div>
                     {:else if content.chunk && !m.outgoing && $activeChat}
@@ -5966,7 +5998,8 @@
     {#if menu.open && menu.row}
       {@const row = menu.row}
       {@const mediaRow = menu.media ?? row}
-      {@const canFwd = !protectedChat && !(row.kind.type === "file" && renderKind(row.kind.content) === "once")}
+      {@const mediaTarget = (!row.album || !!menu.media) && canExportMedia(mediaRow)}
+      {@const canFwd = !protectedChat && membersOf(row).every((m) => m.kind.type !== "file" || canExportMedia(m))}
       {@const canCopy = textOf(row) != null && !protectedChat}
       {@const canDel = row.outgoing || !isGroup || can(activeGroup, myUsername, "delete_messages")}
       {@const mstyle = $settings.msgMenu ?? "auto"}
@@ -5995,7 +6028,7 @@
                 reactionPage = Math.min(reactionPage + 100, reactionUnicode.length);
             }}>
           {#if favEmoji && !reactAll && $activeChat?.id !== "__saved__"}
-            <button class="ctx-emoji fav" onclick={() => reactTo(row, favEmoji)} title={$t("Save to Saved Messages (only you see this mark)")}>{favEmoji}</button>
+            <button class="ctx-emoji fav" onclick={() => reactTo(row, favEmoji)} title={$t("Save to Saved Messages (only you see this mark)")}><EmojiArt token={favEmoji} /></button>
           {/if}
           {#each [...new Set(filterReactions(reactTokens))].filter((r) => r !== favEmoji) as r (r)}
             {@const ru = reactionUrl(r, $reactionPack.items, $emojiStyle)}
@@ -6003,7 +6036,7 @@
               onpointerdown={(e) => startReactionPreview(e, r)} onpointermove={moveReactionPreview}
               onpointerup={stopReactionPreview} onpointercancel={stopReactionPreview} onpointerleave={stopReactionPreview}
               title={`React ${parseReaction(r).emoji}`}>
-              {#if ru}<AnimatedMedia emoji lazy src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="hover" />{:else}{r}{/if}
+              {#if ru}<AnimatedMedia emoji lazy src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="hover" />{:else}<span style:font-family={emojiFonts[$emojiStyle]}>{parseReaction(r).emoji}</span>{/if}
             </button>
           {/each}
           </div>
@@ -6015,7 +6048,7 @@
         {#if reactionPreview}
           {@const media = reactionUrl(reactionPreview.token, $reactionPack.items, $emojiStyle)}
           <div class="reaction-preview" style:left={`${reactionPreview.x}px`} style:top={`${reactionPreview.y}px`} aria-hidden="true">
-            {#if media}<AnimatedMedia src={media.url} mime={media.mime} alt="" play="auto" />{:else}{parseReaction(reactionPreview.token).emoji}{/if}
+            {#if media}<AnimatedMedia src={media.url} mime={media.mime} alt="" play="auto" />{:else}<span style:font-family={emojiFonts[$emojiStyle]}>{parseReaction(reactionPreview.token).emoji}</span>{/if}
           </div>
         {/if}
         {#snippet item(ic: string, label: string, fn: () => void, danger = false)}
@@ -6029,29 +6062,29 @@
         {#if compact && canFwd}{@render item(icons.forward, $t("Forward"), () => forwardRow(row))}{/if}
         {#if compact && canCopy}{@render item(icons.copy, $t("Copy text"), () => copyRow(row))}{/if}
         <!-- My own GIFs and pictures too (it was others' only). -->
-        {#if row.kind.type === "file" && row.kind.content.saved_at && !protectedChat}
-          {@const rk = renderKind(row.kind.content)}
+        {#if mediaTarget && mediaRow.kind.type === "file"}
+          {@const rk = renderKind(mediaRow.kind.content)}
           {#if rk === "sticker"}
-            {@render item(icons.sticker, $t("Add to my stickers"), () => saveToCollection(row, "stickers"))}
-          {:else if rk === "gif" || (rk === "video" && (row.kind.content.size ?? 0) < 25 * 1024 * 1024)}
-            {@render item(icons.download, $t("Save GIF"), () => saveToCollection(row, "gifs"))}
+            {@render item(icons.sticker, $t("Add to my stickers"), () => saveToCollection(mediaRow, "stickers"))}
+          {:else if rk === "gif" || (rk === "video" && (mediaRow.kind.content.size ?? 0) < 25 * 1024 * 1024)}
+            {@render item(icons.download, $t("Save GIF"), () => saveToCollection(mediaRow, "gifs"))}
           {:else if rk === "image"}
-            {@render item(icons.sticker, $t("Add as sticker"), () => saveToCollection(row, "stickers"))}
+            {@render item(icons.sticker, $t("Add as sticker"), () => saveToCollection(mediaRow, "stickers"))}
           {/if}
         {/if}
         {#if textOf(row) != null && /\[ce:[^\]]+\]/.test(textOf(row) ?? "")}
           {@render item(icons.smile, $t("Add these emoji to my collection"), () => saveEmojiFromRow(row))}
         {/if}
-        {#if !protectedChat && mediaRow.kind.type === "file" && mediaRow.kind.content.saved_at && renderKind(mediaRow.kind.content) !== "once"}
+        {#if mediaTarget && mediaRow.kind.type === "file"}
           {@const fc = mediaRow.kind.content}
           {#if renderKind(fc) === "image"}
-            {@render item(icons.copy, $t("Copy image"), () => void copyPhoto(fc.saved_at!))}
+            {@render item(icons.copy, $t("Copy image"), () => void copyPhoto(mediaRow))}
           {/if}
-          {@render item(icons.download, $t("Save as…"), () => { closeMenu(); void saveFileAs(fc.saved_at, fc.name); })}
+          {@render item(icons.download, $t("Save as…"), () => { closeMenu(); if (canExportMedia(mediaRow)) void saveFileAs(fc.saved_at, fc.name); })}
         {/if}
-        {#if DESKTOP_APP && !protectedChat && mediaRow.kind.type === "file" && mediaRow.kind.content.saved_at && renderKind(mediaRow.kind.content) !== "once"}
+        {#if DESKTOP_APP && mediaTarget && mediaRow.kind.type === "file" && mediaRow.kind.content.saved_at}
           {@const bp = mediaRow.kind.content.saved_at}
-          {@render item(icons.bluetooth, $t("Send via Bluetooth"), () => { closeMenu(); btSheet.set([bp]); })}
+          {@render item(icons.bluetooth, $t("Send via Bluetooth"), () => { closeMenu(); if (canExportMedia(mediaRow)) btSheet.set([bp]); })}
         {/if}
         {#if $processing.translation && !protectedChat && textOf(row)}
           {@render item(icons.globe, $t("Translate on server"), () => translateRow(row))}
@@ -7442,6 +7475,7 @@
 
   /* Circle video messages — small round video, no bubble. */
   .circle-wrap {
+    max-width:100%; min-width:0;
     display: inline-flex;
     flex-direction: column;
     align-items: flex-start;
@@ -8485,6 +8519,15 @@
   }
   .pin-ic { width: 16px; height: 16px; color: var(--accent); flex-shrink: 0; }
   .pin-thumb { width: 32px; height: 32px; object-fit: cover; flex-shrink: 0; border-radius: calc(6px * var(--rk, 1)); }
+  .pin-main {touch-action:none;user-select:none;}
+  .pin-dialog {box-sizing:border-box;width:min(540px,95vw);max-height:min(80dvh,660px);padding:0;margin:auto;border:1px solid var(--border);border-radius:calc(18px * var(--rk,1));background:var(--bg-shell);color:var(--fg);}
+  .pin-dialog::backdrop {background:#0009;}
+  .pin-dialog header {display:flex;align-items:center;justify-content:space-between;padding:14px 16px;border-bottom:1px solid var(--border);}
+  .pin-list {max-height:65dvh;overflow:auto;padding:6px;}
+  .pin-list-row {width:100%;display:flex;flex-direction:column;gap:4px;min-height:54px;text-align:left;border:0;border-radius:calc(9px * var(--rk,1));padding:8px 12px;background:transparent;color:var(--fg);font:inherit;border-left:2px solid var(--accent);}
+  .pin-list-row:focus-visible,.pin-list-row:hover {background:var(--bg-hover);}
+  .pin-list-row small {color:var(--accent);}
+  .pin-list-row span {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
   .pin-text { min-width: 0; }
   .pin-title { font-size: 11px; font-weight: 700; color: var(--accent); }
   .pin-preview { font-size: 12.5px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

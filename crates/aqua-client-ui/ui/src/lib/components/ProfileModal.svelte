@@ -54,6 +54,8 @@
   import { privacy, PRIV_ITEMS, allowed, exceptionOf, setException, exceptionCount, contactSet, type PrivKey, type Exception } from "../privacy";
   import { t, tr, tn } from "../i18n";
   import { blocked, setBlocked } from "../ghost";
+  import { recordBannerCrop } from "../bannerCrop";
+  import VideoBannerPosition from "./VideoBannerPosition.svelte";
   import { cropImage } from "./ImageCropper.svelte";
   import type { Activity } from "../types";
   import { openRegistration, registrationDismissed } from "./RegistrationWizard.svelte";
@@ -246,6 +248,21 @@
   }
   const isVideoUrl = isProfileVideo;
 
+  let videoPosition = $state<{path:string;done:(pos:{x:number;y:number}|null)=>void}|null>(null);
+  function positionBanner(path:string): Promise<{x:number;y:number}|null> {
+    return new Promise(resolve=>{videoPosition={path,done:pos=>{videoPosition=null;resolve(pos);}};});
+  }
+  async function preparePositionedBanner(path:string):Promise<string|null>{
+    const pos=await positionBanner(path);
+    if (!pos) return null;
+    try { return await api.prepareBannerVideo(path,false,pos.x,pos.y); }
+    catch(e) {
+      if (!String(e).includes("requires a working ffmpeg encoder")) throw e;
+      // WebView encoder fallback on systems without a command-line ffmpeg.
+      const blob = await recordBannerCrop(assetUrl(path),pos);
+      return api.saveTempFile("banner-positioned.webm",Array.from(new Uint8Array(await blob.arrayBuffer())));
+    }
+  }
   /** Avatar / banner go straight to the server so everyone sees them. */
   async function pickImage(kind: "avatar" | "banner") {
     if (uploading) return;
@@ -259,7 +276,9 @@
       if (!picked) return;
       const path = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
       if (isVideoUrl(path) || /\.gif$/i.test(path)) {
-        await setMyMediaFile(kind, path);
+        const file = kind === "banner" && isVideoUrl(path) ? await preparePositionedBanner(path) : path;
+        if (!file) return;
+        await setMyMediaFile(kind, file);
       } else {
         const raw = Uint8Array.from(await api.readUserImage(path));
         if (isAnimatedWebp(raw)) {
@@ -302,7 +321,9 @@
       const path = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
       let r: { ver: number; path: string };
       if (isVideoUrl(path) || /\.gif$/i.test(path)) {
-        r = await api.setProfileMediaFile(slot, path);
+        const file = type === "banner" && isVideoUrl(path) ? await preparePositionedBanner(path) : path;
+        if (!file) return;
+        r = await api.setProfileMediaFile(slot, file);
       } else {
         const raw = Uint8Array.from(await api.readUserImage(path));
         if (isAnimatedWebp(raw)) {
@@ -1455,6 +1476,10 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if videoPosition}
+  <VideoBannerPosition src={assetUrl(videoPosition.path)} done={videoPosition.done} />
 {/if}
 
 <style>

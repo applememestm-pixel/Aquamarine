@@ -1,0 +1,12 @@
+import assert from "node:assert/strict";
+import { validManualUsername, applyPrivacySelection } from "../src/lib/privacyPicker";
+assert.equal(validManualUsername(" @New.Person "), "new.person");
+for (const value of ["ab","@a@b","a b","@bad!","юзер","a".repeat(33),"@foo/bar","@@foo"]) assert.equal(validManualUsername(value),null);
+assert.equal(validManualUsername("foo_bar"),"foo_bar");
+const rule={who:"everybody",allow:["olduser","same"],deny:["moved","other"]};
+const committed=applyPrivacySelection(rule,"allow",new Set(["olduser","same"]),new Set(["olduser","moved","new"]));
+assert.deepEqual(committed,{who:"everybody",allow:["olduser","moved","new"],deny:["other"]});
+assert.deepEqual(rule,{who:"everybody",allow:["olduser","same"],deny:["moved","other"]});
+const concurrent=applyPrivacySelection({allow:["olduser","later"],deny:["other"]},"allow",new Set(["olduser"]),new Set([]));
+assert.deepEqual(concurrent,{allow:["later"],deny:["other"]});
+console.log("PASS privacy picker: syntax, deny/allow one source of truth, preserve concurrent edits");

@@ -437,6 +437,7 @@ pub fn run() -> Result<()> {
             commands::delete_messages_local,
             commands::delete_chat,
             commands::mark_chat_read,
+            commands::mark_visible_mentions,
             commands::mark_thread_mentions,
             commands::set_tz_offset,
             commands::change_username,

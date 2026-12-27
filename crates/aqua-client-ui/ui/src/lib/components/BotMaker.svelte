@@ -38,19 +38,21 @@
   $effect(() => {
     const bot = $botMakerFor;
     if (!bot) return;
+    let active = true;
     void refreshProcessing(true);
     loading = true;
     on = false; loadFailed = false;
     spec = { about: "", start: empty(tr("Hi! I'm a bot.")), commands: [], keywords: [] };
     hasFallback = false; fallback = empty();
     api.botSpec(bot, "get").then((v) => {
-      if ($botMakerFor !== bot || !v || typeof v !== "object") return;
+      if (!active || $botMakerFor !== bot || !v || typeof v !== "object") return;
       const s = v as Spec;
       const fix = (r?: Reply | null): Reply => ({ text: r?.text ?? "", buttons: (r?.buttons ?? []).map((row) => row.map((b) => ({ text: b.text ?? "", goto: b.goto ?? "", url: b.url ?? "" }))) });
       spec = { about: s.about ?? "", start: fix(s.start), commands: (s.commands ?? []).map((c) => ({ command: c.command, description: c.description ?? "", reply: fix(c.reply) })), keywords: (s.keywords ?? []).map((k) => ({ words: k.words, reply: fix(k.reply) })), scenario: s.scenario ?? null };
       hasFallback = !!s.fallback; fallback = fix(s.fallback);
       on = true;
-    }).catch((e) => { loadFailed = true; showToast(String(e), 6000); }).finally(() => { loading = false; });
+    }).catch((e) => { if (active && $botMakerFor === bot) { loadFailed = true; showToast(String(e), 6000); } }).finally(() => { if (active && $botMakerFor === bot) loading = false; });
+    return () => { active = false; };
   });
   $effect(() => { if ($botMakerFor) return onBack(() => botMakerFor.set(null)); });
 
@@ -84,7 +86,7 @@
 
   async function save() {
     const bot = $botMakerFor;
-    if (!bot || loadFailed) return;
+    if (!bot || loading || saving || loadFailed) return;
     saving = true;
     try {
       await api.botSpec(bot, "put", payload());

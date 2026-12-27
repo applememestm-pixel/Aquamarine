@@ -1,0 +1,16 @@
+Aquamarine's optional locally bundled emoji-font packs.
+
+Google Noto Color Emoji (full font unchanged from distro noto-fonts-emoji 20260924).
+Copyright Google LLC; SIL Open Font License 1.1, included as Noto-OFL.txt.
+Upstream: https://github.com/googlefonts/noto-emoji
+Preview derived by subsetting six emoji glyph sequences and renaming its font family.
+
+Twemoji artwork: Copyright Twitter, Inc. and contributors, Creative Commons Attribution 4.0 International.
+https://github.com/twitter/twemoji
+https://creativecommons.org/licenses/by/4.0/
+Mozilla Twemoji COLR/CPAL font, copyright 2016–2018 Mozilla Foundation; source under Apache License 2.0:
+https://github.com/mozilla/twemoji-colr
+https://github.com/mozilla/twemoji-colr/blob/master/LICENSE.md
+https://www.apache.org/licenses/LICENSE-2.0
+Full font unchanged from the locally installed Firefox Twemoji Mozilla v0.7.0 (font metadata).
+Preview derived by subsetting six emoji glyph sequences and renaming its font family; no endorsement is implied.

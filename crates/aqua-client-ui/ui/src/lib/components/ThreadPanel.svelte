@@ -14,7 +14,7 @@
 </script>
 
 <script lang="ts">
-  import { sideResize } from "../sideResize";
+  import { onBack } from "../back";
   /** A message with everything said about it: replies (groups, chats) or
    *  comments (channel posts) — with answers to answers. */
   import { t, tr } from "../i18n";
@@ -69,40 +69,40 @@
     }
     finally { busy = false; }
   }
-  /** Phones: the comments as a chat of their own (the whole screen). */
-  let full = $state(false);
-  $effect(() => { if (startFull) full = true; });
+  function mountModal(el: HTMLDialogElement) {
+    el.showModal();
+    return {destroy(){if(el.open)el.close();}};
+  }
+  function back() { if(asOpen)asOpen=false;else onClose(); }
+  $effect(()=>onBack(onClose));
+  $effect(()=>{if(asOpen)return onBack(()=>{asOpen=false;});});
 </script>
 
-<!-- Phones: a small panel under the chat's header; "expand" (or a tap on the
-     title) opens it as a chat of its own, the whole screen, the post on top. -->
-<aside class="th" class:phone={IS_MOBILE} class:full use:sideResize={"threadpanel"} data-back aria-label={title}>
+<dialog class="thread-dialog" class:phone={IS_MOBILE} use:mountModal data-own-back aria-label={title}
+  oncancel={(e)=>{e.preventDefault();back();}} onkeydown={(e)=>{if(e.key==="Escape"){e.preventDefault();e.stopImmediatePropagation();back();}}}>
+<aside class="th" class:phone={IS_MOBILE} class:full={IS_MOBILE} aria-label={title}>
   <header class="th-head">
-    <button data-x data-keep-x class="th-x" onclick={() => { if (full) full = false; else onClose(); }} aria-label={$t(IS_MOBILE ? "Back" : "Close")}>{@html IS_MOBILE ? icons.back : CLOSE}</button>
+    <button data-x data-keep-x class="th-x" onclick={back} aria-label={$t(IS_MOBILE ? "Back" : "Close")}>{@html IS_MOBILE ? icons.back : CLOSE}</button>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="th-title" onclick={() => { if (IS_MOBILE) full = true; }}>
+    <div class="th-title">
       <b>{title}{#if IS_MOBILE && items.length}<small>{items.length}</small>{/if}</b>
       {#if IS_MOBILE}<span>{rootAuthor} · {rootText}</span>
       {:else if items.length}<span>{tr("{n} in the thread", { n: items.length })}</span>{/if}
     </div>
-    {#if IS_MOBILE && !full}
-      <button class="th-x th-full" onclick={() => (full = true)} aria-label={$t("Open the comments full screen")} title={$t("Open the comments full screen")}>
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg>
-      </button>
-    {/if}
+
   </header>
-  <div class="th-list" bind:this={listEl}>
-    <!-- The post itself on top, like Telegram's comments. -->
-    {#if !IS_MOBILE || full}<div class="th-root">
+    <!-- Parent remains visible while its replies are being scrolled. -->
+    <div class="th-root">
       <div class="th-name">{rootAuthor}</div>
       <div class="th-text"><Markup src={rootText.slice(0, 2000)} compact /></div>
       <div class="th-time">{rootTime}</div>
       {#if onRootJump}<button class="th-x" type="button" aria-label={$t("Go to channel post")} title={$t("Go to channel post")} onclick={onRootJump}>{@html icons.forward}</button>{/if}
-    </div>{/if}
+    </div>
+  <div class="th-list" bind:this={listEl}>
     {#if !IS_MOBILE || !items.length}<div class="th-sep"><span>{$t(items.length ? "Discussion started" : "No replies yet — start the discussion")}</span></div>{/if}
     {#each items as it (it.id)}
       {@const face = it.as ? it.as.gid : it.author}
-      <div class="th-item" class:out={it.outgoing} style:padding-left="{Math.min(it.depth, 3) * 12}px">
+      <div class="th-item" data-thread-message={it.id} class:out={it.outgoing} style:padding-left="{Math.min(it.depth, 3) * 12}px">
         {#if !it.outgoing}<span class="th-av" style:background-image={$avatars[face] ? `url("${$avatars[face]}")` : undefined}>{$avatars[face] ? "" : (it.as?.title ?? it.author).slice(0, 1).toUpperCase()}</span>{/if}
         <div class="th-bubble">
           {#if !it.outgoing || it.as}<div class="th-name">{it.as?.title ?? it.author}</div>{/if}
@@ -112,7 +112,7 @@
         </div>
         <div class="th-acts">
           {#if canWrite}<button onclick={() => { re = { a: it.as?.title ?? it.author, t: it.text.slice(0, 120) }; input?.focus(); }} title={$t("Reply")} aria-label={$t("Reply")}>{@html icons.reply}</button>{/if}
-          {#if onJump}<button onclick={() => onJump?.(it.id)} title={$t("Show in chat")} aria-label={$t("Show in chat")}>{@html icons.forward}</button>{/if}
+          {#if onJump}<button onclick={() => {onClose();onJump?.(it.id);}} title={$t("Show in chat")} aria-label={$t("Show in chat")}>{@html icons.forward}</button>{/if}
         </div>
       </div>
     {/each}
@@ -150,8 +150,15 @@
     </footer>
   {/if}
 </aside>
+</dialog>
 
 <style>
+  .thread-dialog {position:fixed;inset:0 0 0 auto;width:min(510px,100vw);height:100dvh;max-height:none;max-width:none;margin:0;padding:0;border:0;background:var(--bg-shell);color:var(--fg);overflow:hidden;box-sizing:border-box;}
+  .thread-dialog.phone {width:100vw;}
+  .thread-dialog::backdrop {background:#0007;}
+  .thread-dialog .th {width:100%;box-sizing:border-box;}
+  .thread-dialog .th.phone.full {position:absolute;width:100% !important;}
+  .thread-dialog .phone .th-asmenu {top:auto;bottom:calc(100% + 10px);}
   .th { position: absolute; top: 0; right: 0; bottom: 0; width: min(380px, 100%); z-index: 25; display: flex; flex-direction: column; background: var(--bg-shell); border-left: 1px solid var(--border-strong); box-shadow: -16px 0 40px -22px rgba(0,0,0,0.6); animation: th-in 0.2s cubic-bezier(.2,.9,.3,1); }
   .th.phone {
     position: relative; inset: auto; width: auto !important; max-height: max(120px, min(35dvh, 256px));
@@ -183,7 +190,7 @@
   .phone .th-list > * { flex-shrink: 0; }
   .phone .th-foot { flex-shrink: 0; padding: 4px 8px; border-radius: 0 0 calc(14px * var(--rk, 1)) calc(14px * var(--rk, 1)); }
   .phone .th-asmenu { top: calc(100% + 4px); bottom: auto; max-height: 42dvh; overflow-y: auto; }
-  .th-root { align-self: stretch; padding: 10px 12px 6px; border-radius: calc(16px * var(--rk, 1)); background: var(--bg-bubble-in); border: 1px solid var(--border); }
+  .th-root { flex:none; margin:8px 10px 0; max-height:25dvh; overflow:auto; align-self:stretch; padding: 10px 12px 6px; border-radius: calc(16px * var(--rk, 1)); background: var(--bg-bubble-in); border: 1px solid var(--border); }
   .th-name { font-size: 13.5px; font-weight: 600; color: var(--accent); margin-bottom: 2px; }
   .th-text { font-size: 15px; line-height: 1.4; color: var(--fg); word-wrap: break-word; }
   .th-time { text-align: right; font-size: 11.5px; color: var(--fg-dim); margin-top: 2px; font-variant-numeric: tabular-nums; }

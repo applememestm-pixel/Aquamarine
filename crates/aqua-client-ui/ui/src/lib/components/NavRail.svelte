@@ -1,12 +1,11 @@
 <script lang="ts">
   import { ownAvatar } from "../people";
-  import { avatarColors } from "../avatarDisplay";
   /**
    * Desktop keeps the section rail. Phones use a left drawer for navigation,
    * account switching, saved items, and utility actions.
    */
   import { onMount, tick } from "svelte";
-  import { fade, fly } from "svelte/transition";
+  import { fade, fly, slide } from "svelte/transition";
   import { cubicOut } from "svelte/easing";
   import { compositedMotionMs } from "../motion";
   import ProfileMedia from "./ProfileMedia.svelte";
@@ -18,6 +17,7 @@
   import { openSettings, settingsOpen } from "../panels/settings";
   import { musicOn } from "../music";
   import { onBack } from "../back";
+  import { circleOwnsGesture } from "../circleGesture";
   import { ghostModeActive, toggleGhostMode } from "../presence";
   import { accounts, loadAccounts, switchAccount, accountsFull } from "../accounts";
   import { info } from "../stores";
@@ -45,23 +45,10 @@
   };
 
   let drawerOpen = $state(false);
-  let drawerColors = $state<[string, string]>();
-  let sampledAvatar = "";
-  $effect(() => {
-    const url = $profile.avatar_url || "";
-    if (sampledAvatar !== url) drawerColors = undefined;
-    if (!drawerOpen || $drawerHidden.includes("profile") || !url || sampledAvatar === url) return;
-    let current = true;
-    void avatarColors(url).then((colors) => {
-      if (!current) return;
-      sampledAvatar = url;
-      drawerColors = colors;
-    }).catch(() => {});
-    return () => { current = false; };
-  });
+  let accountsExpanded = $state(false);
   let drawerEl = $state<HTMLElement | null>(null);
   let drawerTrigger: HTMLElement | null = null;
-  let swipe: { x: number; y: number; closing: boolean } | null = null;
+  let swipe: { x: number; y: number; id: number; closing: boolean } | null = null;
   function closeDrawer(restoreFocus = true) {
     if (!drawerOpen) return;
     drawerOpen = false;
@@ -106,6 +93,7 @@
   onMount(() => {
     const open = () => void openDrawer();
     const start = (e: TouchEvent) => {
+      if (circleOwnsGesture(e) || e.defaultPrevented || e.touches.length !== 1) { swipe = null; return; }
       const touch = e.touches[0];
       const target = e.target;
       const blocked = document.body.classList.contains("chat-open") || document.body.classList.contains("settings-open")
@@ -114,13 +102,13 @@
       swipe = phone && e.touches.length === 1 && (drawerOpen ? fromDrawer : !blocked && !(target instanceof Element && target.closest(".chats[data-search], [data-hscroll], .search-tabs, .sh-freq")) && $activeTab === "chats" &&
         (touch.clientX <= 24 || (!document.querySelector(".folder-tab ~ .folder-tab.active") &&
         !(target instanceof Element && target.closest("input, textarea, .folder-tab, [contenteditable], .stories")))))
-        ? { x: touch.clientX, y: touch.clientY, closing: drawerOpen } : null;
+        ? { x: touch.clientX, y: touch.clientY, id: touch.identifier, closing: drawerOpen } : null;
     };
     const end = (e: TouchEvent) => {
       const from = swipe;
       swipe = null;
-      if (!from || from.closing !== drawerOpen) return;
-      const touch = e.changedTouches[0];
+      if (!from || from.closing !== drawerOpen || circleOwnsGesture(e) || e.defaultPrevented || e.touches.length) return;
+      const touch = Array.from(e.changedTouches).find(t => t.identifier === from.id);
       if (!touch) return;
       const travel = (touch.clientX - from.x) * (from.closing ? -1 : 1);
       if (travel < 56 || travel < Math.abs(touch.clientY - from.y) * 1.5) return;
@@ -199,25 +187,37 @@
   <div class="drawer-scrim" role="presentation" onclick={() => closeDrawer()} >
     <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
     <aside bind:this={drawerEl} class="mobile-drawer" data-own-back role="dialog" tabindex="-1" aria-modal="true" aria-label={$t("Navigation menu")} onclick={(e) => e.stopPropagation()} onkeydown={drawerKeys} transition:fly={{ x: -310, opacity: 1, duration: compositedMotionMs(185), easing: cubicOut }}>
-      <div class="drawer-profile" class:without-profile={$drawerHidden.includes("profile")}
-        style:--drawer-a={drawerColors?.[0] ?? $profile.banner_a}
-        style:--drawer-b={drawerColors?.[1] ?? $profile.banner_b}>
+      <div class="drawer-profile" class:without-profile={$drawerHidden.includes("profile")}>
       <div class="drawer-header">
-        <strong>{$t("Navigation menu")}</strong>
         <button onclick={() => { closeDrawer(false); openSettings("drawer"); }} aria-label={$t("Customize sidebar")} title={$t("Customize sidebar")}>{@html icons.settings}</button>
       </div>
-      {#if !$drawerHidden.includes("profile")}<button class="drawer-account" onclick={() => { closeDrawer(false); openProfile(); }}>
-        <span class="drawer-avatar">{#if $ownAvatar}<ProfileMedia url={$ownAvatar} />{:else}{(($profile.display_name && $profile.display_name !== "You") ? $profile.display_name : $info?.username || "?").charAt(0).toUpperCase()}{/if}</span>
-        <span class="drawer-account-copy">
-          <strong>{$profile.display_name && $profile.display_name !== "You" ? $profile.display_name : ($info?.username || $t("Your account"))}</strong>
-          <small>@{$info?.username || ""}</small>
-          {#if $profile.phone}<small class="drawer-phone">{$profile.phone}</small>{/if}
-        </span>
-        <span class="drawer-account-chevron" aria-hidden="true">›</span>
-      </button>{/if}
+      {#if !$drawerHidden.includes("profile")}
+        <div class="drawer-account-row">
+          <button class="drawer-account" type="button" onclick={() => { closeDrawer(false); openProfile(); }} aria-label={$t("Open profile")}>
+            <span class="drawer-avatar">{#if $ownAvatar}<ProfileMedia url={$ownAvatar} />{:else}{(($profile.display_name && $profile.display_name !== "You") ? $profile.display_name : $info?.username || "?").charAt(0).toUpperCase()}{/if}</span>
+            <span class="drawer-account-copy"><b>{($profile.display_name && $profile.display_name !== "You") ? $profile.display_name : ($info?.username || "?")}</b><small>@{$info?.username || "—"}</small></span>
+          </button>
+          {#if !$drawerHidden.includes("accounts") && $accounts.length > 1}
+            <button class="drawer-expand-accounts" type="button" aria-label={$t(accountsExpanded ? "Hide accounts" : "Show accounts")}
+              aria-expanded={accountsExpanded} onclick={() => accountsExpanded = !accountsExpanded}>
+              <span class="drawer-expand-mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5" /></svg></span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+      {#if accountsExpanded && !$drawerHidden.includes("profile") && !$drawerHidden.includes("accounts") && $accounts.length > 1}
+        <div class="drawer-accounts" transition:slide={{ duration: compositedMotionMs(160), easing: cubicOut }}>
+          {#each $accounts as account (account.slot)}
+            <button class:current={account.active} aria-current={account.active ? "true" : undefined} disabled={account.active} onclick={() => chooseAccount(account.slot)}>
+              <span class="drawer-account-dot">{(account.username || "?").charAt(0).toUpperCase()}</span>
+              <span class="drawer-account-name">@{account.username || $t("Account")}</span>
+              {#if account.active}<span class="drawer-account-check" aria-label={$t("Selected")}>✓</span>{/if}
+            </button>
+          {/each}
+          {#if !$drawerHidden.includes("add")}<button class="drawer-account-add" disabled={$accountsFull} onclick={() => chooseAccount("new")}>{@html drawerIcons.add}<span>{$t("Add account")}</span></button>{/if}
+        </div>
+      {/if}
       </div>
-      {#if !$drawerHidden.includes("accounts") && $accounts.length > 1}<div class="drawer-accounts">{#each $accounts.filter((a) => !a.active) as account (account.slot)}<button onclick={() => chooseAccount(account.slot)}><span class="drawer-account-dot">{(account.username || "?").charAt(0).toUpperCase()}</span>{account.username || $t("Switch account")}</button>{/each}</div>{/if}
-      {#if !$drawerHidden.includes("add")}<button class="drawer-item drawer-add-account" disabled={$accountsFull} onclick={() => chooseAccount("new")}>{@html drawerIcons.add}<span>{$t("Add account")}</span></button>{/if}
       <div class="drawer-divider"></div>
       <nav aria-label={$t("Sections")}>{#each drawerItems.filter((item) => !$drawerHidden.some((id) => id === item.id)) as item (item.id)}
         <button class="drawer-item" class:active={$activeTab === item.tab || (item.id === "settings" && $settingsOpen)} onclick={() => { closeDrawer(false); if (item.id === "settings") openSettings(); else if (item.tab) activeTab.set(item.tab); }}>{@html item.svg}<span>{$t(item.label)}</span></button>
@@ -330,24 +330,31 @@
     .drawer-scrim { display: block; position: fixed; inset: 0; z-index: 120; }
     .drawer-scrim::before { content:""; position:absolute; inset:0; pointer-events:none; background: #0007; animation: drawer-dim 145ms ease-out; }
     .mobile-drawer { position: absolute; inset: 0 auto 0 0; width: min(304px, calc(100vw - 56px)); box-sizing: border-box; display: flex; flex-direction: column; padding: calc(var(--sat, env(safe-area-inset-top, 0px)) + 10px) 12px calc(var(--sab, env(safe-area-inset-bottom, 0px)) + 10px) calc(var(--sal, env(safe-area-inset-left, 0px)) + 12px); background: var(--bg-shell); color: var(--fg); font: 400 15px/1.35 var(--font-ui, system-ui); border-right: 1px solid var(--border); box-shadow: 4px 0 14px #0003; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; outline: none; }
-    .drawer-profile {
-      flex: none;
-      padding: 10px 12px 12px;
-      margin: -10px -12px 6px;
-      background: linear-gradient(132deg, color-mix(in srgb, var(--drawer-a) 53%, #101321),
-        color-mix(in srgb, var(--drawer-b) 47%, #101321) 70%, #171a25);
-      color: #fff;
-    }
-    .drawer-profile.without-profile { background: none; color: var(--fg); padding-bottom: 4px; }
-    .drawer-account { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 9px; width: 100%; min-height: 0; font: inherit; border: 0; border-radius: 14px; padding: 10px 8px 8px; text-align: left; color: inherit; background: transparent; }
-    .drawer-avatar { width: 64px; height: 64px; align-self: center; border-radius: 50%; overflow: hidden; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); font-size: 20px; font-weight: 700; flex: none; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 14%, transparent); }
-    .drawer-account-chevron { position: absolute; right: 15px; top: 91px; color: inherit; opacity: .72; font-size: 22px; line-height: 1; }
-    .drawer-account-copy { min-width: 0; display: grid; gap: 3px; padding: 10px 34px 10px 12px; border: 1px solid color-mix(in srgb, currentColor 12%, transparent); border-radius: calc(12px * var(--rk, 1)); background: color-mix(in srgb, var(--bg-input) 70%, transparent); }
-    .drawer-account-copy strong { font-size: 15px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .drawer-account-copy small { color: inherit; opacity: .83; font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .drawer-account-copy .drawer-phone { font-size: 12px; font-variant-numeric: tabular-nums; opacity: .72; }
-    .drawer-accounts { display: grid; gap: 1px; margin: 6px 10px; padding: 4px; background: var(--bg-input); border-radius: 16px; }
-    .drawer-accounts button { display: flex; align-items: center; gap: 9px; min-height: 46px; background: transparent; color: var(--fg); border: 0; text-align: left; padding: 3px 7px; font: inherit; font-size: 13px; }
+    .drawer-profile { flex:none; position:relative; padding:0 0 8px; margin:0 0 2px; }
+    .drawer-profile.without-profile { min-height:40px; padding-bottom:4px; }
+    .drawer-account-row { position:relative; display:flex; width:100%; box-sizing:border-box; min-width:0; padding:8px 37px 8px 4px; min-height:76px; }
+    .drawer-account { display:flex; align-items:center; gap:12px; width:100%; min-width:0; font:inherit; border:0; border-radius:12px; padding:0; text-align:left; color:var(--fg); background:transparent; }
+    .drawer-account:hover { background:var(--bg-hover); }
+    .drawer-account-copy {min-width:0;display:flex;flex-direction:column;gap:3px;}
+    .drawer-account-copy b,.drawer-account-copy small {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+    .drawer-account-copy b {font-weight:650;} .drawer-account-copy small {color:var(--fg-muted);font-size:12px;}
+    .drawer-avatar { flex:none; width:60px; height:60px; border-radius:50%; overflow:hidden; display:grid; place-items:center; background:var(--accent-soft); color:var(--accent); font-size:21px; font-weight:700; }
+    /* A compact visible chevron sits on the avatar's lower-right corner.
+       Its larger transparent hit area keeps the switch usable by touch. */
+    .drawer-expand-accounts { position:absolute; left:32px; bottom:2px; width:40px; height:40px; border:0; border-radius:50%; color:var(--fg); background:transparent; display:grid; place-items:end; padding:2px; }
+    .drawer-expand-mark { width:23px; height:23px; border:2px solid var(--bg-shell); box-sizing:border-box; border-radius:50%; background:var(--accent-soft); color:var(--accent); display:grid; place-items:center; }
+    .drawer-expand-accounts:hover .drawer-expand-mark { background:var(--bg-hover); }
+    .drawer-expand-accounts svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transition:transform 160ms ease; }
+    .drawer-expand-accounts[aria-expanded="true"] svg { transform:rotate(180deg); }
+    /* Accounts expand in the drawer itself, not in a floating nested card. */
+    .drawer-accounts { flex:none; display:grid; gap:1px; margin:2px 0 0; padding:0; overflow:hidden; }
+    .drawer-accounts button { display:flex; align-items:center; gap:9px; min-height:42px; background:transparent; color:var(--fg); border:0; text-align:left; padding:3px 7px; font:inherit; font-size:13px; border-radius:10px; }
+    .drawer-accounts button.current { color:var(--accent); background:var(--accent-soft); }
+    .drawer-accounts button:disabled { opacity:1; }
+    .drawer-account-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .drawer-account-check { margin-inline-start:auto; color:var(--accent); font-weight:800; }
+    .drawer-account-add { color:var(--accent) !important; }
+    .drawer-account-add :global(svg) { width:17px; height:17px; }
     .drawer-account-dot { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: var(--bg-input); font-size: 11px; font-weight: 700; }
     .drawer-divider { height: 1px; flex: none; background: var(--border); margin: 9px 2px; }
     .mobile-drawer nav { display: grid; gap: 1px; }
@@ -360,7 +367,7 @@
     .ghost-state { margin-inline-start: auto; font-size: 12px; font-weight: 650; }
     .ghost-settings { display: grid; place-items: center; padding: 0; }
     .ghost-settings :global(svg) { width: 18px; height: 18px; }
-    .drawer-item:focus-visible, .drawer-account:focus-visible, .drawer-header button:focus-visible {
+    .drawer-item:focus-visible, .drawer-account:focus-visible, .drawer-header button:focus-visible, .drawer-expand-accounts:focus-visible {
       outline: 2px solid currentColor; outline-offset: -2px;
     }
     .drawer-item:disabled { opacity: .5; }
@@ -371,8 +378,8 @@
       :global(html:not(.ps-ui)) .drawer-item :global(svg) { transition: transform 110ms ease-out; }
       :global(html:not(.ps-ui)) .drawer-item:active:not(:disabled) :global(svg) { transform: scale(.9); }
     }
-    .drawer-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 2px 6px 6px; }
-    .drawer-header button { display: grid; place-items: center; width: 44px; height: 44px; border: 0; border-radius: 10px; background: transparent; color: inherit; }
+    .drawer-header { position:absolute; top:0; inset-inline-end:-4px; display:flex; align-items:center; }
+    .drawer-header button { display: grid; place-items: center; width: 40px; height: 40px; margin-inline-start:auto; border: 0; border-radius: 10px; background: transparent; color: var(--fg-muted); }
     .drawer-header button :global(svg) { width: 20px; height: 20px; }
 
     .drawer-page-trigger {

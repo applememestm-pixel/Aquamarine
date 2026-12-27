@@ -48,6 +48,7 @@
   let error = $state<string | null>(null);
   let busy = $state(false);
   let items = $state<Item[]>([]);
+  let total = $derived(Array.isArray(preview?.server?.files) ? preview.server.files.length : items.length);
 
   $effect(() => {
     const s = $packSheet;
@@ -85,7 +86,8 @@
         items = p.local.items.map((i) => ({ key: i.path, src: assetUrl(i.path), mime: i.mime, emoji: i.emoji ?? "", path: i.path }));
       } else if (p.server) {
         const name = p.server.name as string;
-        items = (p.server.files as { file: string; emoji: string; mime: string }[]).map((f) => ({
+        const files = p.server.files as { file: string; emoji: string; mime: string }[];
+        items = (p.kind === "emoji" ? files.slice(0, 3) : files).map((f) => ({
           key: f.file, mime: f.mime, emoji: f.emoji,
           src: api.packFilePath(name, f.file).then((path) => assetUrl(path)),
         }));
@@ -149,7 +151,7 @@
           {#if preview}
             <span class="ps-sub">
               {preview.kind === "emoji" ? $t("Emoji pack") : $t("Sticker pack")}
-              {#if items.length} · {items.length}{/if}
+              {#if total} · {total}{/if}
               {#if preview.ref.startsWith("tg:")} · Telegram{/if}
             </span>
           {/if}
@@ -198,7 +200,7 @@
           <span class="ps-ok">✓ {$t("In your stickers")}</span>
           <button class="ps-btn ghost" onclick={() => { const tl = preview?.local?.title; close(); if (tl && !preview?.ref.startsWith("tg:")) openPackManager(tl); else openSettings("stickers"); }}>{$t("Manage packs")}</button>
         {:else if preview?.server}
-          <button class="ps-btn primary" disabled={busy} onclick={add}>{busy ? "…" : tr("Add {n} stickers", { n: items.length })}</button>
+          <button class="ps-btn primary" disabled={busy} onclick={add}>{busy ? "…" : tr("Add {n} stickers", { n: total })}</button>
         {:else if (preview || error) && $packSheet.path}
           <button class="ps-btn primary" onclick={saveThis}>{$t("Add this sticker")}</button>
         {/if}

@@ -32,7 +32,7 @@ export interface ChatMessage {
   at?: number | null;
   kind: MessageKind;
   /** Local history: deleted by the sender (kept), previous versions. */
-  meta?: { deleted?: boolean; edits?: string[]; post_id?: string; post_legacy_key?: string; edited_at?: number; editor_signatures?: string[]; edit_audit?: { editor: string; at: number; previous: string }[]; room?: string; fwd?: { from?: string; name: string; at?: string; chat?: string }; via?: "bt" | "lan"; as?: { gid: string; title: string; kind?: string; name?: string; ok?: boolean } } | null;
+  meta?: { unread_ping?: string | null; deleted?: boolean; edits?: string[]; post_id?: string; post_legacy_key?: string; edited_at?: number; editor_signatures?: string[]; edit_audit?: { editor: string; at: number; previous: string }[]; room?: string; fwd?: { from?: string; name: string; at?: string; chat?: string }; via?: "bt" | "lan"; as?: { gid: string; title: string; kind?: string; name?: string; ok?: boolean } } | null;
 }
 
 export type MessageKind =
@@ -53,6 +53,8 @@ export type MessageKind =
       pack?: string | null;
       /** Text under the photo / video / file, sent in the same message. */
       caption?: string | null;
+      /** Optional sender-approved local speech recognition from the same E2EE circle offer. */
+      transcript?: string | null;
       /** Sealed in pieces: plays while downloading (stream_file). */
       chunk?: number | null;
     } }

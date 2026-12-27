@@ -10,7 +10,8 @@ import { settings } from "./theme";
 import { playSound, soundFor } from "./sounds";
 import { tr, lang } from "./i18n";
 import { osNotify, appInFront, justResumed } from "./notify";
-import { IS_MOBILE } from "./platform";
+import { isMention } from "./mentionPolicy";
+import { IS_MOBILE, IS_ANDROID } from "./platform";
 import { chatLocks, unlocked } from "./chatLocks";
 import { locked } from "./lock";
 
@@ -21,10 +22,10 @@ function chatIsLocked(id: string): boolean {
 /** Play a short chime + optional desktop notification for an incoming
  *  message, honouring the user's notification settings. */
 export const incomingCard = writable<{peerId:string; title:string; body:string} | null>(null);
-function notifyIncoming(peerId: string, preview: string) {
+function notifyIncoming(peerId: string, preview: string, mentioned = false, scope?: [string,string]) {
   if (justResumed()) return;
   const s = get(settings);
-  if (s.notifySound && (!IS_MOBILE || appInFront())) void playSound(soundFor(peerId));
+  if (!(IS_ANDROID && mentioned) && (s.notifySound || mentioned) && (!IS_MOBILE || appInFront())) void playSound(soundFor(peerId));
   // On mobile, background notifications are delivered by Rust.
   if (IS_MOBILE && !appInFront()) return;
   const c = get(chats).find((x) => x.id === peerId);
@@ -38,9 +39,10 @@ function notifyIncoming(peerId: string, preview: string) {
     : preview.trim() || tr("New message");
   if (appInFront()) {
     if (!hidden && s.notifyDesktop) incomingCard.set({peerId, title, body});
+    if (IS_ANDROID && mentioned) void osNotify(title, body, peerId, true, scope);
     return;
   }
-  void osNotify(title, body, peerId);
+  void osNotify(title, body, peerId, mentioned, scope);
 }
 
 /** Startup info from the backend. */
@@ -207,6 +209,9 @@ export async function bootstrap() {
 
   // Wire live event listeners.
   events.onIncoming(async (p) => {
+    const scope = p.account_scope;
+    const owns = () => !scope || (get(info)?.username===scope[0] && get(info)?.data_dir===scope[1]);
+    if(!owns())return;
     // Refresh chat list + messages for the affected peer — once for a burst
     // (what waited on the relay arrives all at once after reconnecting; a
     // full reload per message kept the app busy for seconds).
@@ -227,10 +232,10 @@ export async function bootstrap() {
     // new message and made a sound (and a banner) of its own.
     // "@me" in a muted chat still pings (Telegram's mentions).
     const me = get(info)?.username;
-    const mentioned = !!me && new RegExp(`(^|[^\\w@])@${me.replace(/[.]/g, "\\.")}(?![\\w.])`, "i").test(p.text);
+    const mentioned = !p.peer_id.startsWith("__") && isMention(me ?? "", p.text);
     const reading = isActive && chatOnScreen() && !chatIsLocked(p.peer_id);
-    if (p.preview !== undefined && !reading && (mentioned || !prefs.isMuted(p.peer_id)) && mayWriteMe(p.peer_id)) {
-      notifyIncoming(p.peer_id, p.preview);
+    if (owns() && p.preview !== undefined && !reading && (mentioned || !prefs.isMuted(p.peer_id)) && mayWriteMe(p.peer_id)) {
+      notifyIncoming(p.peer_id, p.preview, mentioned, scope);
     }
     // Refresh info (opk count, etc.)
     refreshInfoSoon();
@@ -453,7 +458,7 @@ function readActive() {
   const c = get(chats).find((x) => x.id === id);
   if (!c || !c.unread) return;
   chats.update((cs) => cs.map((x) => (x.id === id ? { ...x, unread: 0 } : x)));
-  void api.markChatRead(id).catch(() => {});
+  void api.markChatRead(id,false).catch(() => {});
 }
 chats.subscribe(() => queueMicrotask(readActive));
 activeTab.subscribe(() => queueMicrotask(readActive));

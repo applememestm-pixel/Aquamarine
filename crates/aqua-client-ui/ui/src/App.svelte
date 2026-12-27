@@ -53,6 +53,7 @@
   import { articleState } from "./lib/panels/articleComposer";
   import ArticleReader from "./lib/components/ArticleReader.svelte";
   import CircleRecorder from "./lib/components/CircleRecorder.svelte";
+  import FloatingCircle from "./lib/components/FloatingCircle.svelte";
   import PackSheet from "./lib/components/PackSheet.svelte";
   import MiniApp from "./lib/components/MiniApp.svelte";
   import PlannerComposer from "./lib/components/PlannerComposer.svelte";
@@ -392,6 +393,7 @@
 <Lazy when={!!$articleState} load={() => import("./lib/components/ArticleComposer.svelte")} />
 <ArticleReader />
 <CircleRecorder />
+<FloatingCircle />
 <PackManager />
 <Lazy when={!!($stickerEditorState || $stickerQueue)} load={() => import("./lib/components/StickerEditor.svelte")} />
 <RegistrationWizard />

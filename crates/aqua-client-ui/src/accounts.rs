@@ -183,7 +183,15 @@ fn switch_at(base: &Path, slot: String, store: &str) -> Result<Switched, String>
 #[tauri::command]
 pub fn account_switch(app: AppHandle, slot: String, store: String) -> Result<Switched, String> {
     let base = base_of(&app)?;
-    switch_at(&base, slot, &store)
+    let st = app.state::<std::sync::Mutex<crate::state::AppState>>();
+    let mut state = st.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let result = switch_at(&base, slot, &store)?;
+    // The old process may remain alive briefly before relaunch. No new
+    // download or stale result may commit after the active account changes.
+    state.media_download_epoch = state.media_download_epoch.wrapping_add(1);
+    state.media_download_suspended = true;
+    crate::commands::cancel_media_streams();
+    Ok(result)
 }
 
 /// At start, before the UI reads its storage: the webview's localStorage

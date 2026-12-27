@@ -1,6 +1,7 @@
 import { writable, derived } from "svelte/store";
 import { api, type AccountSlot } from "./tauri";
 import { tr } from "./i18n";
+import { stopCircle } from "./circleSession";
 
 /**
  * Several accounts on one device (Rust: accounts.rs). Each one has its own
@@ -34,6 +35,7 @@ export async function switchAccount(slot: string): Promise<void> {
   try { if (localStorage.getItem(OWNER) === null) localStorage.setItem(OWNER, (await api.accountsList()).find((a) => a.active)?.slot ?? ""); } catch { /* storage blocked */ }
   try { await api.accountSwitch(slot, snapshot()); }
   catch (e) { throw String(e).includes("max-accounts") ? tr("At most {n} accounts in one app. Log out of one to add another.", { n: MAX_ACCOUNTS }) : e; }
+  stopCircle();
   // The app closes and opens again in that account (where a platform can't
   // reopen itself, the next start does).
   await api.appRelaunch();

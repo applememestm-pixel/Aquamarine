@@ -247,6 +247,8 @@ pub enum MessageKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         caption: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        transcript: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         view_seconds: Option<u8>,
         /// Sealed in pieces of this size (FileEnvelope.chunk): plays while
         /// downloading (`stream_file`).
@@ -339,6 +341,8 @@ pub struct InitInfo {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct IncomingEventPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_scope: Option<(String,String)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     pub peer_id: String,
@@ -918,6 +922,9 @@ pub struct AppState {
     pub email: Option<String>,
     pub server_url: Option<String>,
     pub transport: Option<Arc<Transport>>,
+    /// Invalidate native download commits on logout or impending account relaunch.
+    pub media_download_epoch: u64,
+    pub media_download_suspended: bool,
     /// One live `Session` per peer.
     pub sessions: HashMap<String, Session>,
     /// The session a new one replaced (both sides opened one at the same
@@ -1102,6 +1109,8 @@ impl AppState {
             email,
             server_url: saved_url,
             transport: None,
+            media_download_epoch: 0,
+            media_download_suspended: false,
             sessions,
             prev_sessions,
             chats,
@@ -1149,6 +1158,7 @@ impl AppState {
         if let Some(u) = self.username.clone() {
             save_last_account(&self.data_dir, &u);
         }
+        self.media_download_epoch = self.media_download_epoch.wrapping_add(1);
         self.registered = false;
         self.username = None;
         self.email = None;
@@ -1402,6 +1412,22 @@ mod keyring {
 const KEYRING_SERVICE: &str = "app.aquamarine.desktop";
 const KEYRING_USER:    &str = "vault-master-key";
 
+// Unit fixtures must never share the real desktop credential-store entry.
+// Production still uses the OS keystore/keyring exactly as before.
+#[cfg(test)]
+fn load_or_create_master_key(dir: &std::path::Path) -> Result<MasterKey> {
+    let path = dir.join("master.key");
+    if path.exists() {
+        let bytes: [u8; aqua_client_core::MASTER_KEY_LEN] = std::fs::read(&path)?.try_into()
+            .map_err(|_| anyhow!("fixture master key has unexpected length"))?;
+        return Ok(MasterKey::from_bytes(bytes));
+    }
+    let key = MasterKey::generate();
+    std::fs::write(&path, key.0)?;
+    Ok(key)
+}
+
+#[cfg(not(test))]
 fn load_or_create_master_key(dir: &std::path::Path) -> Result<MasterKey> {
     #[cfg(target_os = "android")]
     let key = crate::vault_key::resolve_once(dir, &|k| key_opens(dir, k)).map(MasterKey::from_bytes);
@@ -1827,6 +1853,7 @@ pub fn classify_kind(text: &str) -> MessageKind {
             pack: env.pack,
             saved_at: None,
             caption: env.caption,
+            transcript: env.transcript,
             view_seconds: env.view_seconds,
             chunk: env.chunk,
         },

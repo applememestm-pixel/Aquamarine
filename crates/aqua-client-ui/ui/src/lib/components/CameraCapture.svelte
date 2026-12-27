@@ -1,7 +1,8 @@
 <script module lang="ts">
   import { writable } from "svelte/store";
   import { resolveCapturePaths } from "../captureSeries";
-  interface Ask { series?: string[]; limit?: number; resolve: (path: string | null) => void; gallery: boolean }
+  import type { CollageCount } from "../storyCollage";
+  interface Ask { storyLayout?: { count: CollageCount | null }; series?: string[]; limit?: number; resolve: (path: string | null) => void; gallery: boolean }
   const pending = writable<Ask | null>(null);
   /**
    * The camera in the app (Telegram / AyuGram): tap the shutter for a
@@ -13,6 +14,12 @@
     const series: string[] = [];
     const result = await new Promise<string | null>((resolve) => pending.set({resolve, gallery, series, limit}));
     return resolveCapturePaths(result, series);
+  }
+  export async function captureStorySession(): Promise<{paths: string[]; collageCount: CollageCount | null}> {
+    const series: string[] = [];
+    const storyLayout: {count: CollageCount | null} = {count:null};
+    const result = await new Promise<string | null>((resolve) => pending.set({resolve, gallery:true, series, limit:10, storyLayout}));
+    return {paths:resolveCapturePaths(result, series), collageCount:storyLayout.count};
   }
   export function openCamera(opts: { gallery?: boolean } = {}): Promise<string | null> {
     return new Promise((resolve) => pending.set({ resolve, gallery: !!opts.gallery }));
@@ -36,6 +43,13 @@
   let secs = $state(0);
   let busy = $state(false);
   let sequence = $state(false);
+  let storyCount = $state<CollageCount | null>(null);
+  function setStoryLayout(count: CollageCount | null) {
+    const session = $pending;
+    if (!session?.storyLayout || taken || busy || recording) return;
+    storyCount = count; session.storyLayout.count = count;
+    session.limit = count ?? 10; sequence = count !== null;
+  }
   let taken = $state(0);
   let flash = $state(false);
   let recorder: MediaRecorder | null = null;
@@ -184,7 +198,7 @@
     stop();
     busy = false;
     secs = 0;
-    taken = 0; sequence = false;
+    taken = 0; sequence = false; storyCount = null;
     pending.set(null);
     a?.resolve(path);
   }
@@ -375,7 +389,15 @@
       </button>
       {#if recording}<span class="rec"><i></i>{fmt(secs)}</span>{/if}
       <span class="right">
-      {#if $pending.series && ($pending.limit ?? 0) > 1 && !recording}
+      {#if $pending.storyLayout && !taken && !recording}
+        <span class="story-layout" role="group" aria-label={$t("Story layout")}>
+          <button class:on={storyCount === null} aria-pressed={storyCount === null} disabled={busy} onclick={() => setStoryLayout(null)}>{$t("Separate")}</button>
+          {#each [2, 3, 4] as count}
+            <button class:on={storyCount === count} aria-pressed={storyCount === count} disabled={busy} aria-label={`${$t("Collage")} ${count}`} onclick={() => setStoryLayout(count as CollageCount)}>{count}</button>
+          {/each}
+        </span>
+      {/if}
+      {#if $pending.series && ($pending.limit ?? 0) > 1 && !recording && (!storyCount || taken > 0)}
         <button class="series" disabled={busy} aria-pressed={sequence} onclick={() => {
           if (taken) finish($pending?.series?.[0] ?? null); else sequence = !sequence;
         }}>{taken ? $t("Done") + " · " + taken : navigator.language.startsWith("ru") ? "Серия" : "Multi-shot"}</button>
@@ -471,7 +493,10 @@
   .ic { width: 42px; height: 42px; border-radius: 50%; border: none; display: grid; place-items: center; color: #fff; background: rgba(0,0,0,.35); cursor: pointer; }
   .ic:disabled { opacity: .35; }
   .ic.on { background: #fff; color: #000; }
-  .right { display: flex; gap: 10px; }
+  .right { display: flex; gap: 6px; align-items:center; }
+  .story-layout { display:flex; gap:3px; padding:3px; border-radius:18px; background:rgba(0,0,0,.5); }
+  .story-layout button { border:0; border-radius:14px; color:#fff; background:transparent; font:inherit; font-size:12px; padding:7px 8px; }
+  .story-layout button.on { background:#fff; color:#222; }
   .pip { position: absolute; z-index: 2; width: 32%; aspect-ratio: 3 / 4; border-radius: calc(16px * var(--rk, 1)); overflow: hidden; border: 2px solid rgba(255,255,255,.9);
     box-shadow: 0 10px 30px -10px rgba(0,0,0,.7); touch-action: none; cursor: grab; animation: pip-in .25s cubic-bezier(.2,1.1,.3,1); }
   .pip video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }

@@ -266,6 +266,7 @@
   .nc-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: nc-rot .7s linear infinite; }
   @keyframes nc-rot { to { transform: rotate(360deg); } }
   @media (max-width: 720px) {
+    .nc-veil { background: transparent; }
     .nc { left: 0; top: 0; transform: none; width: 100vw; height: 100%; border-radius: 0; border: none; padding-top: var(--sat, env(safe-area-inset-top, 0px)); animation: nc-up .26s cubic-bezier(.22,1,.36,1); }
     @keyframes nc-up { from { transform: translateY(24px); opacity: 0; } }
   }

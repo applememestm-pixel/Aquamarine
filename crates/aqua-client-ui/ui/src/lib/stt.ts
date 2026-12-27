@@ -98,6 +98,20 @@ function remember(id: string, text: string) {
   } catch { /* full or blocked: just not kept */ }
 }
 
+/** A circle explicitly approved in the review UI: only the already installed
+ *  model, no download, no server fallback and no transcript cache. */
+export async function transcribeCircleLocal(blob: Blob, stillOwned: () => boolean): Promise<string | null> {
+  const { sttModel: model, sttLanguage } = get(settings);
+  if (model === "server" || !stillOwned()) return null;
+  const status = await api.sttStatus(model);
+  if (!status.supported || !status.ready || !stillOwned()) return null;
+  const pcm = await decode16k(await blob.arrayBuffer(), 60.5);
+  if (!stillOwned()) return null;
+  const language = sttLanguage ?? defaultSpeechLanguage(get(lang));
+  const text = await api.sttTranscribe(pcm, language === "auto" ? null : language, model);
+  return stillOwned() ? Array.from(text.trim()).slice(0, 4096).join("") || null : null;
+}
+
 /** Text of a recording (a URL the WebView can fetch, or the bytes). `id`
  *  keys the local cache (a message id); null for a draft. Null when the
  *  person declined the model download. */

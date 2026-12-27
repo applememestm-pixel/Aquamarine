@@ -3,9 +3,14 @@
   import { t, tr } from "../i18n";
   import { showToast } from "./Toast.svelte";
   import { onMount } from "svelte";
-  import { chats, activeTab, selectChat } from "../stores";
+  import { chats, activeTab, selectChat, info } from "../stores";
   import { api, assetUrl } from "../tauri";
-  import { displayName } from "../contacts";
+  import { displayName, contacts } from "../contacts";
+  import { noShare } from "../noShare";
+  import { groupMap } from "../groups";
+  import { chatLocks } from "../chatLocks";
+  import { sensitiveBlur, nsfwOf } from "../nsfw";
+  import { regularIndexedMedia, authoredByAccount, indexNeedsImageVerdict, indexedMediaVisible } from "../mediaIndexPolicy";
   import { icons } from "../icons";
   import MediaPlayer from "./MediaPlayer.svelte";
   import { openLightbox, openGallery, type GalleryItem } from "./Lightbox.svelte";
@@ -34,6 +39,7 @@
     category: string | null;
     saved_at: string | null;
     from_me: boolean;
+    author: string;
     cid: string;
     /** How many times this very file was sent (same blob). */
     count: number;
@@ -45,16 +51,41 @@
 
   let entries = $state<FileEntry[]>([]);
   let loading = $state(true);
+  let owner = $state("");
+  let scanId = 0;
+  const accountKey = () => $info?.registered && $info.username ? JSON.stringify([$info.server_url, $info.username, $info.data_dir]) : "";
+  function scopeAllowed(peer: string): boolean {
+    if ($noShare.has(peer) || $chatLocks[peer]) return false;
+    const group = $groupMap[peer];
+    if (peer.startsWith("grp_") && (!group || group.settings.protected_content || group.settings.ttl)) return false;
+    return true;
+  }
+  function visible(e: FileEntry): boolean {
+    const needs = indexNeedsImageVerdict(e, e.from_me, e.peer_id === "__saved__", !!$contacts[e.author], $sensitiveBlur);
+    return indexedMediaVisible(e.category, !!owner && owner === accountKey() && scopeAllowed(e.peer_id), needs, !needs ? "clean" : e.saved_at ? $nsfwOf(e.saved_at) : "pending");
+  }
 
   async function refresh() {
+    const run = ++scanId;
+    const key = accountKey();
+    const username = $info?.username ?? "";
+    owner = key;
+    entries = [];
+    if (!key) { loading = false; return; }
     loading = true;
     const out: FileEntry[] = [];
     for (const chat of $chats) {
+      if (run !== scanId || key !== accountKey()) return;
+      if (!scopeAllowed(chat.id)) continue;
       try {
+        if (await api.getChatTtl(chat.id) !== 0) continue;
+        if (run !== scanId || key !== accountKey() || !scopeAllowed(chat.id)) continue;
         const msgs: ChatMessage[] = await api.getMessages(chat.id);
+        if (run !== scanId || key !== accountKey()) return;
         for (const m of msgs) {
           if (m.kind.type !== "file") continue;
           const c = m.kind.content;
+          if (!regularIndexedMedia(c.category, !!m.meta?.deleted)) continue;
           out.push({
             peer_id:    chat.id,
             peer_name:  displayName(chat.id, chat.name),
@@ -65,27 +96,33 @@
             mime:       c.mime,
             category:   c.category,
             saved_at:   c.saved_at,
-            from_me:    m.from === "me",
+            from_me:    authoredByAccount(m.from, username),
+            author:     chat.id.startsWith("grp_") ? m.from : chat.id,
             cid:        c.cid,
             count:      1,
           });
         }
       } catch (e) { console.warn("list files for", chat.id, e); }
     }
-    // Newest first; the same file (same blob — a sticker sent five times,
-    // a forwarded photo) is listed once.
-    out.sort((a, b) => (a.time < b.time ? 1 : -1));
+    if (run !== scanId || key !== accountKey()) return;
+    entries = out.sort((a, b) => (a.time < b.time ? 1 : -1));
+    loading = false;
+  }
+
+  // Deduplicate *after* applying privacy and verdicts. Never borrow a saved
+  // path from an excluded chat or reassign its source to another message.
+  function visibleUnique(items: FileEntry[]): FileEntry[] {
     const seen = new Map<string, FileEntry>();
-    const uniq: FileEntry[] = [];
-    for (const e of out) {
+    for (const e of items) {
+      if (!visible(e) || !matchTab(e)) continue;
       const k = e.cid || `${e.name}:${e.size}`;
       const first = seen.get(k);
-      if (first) { first.count++; if (!first.saved_at && e.saved_at) first.saved_at = e.saved_at; continue; }
-      seen.set(k, e);
-      uniq.push(e);
+      if (first) {
+        const count = first.count + 1;
+        seen.set(k, { ...(first.saved_at ? first : e), count });
+      } else seen.set(k, { ...e, count: 1 });
     }
-    entries = uniq;
-    loading = false;
+    return [...seen.values()];
   }
 
   function matchTab(e: FileEntry): boolean {
@@ -99,7 +136,7 @@
       case "docs":   return /\.(pdf|docx?|xlsx?|pptx?|txt|md|rtf|odt|zip|7z|rar)$/.test(name);
     }
   }
-  let shown = $derived(entries.filter(matchTab));
+  let shown = $derived(visibleUnique(entries));
 
   function fmtSize(b: number): string {
     if (b < 1024) return `${b} B`;
@@ -129,21 +166,26 @@
    *  the current tab, audio plays as a queue, documents open their chat. */
   let busy = $state("");
   async function openEntry(e: FileEntry) {
+    if (!visible(e) || await api.getChatTtl(e.peer_id).catch(() => -1) !== 0 || !visible(e)) return;
     const k = kindOf(e);
     // Not on this device yet: fetch it first, then show it right here.
     if (!e.saved_at) {
       busy = e.message_id;
       try {
         const r = await api.downloadFile(e.peer_id, e.message_id);
+        if (!visible(e)) return;
+        const stored = entries.find(x => x.peer_id === e.peer_id && x.message_id === e.message_id);
+        if (stored) stored.saved_at = r.saved_path;
         e.saved_at = r.saved_path;
         entries = [...entries];
       } catch (err) { showToast(tr("Could not download: {e}", { e: String(err) })); return; }
       finally { busy = ""; }
     }
+    if (!visible(e)) return;
     if (k === "doc") { api.openSavedFile(e.saved_at!).catch((err) => showToast(String(err))); return; }
     if (k === "audio") {
       const list = shown.filter((x) => x.saved_at && kindOf(x) === "audio");
-      playQueue(list.map((x) => ({ src: assetUrl(x.saved_at!), title: x.name, sub: x.peer_name })), Math.max(0, list.indexOf(e)));
+      playQueue(list.map((x) => ({ src: assetUrl(x.saved_at!), title: x.name, sub: x.peer_name })), Math.max(0, list.findIndex(x => x.peer_id === e.peer_id && x.message_id === e.message_id)));
       return;
     }
     const list = shown.filter((x) => x.saved_at && (kindOf(x) === "image" || kindOf(x) === "video"));
@@ -151,7 +193,8 @@
       url: assetUrl(x.saved_at!), kind: kindOf(x) === "video" ? "video" : "image", name: x.name,
       path: x.saved_at, size: x.size, from: x.from_me ? $t("You") : x.peer_name, time: x.time,
     }));
-    openGallery(items, Math.max(0, list.indexOf(e)));
+    const index = list.findIndex(x => x.peer_id === e.peer_id && x.message_id === e.message_id);
+    if (index >= 0) openGallery(items, index);
   }
 
   function openChat(peerId: string) {
@@ -246,11 +289,11 @@
                     {$t("Play in background")}
                   </button>
                 {:else if isImage}
-                  <button class="img-btn" onclick={() => openLightbox({ url, kind: "image", name: e.name })}>
+                  <button class="img-btn" onclick={() => { if (visible(e)) openLightbox({ url, kind: "image", name: e.name }); }}>
                     <img class="img" src={url} alt={e.name} />
                   </button>
                 {:else if isVideo}
-                  <MediaPlayer src={url} kind="video" name={e.name} onExpand={() => openLightbox({ url, kind: "video", name: e.name })} />
+                  <MediaPlayer src={url} kind="video" name={e.name} onExpand={() => { if (visible(e)) openLightbox({ url, kind: "video", name: e.name }); }} />
                 {/if}
               {:else}
                 <div class="loading">{$t("Loading preview…")}</div>

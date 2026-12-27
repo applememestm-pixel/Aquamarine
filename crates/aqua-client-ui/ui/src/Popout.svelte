@@ -13,6 +13,7 @@
   import { listen } from "@tauri-apps/api/event";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ChatWindow from "./lib/components/ChatWindow.svelte";
+  import FloatingCircle from "./lib/components/FloatingCircle.svelte";
   import Toast from "./lib/components/Toast.svelte";
   import Confirm from "./lib/components/Confirm.svelte";
   import SendDialog from "./lib/components/SendDialog.svelte";
@@ -80,6 +81,7 @@
   </div>
 </div>
 
+<FloatingCircle />
 <InputPrompt />
 <MediaPicker />
 <ProfileModal />
