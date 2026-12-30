@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { messagePositionKey } from "../mediaPositions";
   import { streamSrc } from "../media";
   import { calm } from "../motion";
   import { t, tr, lang } from "../i18n";
@@ -179,7 +180,7 @@
   async function openVisual(list: Item[], e: Item) {
     if (!(await ensure(e))) return;
     const ready = list.filter((x) => x.saved_at && visible(x));
-    const gi: GalleryItem[] = ready.map((x) => ({ url: assetUrl(x.saved_at!), kind: isVideo(x) ? "video" : "image", name: x.name, path: x.saved_at, size: x.size, from: x.mine ? tr("You") : title, time: x.time }));
+    const gi: GalleryItem[] = ready.map((x) => ({ url: assetUrl(x.saved_at!), kind: isVideo(x) ? "video" : "image", name: x.name, path: x.saved_at, resumeKey:messagePositionKey(peerId,x.message_id), size: x.size, from: x.mine ? tr("You") : title, time: x.time }));
     const index = ready.indexOf(e);
     if (index >= 0) openGallery(gi, index);
   }
@@ -190,7 +191,7 @@
   async function playList(list: Item[], e: Item) {
     if (!(await ensure(e))) return;
     const ready = list.filter((x) => x.saved_at && visible(x));
-    playQueue(ready.map((x) => ({ src: assetUrl(x.saved_at!), title: isVoice(x) ? tr("Voice message") : x.name.replace(/\.[^.]+$/, ""), sub: x.mine ? tr("You") : title })), Math.max(0, ready.indexOf(e)));
+    playQueue(ready.map((x) => ({ src: assetUrl(x.saved_at!), title: isVoice(x) ? tr("Voice message") : x.name.replace(/\.[^.]+$/, ""), sub: x.mine ? tr("You") : title, resumeKey:messagePositionKey(peerId,x.message_id) })), Math.max(0, ready.indexOf(e)));
   }
 
   // ---- looks ----

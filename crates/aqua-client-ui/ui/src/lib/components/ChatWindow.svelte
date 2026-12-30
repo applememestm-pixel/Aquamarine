@@ -76,6 +76,9 @@
   import EmojiArt from "./EmojiArt.svelte";
   import RichComposer from "./RichComposer.svelte";
   import { openProfile } from "./ProfileModal.svelte";
+  import { createMessageLink, messageLinkable, parseMessageLink, type MessageJump } from "../messageLink";
+  import { copyText as copyMessageLinkText } from "../clipboard";
+  import { profileAccountKey } from "../profileOpen";
   import ChatDetailActions, { type DetailAction } from "./ChatDetailActions.svelte";
   import ProfileMedia from "./ProfileMedia.svelte";
   import SharedMedia from "./SharedMedia.svelte";
@@ -88,6 +91,7 @@
   import MediaPlayer from "./MediaPlayer.svelte";
   import CircleVideo from "./CircleVideo.svelte";
   import { gallery as viewerGallery, openGallery, type GalleryItem } from "./Lightbox.svelte";
+  import { mediaAccountScope, messagePositionKey, articleMediaPositionKey, forgetChatMediaPositions } from "../mediaPositions";
   import { openArticleComposer } from "../panels/articleComposer";
   import { openCircleRecorder, releaseCircleHold, cancelCircleHold, circleDrag, CANCEL_PX } from "./CircleRecorder.svelte";
   import PollComposer, { openPollComposer } from "./PollComposer.svelte";
@@ -135,6 +139,7 @@
   import ChannelStats, { statsFor, type StatPost } from "./ChannelStats.svelte";
   import EventCard from "./EventCard.svelte";
   import TasksCard from "./TasksCard.svelte";
+  import DailyCard from "./DailyCard.svelte";
   import PlannerComposer, { openPlanner } from "./PlannerComposer.svelte";
   import { calendarFor } from "./ChatCalendar.svelte";
   import GroupCallPanel from "./GroupCallPanel.svelte";
@@ -223,8 +228,15 @@
 
   // Returns the effective render kind for a file message.
   /** All viewable photos / videos of the open chat, for the gallery viewer. */
+  $effect(()=>{const chat=$activeChat?.id;if(chat&&(protectedChat||!!activeGroup?.settings.protected_content||!!$chatLocks[chat]||(chatTtlKnownFor===chat&&chatTtl>0)))forgetChatMediaPositions(chat)});
+  function resumeFor(m:ChatMessage): string|false {
+    const chat=$activeChat?.id;
+    if(!chat||chatTtlKnownFor!==chat||chatTtl!==0||protectedChat||!!activeGroup?.settings.protected_content||!!$chatLocks[chat]||m.meta?.deleted||(m.kind.type==="file"&&(m.kind.content.view_seconds||renderKind(m.kind.content)==="once")))return false;
+    return messagePositionKey(chat,m.id);
+  }
   function chatGallery(): GalleryItem[] {
     const out: GalleryItem[] = [];
+    const chat=$activeChat?.id, owner=mediaAccountScope();
     for (const group of rows) for (const m of membersOf(group)) {
       if (m.kind.type !== "file" || !m.kind.content.saved_at) continue;
       const c = m.kind.content;
@@ -234,17 +246,26 @@
       if (rk !== "image" && rk !== "video" && rk !== "gif" && !doc) continue;
       out.push({
         url: assetUrl(c.saved_at!), kind: rk === "video" || (rk === "gif" && c.mime?.startsWith("video/")) || doc === "video" ? "video" : "image", name: c.name,
-        path: c.saved_at, messageId: m.id, size: c.size ?? undefined, from: m.outgoing ? $t("You") : m.from, time: m.time,
+        path: c.saved_at, messageId: m.id, resumeKey:resumeFor(m),
+        onForward: canExportMedia(m) ? () => {
+          const row=rows.flatMap(membersOf).find(x=>x.id===m.id);
+          if(chat===$activeChat?.id&&owner&&owner===mediaAccountScope()&&row&&canExportMedia(row))forwardRow(row);
+        } : undefined,
+        onDelete: (m.outgoing||!isGroup||can(activeGroup,myUsername,"delete_messages")) ? () => {
+          const row=rows.flatMap(membersOf).find(x=>x.id===m.id);
+          if(chat===$activeChat?.id&&owner&&owner===mediaAccountScope()&&row&&(row.outgoing||!isGroup||can(activeGroup,myUsername,"delete_messages")))void deleteRows([row]);
+        } : undefined,
+        size: c.size ?? undefined, from: m.outgoing ? $t("You") : m.from, time: m.time,
       });
     }
     return out;
   }
-  function openInGallery(path: string | null, messageId: string) {
+  function openInGallery(path: string | null, messageId: string, play=false) {
     const items = chatGallery();
     const i = items.findIndex((x) => x.path === path && x.messageId === messageId);
     // Never fall back to the first/last image if the exact target is absent
     // (hidden, view-once, deleted, or missing file).
-    if (i >= 0) openGallery(items, i, undefined, undefined, protectedChat);
+    if (i >= 0) openGallery(items, i, undefined, undefined, protectedChat, play);
   }
   /** Every audio file of the chat as a queue, starting at `path`. */
   function playChatAudio(path: string | null) {
@@ -252,7 +273,7 @@
     for (const m of rows) {
       if (m.kind.type !== "file" || !m.kind.content.saved_at) continue;
       if (renderKind(m.kind.content) !== "audio") continue;
-      tracks.push({ src: assetUrl(m.kind.content.saved_at), title: m.kind.content.name, sub: $activeChat?.name ?? "", path: m.kind.content.saved_at });
+      tracks.push({ src: assetUrl(m.kind.content.saved_at), title: m.kind.content.name, sub: $activeChat?.name ?? "", path: m.kind.content.saved_at, resumeKey:resumeFor(m),privatePlayback:resumeFor(m)===false });
     }
     const i = Math.max(0, tracks.findIndex((x) => x.path === path));
     if (tracks.length) playQueue(tracks, i);
@@ -1913,6 +1934,8 @@
    *  lets go at once. */
   let stickUntil = 0;
   let followsLatest = true;
+  let messageLinkPositioning = false;
+  let messageLinkSequence = 0;
   const NEAR_BOTTOM = 40;
   let pinFrame = 0;
   let watchPin: (() => void) | undefined;
@@ -1926,6 +1949,7 @@
     });
   }
   function queueScrollBottom() {
+    if(messageLinkPositioning)return;
     stickUntil = performance.now() + 3000;
     watchPin?.();
     tick().then(pinBottom);
@@ -2000,7 +2024,7 @@
     scrollFrame = requestAnimationFrame(() => {
       scrollFrame = 0;
       const el = messagesEl;
-      if (!el) return;
+      if (!el || messageLinkPositioning) return;
       const top = el.scrollTop, height = el.clientHeight;
       const now = performance.now();
       const elapsed = now - lastScrollAt;
@@ -2028,6 +2052,7 @@
   function autoresize() {}
 
   async function submit() {
+    if (isRequest || peerBlocked) return;
     let t = text.trim();
     if (!t) return;
     const chat = $activeChat;
@@ -2150,7 +2175,7 @@
         if (r.kind === "image" && images[r.i]) slides.push({ kind: "image", src: objectUrl(images[r.i]) });
         else if (r.kind === "video" && media[r.i]?.kind === "video") {
           const mv = media[r.i];
-          slides.push({ kind: "video", poster: mv.poster ? objectUrl(mv.poster) : undefined, resolve: () => mediaUrl(mv), label: mv.name.replace(/\.[a-z0-9]{2,5}$/i, "") });
+          slides.push({ kind: "video", poster: mv.poster ? objectUrl(mv.poster) : undefined, resolve: () => mediaUrl(mv), mediaId:mv.cid, label: mv.name.replace(/\.[a-z0-9]{2,5}$/i, "") });
         }
       }
     }
@@ -2170,10 +2195,10 @@
     if (!c) { c = buildCard(art); cardCache.set(art, c); }
     return c;
   }
-  function openCardPhotos(slides: CarouselItem[], i: number) {
+  function openCardPhotos(slides: CarouselItem[], i: number, restricted=false) {
     const photos = slides.filter((x) => x.kind === "image" && x.src);
     const at = photos.indexOf(slides[i]);
-    if (photos.length) openGallery(photos.map((x) => ({ url: x.src!, kind: "image" as const })), Math.max(0, at));
+    if (photos.length) openGallery(photos.map((x) => ({ url: x.src!, kind: "image" as const })), Math.max(0, at),undefined,undefined,restricted);
   }
 
   // ---- "/" commands (Telegram-style) ------------------------------------
@@ -2591,7 +2616,7 @@
   }
   let thread = $state<{
     kind: "comments" | "replies"; root: Row;
-    linked?: { source: string; group: string; key: string; legacy: Cmt[]; author: string };
+    linked?: { source: string; group: string; key: string; legacy: Cmt[]; author: string; scroll: number; account: string | null | undefined; dataDir: string | null | undefined };
   } | null>(null);
   // Only a different chat closes the thread: $activeChat is a new object on
   // every chat-list refresh (each sent comment), and the panel shut itself.
@@ -2678,7 +2703,8 @@
   $effect(() => { if (cmtPeek) return onBack(() => (cmtPeek = null)); });
   async function openThread(row: Row, kind?: "comments" | "replies") {
     closeMenu();
-    const k = kind ?? (activeGroup?.kind === "channel" ? "comments" : "replies");
+    const k = kind ?? "comments";
+    if (k !== "comments" || !commentsAllowed) return;
     if (k === "comments" && activeGroup?.kind === "channel") {
       const source = activeGroup.id;
       const previous = activeGroup.settings.discussion_history?.find(entry => (row.at ?? 0) <= entry.through);
@@ -2701,14 +2727,26 @@
         const legacy = comments.filter(comment => comment.to === old || comment.to === key);
         const author = authorOf(row);
 
+        const scroll = messagesEl?.scrollTop ?? 0;
+        const account = $info?.username, dataDir = $info?.data_dir;
         await selectChat(group);
         await tick();
-        if ($activeId !== group) return;
-        thread = { kind: "comments", root: row, linked: { source, group, key, legacy, author } };
+        if ($activeId !== group || $info?.username !== account || $info?.data_dir !== dataDir) return;
+        thread = { kind: "comments", root: row, linked: { source, group, key, legacy, author, scroll, account, dataDir } };
         return;
       }
     }
     thread = { kind: k, root: row };
+  }
+
+  async function closeComments() {
+    const current = thread;
+    thread = null;
+    if (!current?.linked || $activeId !== current.linked.group || $info?.username !== current.linked.account || $info?.data_dir !== current.linked.dataDir) return;
+    const link = current.linked;
+    await selectChat(link.source);
+    await tick();
+    if ($activeId === link.source && $info?.username === link.account && $info?.data_dir === link.dataDir && messagesEl) messagesEl.scrollTop = link.scroll;
   }
 
   async function backToPost() {
@@ -3223,13 +3261,13 @@
   let growing = false;
   async function showOlder() {
     const el = messagesEl, peer = $activeChat?.id;
-    if (growing || !el || shownCount >= rows.length) return;
+    if (growing || messageLinkPositioning || !el || shownCount >= rows.length) return;
     growing = true;
     const h0 = el.scrollHeight;
     // Keep history mounts within the frame budget during a fling.
     shownCount += performance.now() < fastUntil ? 16 : WINDOW_STEP;
     await tick();
-    if (el === messagesEl && peer === $activeChat?.id) {
+    if (el === messagesEl && peer === $activeChat?.id && !messageLinkPositioning) {
       // A prepend shifts the scroll origin without moving the reader.
       const shift = el.scrollHeight - h0;
       lastScrollTop += shift;
@@ -3243,12 +3281,12 @@
   let trimTimer: ReturnType<typeof setTimeout> | undefined;
   async function trimOlder() {
     const el = messagesEl, peer = $activeChat?.id;
-    if (growing || !el || searchOpen || selecting) return;
+    if (growing || messageLinkPositioning || !el || searchOpen || selecting) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight > NEAR_BOTTOM) return;
     growing = true;
     shownCount = Math.max(WINDOW_FIRST, WINDOW_STEP);
     await tick();
-    if (el === messagesEl && peer === $activeChat?.id) el.scrollTop = el.scrollHeight;
+    if (el === messagesEl && peer === $activeChat?.id && !messageLinkPositioning) el.scrollTop = el.scrollHeight;
     growing = false;
   }
   /** Make sure a row is rendered before scrolling to it. */
@@ -3814,6 +3852,19 @@
       return c.name;
     }
     return "Message";
+  }
+
+  function mayCopyMessageLink(row: Row): boolean {
+    const chat=$activeChat;
+    return !!chat?.live && (!chat.id.startsWith("__") || chat.id==="__saved__") && chatTtlKnownFor===chat.id && chatTtl===0 && !protectedChat && !activeGroup?.settings.protected_content && !$chatLocks[chat.id] && messageLinkable(row);
+  }
+  async function copyRowLink(row: Row) {
+    const chat=$activeChat, owner=profileAccountKey();
+    closeMenu();
+    if(!chat||!mayCopyMessageLink(row))return;
+    const url=await createMessageLink(chat,row,activeGroup);
+    if(owner!==profileAccountKey()||$activeChat?.id!==chat.id||!mayCopyMessageLink(row))return;
+    showToast(tr(url && await copyMessageLinkText(url) ? (parseMessageLink(url)?.account ? "Message link copied — only your account can open it" : "Message link copied — only authorized members can open it") : "This message is unavailable to the current account."));
   }
 
   async function copyRow(row: Row) {
@@ -4676,8 +4727,41 @@
       el?.classList.add("flash");
       setTimeout(() => el?.classList.remove("flash"), 1400);
     };
+    const onMessageLink = async(e:Event) => {
+      const d=(e as CustomEvent<MessageJump>).detail;
+      const turn=++messageLinkSequence;
+      const valid=()=>turn===messageLinkSequence&&!!d?.valid()&&d.owner===profileAccountKey()&&d.chatId===$activeChat?.id&&!lockedNow&&!protectedChat&&!activeGroup?.settings.protected_content&&!$chatLocks[d.chatId];
+      if(!valid())return d?.done(false);
+      // Cancel automatic bottom pin/history prepends while expanding this one
+      // target. On narrow screens a newly opened pane also has a transition;
+      // position the actual scroller, not the outer document.
+      messageLinkPositioning=true;followsLatest=false;letGo();clearTimeout(trimTimer);cancelAnimationFrame(pinFrame);pinFrame=0;
+      const frame=()=>new Promise<void>(ok=>requestAnimationFrame(()=>ok()));
+      try {
+        if(d.roomId){const room=textRooms.find(r=>r.id===d.roomId);if(!room)return d.done(false);if(activeRoom?.id!==room.id)pickRoom(room);}
+        await tick();if(!valid())return d.done(false);
+        const target=rows.find(r=>membersOf(r).some(m=>m.id===d.messageId&&messageLinkable(m)));
+        if(!target||!messagesEl)return d.done(false);
+        await ensureShown(target.id);await tick();await frame();await frame();
+        if(!valid()||!rows.some(r=>r.id===target.id&&membersOf(r).some(m=>m.id===d.messageId&&messageLinkable(m))))return d.done(false);
+        const pane=messagesEl,el=pane?.querySelector<HTMLElement>(`[data-id="${CSS.escape(target.id)}"]`);
+        if(!el||!pane)return d.done(false);
+        let positioned=false;
+        for(let retry=0;retry<4&&valid()&&pane===messagesEl;retry++){
+          const r=el.getBoundingClientRect(),p=pane.getBoundingClientRect();
+          pane.scrollTo({top:pane.scrollTop+r.top-p.top-(pane.clientHeight-r.height)/2,behavior:"instant"});
+          await frame();const rr=el.getBoundingClientRect(),pp=pane.getBoundingClientRect();
+          if(rr.bottom>pp.top+1&&rr.top<pp.bottom-1){positioned=true;break;}
+        }
+        if(!positioned||!valid()||pane!==messagesEl)return d.done(false);
+        scrolledUp=pane.scrollHeight-pane.scrollTop-pane.clientHeight>pane.clientHeight*.9;
+        el.classList.remove("flash");void el.offsetWidth;el.classList.add("flash");setTimeout(()=>el.classList.remove("flash"),1400);
+        d.done(true);
+      } finally {if(turn===messageLinkSequence){messageLinkPositioning=false;followsLatest=false;letGo();clearTimeout(trimTimer);}}
+    };
     window.addEventListener("aqua:jump", onJump);
-    return () => window.removeEventListener("aqua:jump", onJump);
+    window.addEventListener("aqua:message-link",onMessageLink);
+    return () => {window.removeEventListener("aqua:jump", onJump);window.removeEventListener("aqua:message-link",onMessageLink);};
   });
 
   async function scrollToPinned(row: Row | null = pinned, cycle = true) {
@@ -5174,9 +5258,8 @@
         items={threadItems}
         canWrite={$activeChat.live && (th.kind === "replies" ? canPost : commentsAllowed)}
         onSend={sendThread}
-        startFull={!!th.linked}
         onRootJump={th.linked ? backToPost : undefined}
-        onClose={() => (thread = null)}
+        onClose={() => void closeComments()}
         onJump={th.kind === "replies" ? (id) => window.dispatchEvent(new CustomEvent("aqua:jump", { detail: id })) : undefined}
         asChoices={asChoices.map((g) => ({ id: g.id, title: g.title, gradient: g.gradient }))}
         asPick={$sendAsPick[$activeChat.id] ?? ""}
@@ -5644,7 +5727,7 @@
                     {#if rk !== "voice" || !url}<div class="audio-icon">{$t(rk === "voice" ? "🎙" : "🎵")}</div>{/if}
                     <div class="audio-body">
                       {#if url && rk === "voice"}
-                        <MediaPlayer src={url} kind="voice" />
+                        <MediaPlayer src={url} kind="voice" resumeKey={resumeFor(m)} />
                       {:else if url}
                         <button class="bg-play" onclick={() => playChatAudio(content.saved_at)} title={$t("Play in background")}>
                           <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
@@ -5672,10 +5755,10 @@
                   <div class="bubble media-bubble">
                     {#if streamUrls[m.id]}
                       <!-- Plays while it downloads; kept until the chat changes so the position isn't lost. -->
-                      <MediaPlayer src={streamUrls[m.id]} kind="video" name={content.name} size={content.size} autoplay={streamTapped.includes(m.id)} onExpand={() => content.saved_at && openInGallery(content.saved_at, m.id)}
+                      <MediaPlayer src={streamUrls[m.id]} kind="video" resumeKey={resumeFor(m)} name={content.name} size={content.size} autoplay={streamTapped.includes(m.id)} onFirstPlay={() => {streamTapped=streamTapped.filter(id=>id!==m.id)}} onExpand={(play) => content.saved_at && openInGallery(content.saved_at, m.id, play)}
                         onRetry={() => { if ($activeChat) void streamFallback($activeChat.id, m.id); }} />
                     {:else if url}
-                      <MediaPlayer src={url} kind="video" name={content.name} size={content.size} onExpand={() => openInGallery(content.saved_at, m.id)} />
+                      <MediaPlayer src={url} kind="video" resumeKey={resumeFor(m)} name={content.name} size={content.size} onExpand={(play) => openInGallery(content.saved_at, m.id, play)} />
                     {:else if loadingInlineMedia.has(m.id)}
                       <div class="media-placeholder" role="status" style="aspect-ratio:16/9">{$t("Downloading…")}</div>
                     {:else if content.chunk && !m.outgoing && $activeChat}
@@ -5748,12 +5831,12 @@
               {:else if m.kind.type === "article"}
                 {@const art = m.kind.content}
                 {@const card = articleCard(art)}
-                {@const openIt = () => openArticleReader(art, { author: m.outgoing ? $t("You") : m.from, time: m.time })}
+                {@const openIt = () => openArticleReader(art, { author: m.outgoing ? $t("You") : m.from, time: m.time, resumePrefix:resumeFor(m), restricted:resumeFor(m)===false })}
                 <div class="bubble article-bubble">
                   {#if art.cover_data_url}
                     <button class="art-cover" style={`background-image: url(${objectUrl(art.cover_data_url)});`} onclick={openIt} aria-label={$t("Read article")}></button>
                   {:else if card.slides.length}
-                    <div class="art-carousel"><Carousel items={card.slides} aspect={16 / 10} onopen={(i) => openCardPhotos(card.slides, i)} /></div>
+                    <div class="art-carousel"><Carousel items={card.slides.map(x=>({...x,resumeKey:articleMediaPositionKey(resumeFor(m),x.mediaId??"")}))} restricted={resumeFor(m)===false} aspect={16 / 10} onopen={(i) => openCardPhotos(card.slides, i, resumeFor(m)===false)} /></div>
                   {/if}
                   <!-- svelte-ignore a11y_click_events_have_key_events -->
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -5764,7 +5847,7 @@
                     {#if card.excerpt}<p class="art-excerpt">{card.excerpt}</p>{/if}
                   </div>
                   {#if card.tracks.length}
-                    <div class="art-music"><ArticleMusic tracks={card.tracks} title={art.title} cover={art.cover_data_url ? objectUrl(art.cover_data_url) : undefined} compact /></div>
+                    <div class="art-music"><ArticleMusic tracks={card.tracks} resumePrefix={resumeFor(m)} restricted={resumeFor(m)===false} title={art.title} cover={art.cover_data_url ? objectUrl(art.cover_data_url) : undefined} compact /></div>
                   {/if}
                   <div class="art-foot">
                     <button class="art-read" onclick={openIt}>⚡ {$t("Read article")}</button>
@@ -5861,10 +5944,12 @@
               {:else if m.kind.type === "text" && m.kind.content.text.startsWith("[board:v1]") && parseBoard(m.kind.content.text) && $activeChat}
                 <BoardCard board={parseBoard(m.kind.content.text)!} chat={$activeChat.id} outgoing={m.outgoing} />
                 <span class="card-meta">{m.time}</span>
-              {:else if m.kind.type === "text" && (m.kind.content.text.startsWith("[event:v1]") || m.kind.content.text.startsWith("[tasks:v1]")) && parseSpecial(m.kind.content.text) && $activeChat}
+              {:else if m.kind.type === "text" && (m.kind.content.text.startsWith("[event:v1]") || m.kind.content.text.startsWith("[tasks:v1]") || m.kind.content.text.startsWith("[daily:v1]")) && parseSpecial(m.kind.content.text) && $activeChat}
                 {@const sp = parseSpecial(m.kind.content.text)!}
                 {#if sp.kind === "event"}
                   <EventCard ev={sp.ev} chat={$activeChat.id} outgoing={m.outgoing} />
+                {:else if sp.kind==="daily"}
+                  <DailyCard plan={sp.plan} chat={$activeChat.id} outgoing={m.outgoing}/>
                 {:else}
                   <TasksCard tl={sp.tl} chat={$activeChat.id} members={isGroup && activeGroup ? activeGroup.members.length : 2} outgoing={m.outgoing} />
                 {/if}
@@ -5912,9 +5997,8 @@
                 </div>
               {/if}
 
-              {#if (isGroup && commentsAllowed && (activeGroup?.kind === "channel" || commentCount.get(reactionKey(m)))) || replyCount.get(m.id) || isChannel}
+              {#if (isGroup && commentsAllowed && (activeGroup?.kind === "channel" || commentCount.get(reactionKey(m)))) || isChannel}
                 {@const nc = isGroup ? (commentCount.get(reactionKey(m)) ?? 0) : 0}
-                {@const nr = replyCount.get(m.id) ?? 0}
                 {@const vk = reactionKey(m)}
                 {#if isGroup && commentsAllowed && activeGroup?.kind === "channel"}
                   <!-- Telegram X: reactions inside the post card, under its content… -->
@@ -5939,9 +6023,9 @@
                   </button>
                 {/if}
                 <div class="post-foot" class:out={m.outgoing && !isChannel}>
-                  {#if (isGroup && commentsAllowed && activeGroup?.kind !== "channel" && nc) || (nr && activeGroup?.kind !== "channel")}
-                    <button class="thread-chip" onclick={() => openThread(m, nc ? "comments" : "replies")}>
-                      {#if nc}💬 {$tn(nc, "comment")}{:else}↩ {$tn(nr, "reply")}{/if}
+                  {#if isGroup && commentsAllowed && activeGroup?.kind !== "channel" && nc}
+                    <button class="thread-chip" onclick={() => openThread(m, "comments")}>
+                      💬 {$tn(nc, "comment")}
                       <span class="tc-arrow">›</span>
                     </button>
                   {/if}
@@ -6058,9 +6142,10 @@
         <!-- Compact: one plate, the everyday four as lines (no icon row). -->
         {#if compact}{@render item(icons.reply, $t("Reply"), () => replyRow(row))}{/if}
         {#if menuQuote}{@render item(icons.quote, $t("Quote"), () => quoteRow(row, menuQuote))}{/if}
-        {@render item(icons.thread, $t(isGroup && commentsAllowed ? "Comments & thread" : "Thread"), () => openThread(row))}
+        {#if isGroup && commentsAllowed}{@render item(icons.thread, $t("Comments"), () => openThread(row, "comments"))}{/if}
         {#if compact && canFwd}{@render item(icons.forward, $t("Forward"), () => forwardRow(row))}{/if}
         {#if compact && canCopy}{@render item(icons.copy, $t("Copy text"), () => copyRow(row))}{/if}
+        {#if mayCopyMessageLink(mediaRow)}{@render item(icons.copy, $t("Copy message link"), () => void copyRowLink(mediaRow))}{/if}
         <!-- My own GIFs and pictures too (it was others' only). -->
         {#if mediaTarget && mediaRow.kind.type === "file"}
           {@const rk = renderKind(mediaRow.kind.content)}
@@ -6185,7 +6270,7 @@
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>
         </button>
         {#if draftText == null}
-          <div class="vd-player"><MediaPlayer src={voiceDraft.url} kind="voice" /></div>
+          <div class="vd-player"><MediaPlayer src={voiceDraft.url} kind="voice" resumeKey={false} /></div>
           <button class="vd-tt" onclick={draftToText} disabled={draftBusy} title={$t("Turn into text")}>
             {#if draftBusy}<span class="vd-spin"></span>{#if $sttProgress != null}<span class="vd-pct">{Math.round($sttProgress * 100)}%</span>{/if}{:else}{$t("To text")}{/if}
           </button>
@@ -6213,8 +6298,7 @@
           <button class="danger-txt" onclick={() => setBlocked(cid, true)}>{$t("Block")}</button>
         </div>
       </div>
-    {/if}
-    {#if !canPost}
+    {:else if !canPost}
       {#if $activeChat?.id === "__replies__"}
         <div class="channel-locked">{$t("Answers to you, comments on your comments and @mentions from groups and channels.")}</div>
       {:else if peerBlocked && $activeChat}
@@ -6661,7 +6745,7 @@
           {@render selectionMark(gallerySel.indexOf(preview.uri))}
         </button></header>
       {#if preview.video && preview.url}
-        <div class="picked-player"><MediaPlayer src={preview.url} kind="video" autoplay /></div>
+        <div class="picked-player"><MediaPlayer src={preview.url} kind="video" resumeKey={false} autoplay /></div>
       {:else if preview.url || preview.thumb}
         <img src={preview.url || preview.thumb} alt="" />
       {/if}
@@ -7178,7 +7262,7 @@
     }
     :global(html.glass) .chat-header, :global(html.glass) .composer {
       margin: 6px 8px; border: 1px solid color-mix(in srgb, var(--fg) 16%, transparent);
-      background: color-mix(in srgb, var(--bg-surface, #12151d) var(--glass-a, 55%), transparent);
+      background: color-mix(in srgb, var(--bg-surface-solid, var(--bg-surface)) var(--glass-a, 55%), transparent);
       box-shadow: 0 10px 30px -16px rgba(0,0,0,.7);
     }
     :global(html.glass) .chat-header { border-radius: calc(22px * var(--rk, 1)); z-index: 4; }
@@ -7415,7 +7499,7 @@
     color: var(--fg-dim);
     font-variant-numeric: tabular-nums;
   }
-  .msg.out .file-sub { color: rgba(255,255,255,0.6); }
+  .msg.out .file-sub { color: color-mix(in srgb, var(--bubble-out-fg,var(--fg)) 72%, transparent); }
   .file-dl {
     margin-top: 4px;
     align-self: flex-start;
@@ -7680,7 +7764,7 @@
     color: var(--fg-dim);
     min-width: 0;
   }
-  .msg.out .media-footer { color: rgba(255,255,255,0.6); }
+  .msg.out .media-footer { color: color-mix(in srgb, var(--bubble-out-fg,var(--fg)) 72%, transparent); }
   .media-name {
     flex: 1;
     overflow: hidden;
@@ -8590,6 +8674,16 @@
     gap: 2px; align-items: flex-end;
   }
   .active-chat.phone .composer::before { display: none; }
+  /* The later phone layout keeps its exact geometry, but must not silently
+     replace the configured glass fill with an always-opaque surface. */
+  :global(html.glass) .active-chat.phone .chat-header,
+  :global(html.glass) .active-chat.phone .chat-header.clickable:hover,
+  :global(html.glass) .active-chat.phone .composer {
+    background: color-mix(in srgb, var(--bg-surface-solid, var(--bg-surface)) var(--glass-a,55%), transparent);
+    border-color: color-mix(in srgb,var(--fg) 16%,transparent);
+    backdrop-filter: blur(var(--glass-blur,12px)); -webkit-backdrop-filter: blur(var(--glass-blur,12px));
+  }
+
   .active-chat.phone .composer :is(.attach-wrap, .input-wrap, .as-btn, .cb-bell, .send-btn) { order: initial; }
   .active-chat.phone .composer :is(.attach-btn, .cb-bell, .send-btn, .as-btn) {
     box-sizing: border-box; width: 40px; height: 40px; margin: 0;
@@ -8617,7 +8711,7 @@
     .active-chat.phone .composer :is(.cb-bell, .attach-btn, .send-btn) { width: 36px; }
   }
   :global(html.classic-chat) .active-chat { background: var(--bg-shell); }
-  :global(html.classic-chat) .chat-header { background: var(--bg-surface); }
+  :global(html.classic-chat:not(.glass)) .chat-header { background: var(--bg-surface); }
   :global(html.classic-chat) .msg .bubble { box-shadow: none; border-color: transparent; }
   :global(html.classic-chat) .msg.out .bubble {
     background: var(--bubble-out, color-mix(in srgb, var(--accent) 22%, var(--bg-bubble-in)));

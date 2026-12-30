@@ -3,13 +3,14 @@
 //! one answer to another or open a link — and this relay answers for the bot.
 //!
 //! `GET / PUT / DELETE /v1/botmaker/spec` with the bot's token (the app keeps
-//! it in the owner's vault). Specs live in `aqua-bot-specs.json`; each bot
+//! it in the owner's vault). Specs live in the directory DB, scoped to its incarnation; each bot
 //! with a spec gets its own loop over its queue, like the built-in bots.
 //! Messages reach the bot the usual way (`deliver_to_bot`), from this relay
 //! and from the network.
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::hash::{Hash,Hasher};
+use crate::directory::BotPrincipal;
 
 use axum::{
     extract::{Path, State},
@@ -17,7 +18,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 use crate::{AppState, BotUpdate};
 
@@ -164,39 +165,60 @@ pub struct Spec {
     pub scenario: Option<Scenario>,
 }
 
-fn specs() -> &'static RwLock<HashMap<String, Spec>> {
-    static S: std::sync::OnceLock<RwLock<HashMap<String, Spec>>> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let map = match std::fs::read(FILE) {
-            Err(_) => HashMap::new(),
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                // A broken file isn't overwritten by the next save: it's kept aside.
-                let aside = format!("{FILE}.broken-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0));
-                let _ = std::fs::rename(FILE, &aside);
-                tracing::warn!(%e, file = %aside, "bot constructor: the specs file is broken; kept aside, starting empty");
-                HashMap::new()
-            }),
-        };
-        RwLock::new(map)
-    })
+// Bounded stripes prevent an attacker from allocating a lock per arbitrary
+// name. Use the normalized canonical name for every acquisition. No SQLite
+// mutex lives over await. Only local dispatch work holds a stripe; quota
+// entitlement/network lookup is done outside it and the lease is rechecked.
+const STRIPES:usize=128;
+fn locks()->&'static [tokio::sync::Mutex<()>;STRIPES]{
+    static L:std::sync::OnceLock<[tokio::sync::Mutex<()>;STRIPES]>=std::sync::OnceLock::new();
+    L.get_or_init(||std::array::from_fn(|_|tokio::sync::Mutex::new(())))
 }
-
-/// One save at a time (they share the .tmp file); a failure is logged.
-fn save() {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let map = specs().read().unwrap_or_else(|e| e.into_inner()).clone();
-    let res = serde_json::to_vec_pretty(&map).map_err(|e| e.to_string()).and_then(|b| {
-        let tmp = format!("{FILE}.tmp");
-        std::fs::write(&tmp, b).and_then(|_| std::fs::rename(&tmp, FILE)).map_err(|e| e.to_string())
-    });
-    if let Err(e) = res {
-        tracing::warn!(%e, "bot constructor: can't save the specs");
+pub(crate) async fn lifecycle(name:&str)->tokio::sync::MutexGuard<'static,()>{
+    let mut h=std::collections::hash_map::DefaultHasher::new();
+    name.trim().to_ascii_lowercase().hash(&mut h);
+    locks()[h.finish() as usize % STRIPES].lock().await
+}
+pub(crate) async fn lifecycle_all()->Vec<tokio::sync::MutexGuard<'static,()>>{
+    let mut out=Vec::with_capacity(STRIPES);
+    for lock in locks(){out.push(lock.lock().await);}
+    out
+}
+fn spec_of(state:&AppState,bot:&str,generation:&str)->Option<Spec>{
+    state.directory.bot_spec_json(bot,generation).and_then(|s|serde_json::from_str(&s).ok())
+}
+enum Principal { Owner([u8;32]), Token(String) }
+impl Principal {
+    fn as_ref(&self)->BotPrincipal<'_>{match self{Self::Owner(dh)=>BotPrincipal::Owner(dh),Self::Token(token)=>BotPrincipal::Token(token)}}
+}
+struct Lease { bot:String, generation:String, principal:Principal }
+impl Lease{
+    fn new(state:&AppState,bot:String,principal:Principal)->Result<Self,Err>{
+        let generation=state.directory.bot_authorized_generation(&bot,principal.as_ref()).ok_or_else(||match &principal{
+            Principal::Owner(_)=>(StatusCode::NOT_FOUND,"bot not found".into()),
+            Principal::Token(_)=>(StatusCode::UNAUTHORIZED,"bad bot token".into())
+        })?;
+        Ok(Self{bot,generation,principal})
+    }
+    fn valid(&self,state:&AppState)->bool{
+        state.directory.bot_authorized_generation(&self.bot,self.principal.as_ref()).as_deref()==Some(self.generation.as_str())
+    }
+    fn stale(&self)->Err{match &self.principal{Principal::Owner(_)=>(StatusCode::NOT_FOUND,"bot not found".into()),Principal::Token(_)=>(StatusCode::UNAUTHORIZED,"bad bot token".into())}}
+    fn commit(&self,state:&AppState,spec:Option<&str>)->Result<(),Err>{
+        if state.directory.bot_spec_commit(&self.bot,&self.generation,self.principal.as_ref(),spec)
+            .map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"could not save bot constructor".into()))?{Ok(())}else{Err(self.stale())}
     }
 }
-
-fn spec_of(bot: &str) -> Option<Spec> {
-    specs().read().unwrap_or_else(|e| e.into_inner()).get(bot).cloned()
+async fn owner_lease(state:&AppState,dh:[u8;32],name:String)->Result<Lease,Err>{
+    let bot=name.trim().to_ascii_lowercase(); let _guard=lifecycle(&bot).await;
+    Lease::new(state,bot,Principal::Owner(dh))
+}
+async fn token_lease(state:&AppState,headers:&HeaderMap)->Result<Lease,Err>{
+    // Resolve first (including wrong-token rate delay), then revalidate
+    // the very same token under the name guard, not just the resolved name.
+    let bot=crate::bot_auth(state,headers,"").await?;
+    let _guard=lifecycle(&bot).await;
+    Lease::new(state,bot,Principal::Token(crate::bot_token_of(headers,"")))
 }
 
 fn command_name(s: &str) -> String {
@@ -325,168 +347,151 @@ pub fn render(r: &Reply) -> String {
     format!("{}{kb}\n{}", crate::tgapi::KB_PREFIX, r.text)
 }
 
-/// The "/" menu and the description, as the app asks for them.
-async fn publish(state: &AppState, bot: &str, s: &Spec) {
-    let cmds: Vec<Value> = s.commands.iter().map(|c| json!({ "command": c.command, "description": if c.description.is_empty() { c.command.clone() } else { c.description.clone() } })).collect();
-    let mut p = Map::new();
-    p.insert("commands".into(), Value::Array(cmds));
-    let _ = crate::tgapi::dispatch(state, bot, "setMyCommands", p).await;
-    let mut p = Map::new();
-    p.insert("description".into(), json!(s.about));
-    let _ = crate::tgapi::dispatch(state, bot, "setMyDescription", p).await;
+/// The "/" menu and description, as the app asks for them. The spec
+/// has already been cleaned. Publish synchronously while holding the same
+/// lifecycle stripe as the successful generation-scoped commit.
+fn publish(state:&AppState,bot:&str,s:&Spec){
+    let cmds:Vec<Value>=s.commands.iter().map(|c|json!({"command":c.command,"description":if c.description.is_empty(){c.command.clone()}else{c.description.clone()}})).collect();
+    state.tg.commands.insert(bot.to_string(),Value::Array(cmds));
+    state.tg.about.entry(bot.to_string()).or_default().0=s.about.clone();
 }
 
-fn running() -> &'static dashmap::DashSet<String> {
-    static R: std::sync::OnceLock<dashmap::DashSet<String>> = std::sync::OnceLock::new();
+fn running()->&'static dashmap::DashSet<(String,String)>{
+    static R:std::sync::OnceLock<dashmap::DashSet<(String,String)>>=std::sync::OnceLock::new();
     R.get_or_init(dashmap::DashSet::new)
 }
 
-/// The bot's loop: answers while it has a spec; ends when the spec goes.
-fn run(state: AppState, bot: String) {
-    if !running().insert(bot.clone()) {
-        return;
-    }
-    /// Off the list however the loop ends (a panic included), so it can start again.
-    struct Done(String);
-    impl Drop for Done {
-        fn drop(&mut self) { running().remove(&self.0); }
-    }
-    tokio::spawn(async move {
-        let _done = Done(bot.clone());
-        let mut current_scenario: Option<Scenario> = None;
-        let mut cursors: HashMap<String, String> = HashMap::new();
-        loop {
-            let Some(spec) = spec_of(&bot) else { break };
-            if !state.directory.is_bot(&bot) {
-                break;
-            }
-            let q = state.bot_queue(&bot);
-            let batch: Vec<BotUpdate> = {
-                let notify = q.lock().await.notify.clone();
-                let wait = notify.notified();
-                let mut g = q.lock().await;
-                if g.updates.is_empty() {
-                    drop(g);
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), wait).await;
-                    q.lock().await.updates.drain(..).collect()
-                } else {
-                    g.updates.drain(..).collect()
-                }
+/// Worker is bound to a durable lineage. Queue acquisition and draining
+/// happen under the stripe with the generation verified, never while
+/// waiting for updates or querying a remote entitlement.
+fn run(state:AppState,bot:String,generation:String){
+    let key=(bot.clone(),generation.clone());
+    if !running().insert(key.clone()){return}
+    struct Done(Option<(String,String)>);
+    impl Done{fn finish(&mut self){if let Some(key)=self.0.take(){running().remove(&key);}}}
+    impl Drop for Done{fn drop(&mut self){self.finish();}}
+    tokio::spawn(async move{
+        let mut done=Done(Some(key.clone()));
+        let mut current_scenario:Option<Scenario>=None;
+        let mut cursors:HashMap<String,String>=HashMap::new();
+        loop{
+            let (q,snapshot)={
+                let _guard=lifecycle(&bot).await;
+                let Some(spec)=spec_of(&state,&bot,&generation) else{
+                    done.finish();return;
+                };
+                (state.bot_queue(&bot),spec)
             };
-            if batch.is_empty() { continue; }
-            if current_scenario != spec.scenario {
-                current_scenario.clone_from(&spec.scenario);
-                cursors.clear();
-            }
-            let pro = if spec.scenario.is_some() { pro_enabled(&state, &bot).await } else { false };
-            for u in batch {
-                // Bot to bot: no answer (two made bots would talk forever).
-                if u.from_bot {
-                    continue;
-                }
-                if let Some(scenario) = &spec.scenario {
-                    if pro {
-                        if cursors.len() >= 10_000 && !cursors.contains_key(&u.from) { cursors.clear(); }
-                        let cursor = cursors.entry(u.from.clone()).or_default();
-                        for text in scenario.advance(cursor, &u, &bot) {
-                            crate::bot_deliver_text(&state, &bot, &u.from, &text).await;
+            let notify=q.lock().await.notify.clone();
+            let wait=notify.notified();
+            if q.lock().await.updates.is_empty(){let _=tokio::time::timeout(std::time::Duration::from_secs(10),wait).await;}
+            // May involve an external stars lookup; never hold a name stripe
+            // or SQLite mutex over this await.
+            let pro=if snapshot.scenario.is_some(){Some(pro_enabled(&state,&bot).await)}else{None};
+            let _guard=lifecycle(&bot).await;
+            let Some(spec)=spec_of(&state,&bot,&generation) else{
+                done.finish();return;
+            };
+            if spec.scenario.is_some()&&pro.is_none(){continue}
+            // A queue retired by delete/recreate must not be drained again
+            // and the previous worker must never drain a replacement queue.
+            if !state.bot_queues.get(&bot).is_some_and(|entry|std::sync::Arc::ptr_eq(entry.value(),&q)){continue}
+            let batch:Vec<BotUpdate>=q.lock().await.updates.drain(..).collect();
+            if batch.is_empty(){continue}
+            if current_scenario!=spec.scenario{current_scenario.clone_from(&spec.scenario);cursors.clear();}
+            for u in batch{
+                if u.from_bot{continue}
+                if let Some(scenario)=&spec.scenario{
+                    if pro==Some(true){
+                        if cursors.len()>=10_000&&!cursors.contains_key(&u.from){cursors.clear();}
+                        let cursor=cursors.entry(u.from.clone()).or_default();
+                        for text in scenario.advance(cursor,&u,&bot){
+                            // Local delivery is enqueued under the stripe;
+                            // federation forwarding is spawned by deliver().
+                            if state.directory.bot_incarnation(&bot).as_deref()!=Some(generation.as_str()){return}
+                            crate::bot_deliver_text(&state,&bot,&u.from,&text).await;
                         }
                     }
                     continue;
                 }
-                if let Some(r) = pick(&spec, &bot, &u) {
-                    crate::bot_deliver_text(&state, &bot, &u.from, &render(r)).await;
+                if let Some(r)=pick(&spec,&bot,&u){
+                    if state.directory.bot_incarnation(&bot).as_deref()!=Some(generation.as_str()){return}
+                    crate::bot_deliver_text(&state,&bot,&u.from,&render(r)).await;
                 }
             }
         }
     });
 }
 
-/// Started with the relay: every made bot answers again (and its menu is back:
-/// commands live in memory).
-pub fn spawn(state: AppState) {
-    let all: Vec<(String, Spec)> = specs().read().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    tokio::spawn(async move {
-        for (bot, s) in all {
-            if state.directory.is_bot(&bot) {
-                publish(&state, &bot, &s).await;
-                run(state.clone(), bot);
+/// Unbound pre-lineage JSON stays untouched as a quarantine copy. It may
+/// have belonged to a deleted account; never disclose/execute/adopt it on
+/// the basis of a reusable name. An admin can verify its historical
+/// ownership offline and the current owner can configure a fresh spec.
+pub fn spawn(state:AppState){
+    if std::path::Path::new(FILE).exists(){
+        tracing::warn!("legacy bot constructor JSON quarantined in place; verify historical ownership offline before owner reconfiguration");
+    }
+    let all=state.directory.bot_spec_lineages();
+    tokio::spawn(async move{
+        for(bot,generation)in all{
+            let _guard=lifecycle(&bot).await;
+            if let Some(s)=spec_of(&state,&bot,&generation){
+                publish(&state,&bot,&s);run(state.clone(),bot,generation);
             }
         }
     });
 }
 
-type Err = (StatusCode, String);
-
-pub async fn spec_get(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, Err> {
-    let bot = crate::bot_auth(&state, &headers, "").await?;
-    Ok(Json(spec_of(&bot).map(|s| json!(s)).unwrap_or(Value::Null)))
+type Err=(StatusCode,String);
+async fn get_spec(state:AppState,lease:Lease)->Result<Json<Value>,Err>{
+    let _guard=lifecycle(&lease.bot).await;
+    if !lease.valid(&state){return Err(lease.stale())}
+    Ok(Json(spec_of(&state,&lease.bot,&lease.generation).map(|s|json!(s)).unwrap_or(Value::Null)))
 }
 
-pub async fn spec_put(State(state): State<AppState>, headers: HeaderMap, Json(s): Json<Spec>) -> Result<StatusCode, Err> {
-    let bot = crate::bot_auth(&state, &headers, "").await?;
-    if s.scenario.is_none() && spec_of(&bot).is_some_and(|spec| spec.scenario.is_some()) {
-        return Err((StatusCode::CONFLICT, "edit the Pro scenario from your account".into()));
+pub async fn spec_get(State(state):State<AppState>,headers:HeaderMap)->Result<Json<Value>,Err>{
+    let lease=token_lease(&state,&headers).await?;get_spec(state,lease).await
+}
+pub async fn spec_put(State(state):State<AppState>,headers:HeaderMap,Json(s):Json<Spec>)->Result<StatusCode,Err>{
+    let lease=token_lease(&state,&headers).await?;put_spec(state,lease,s).await
+}
+async fn pro_enabled(state:&AppState,bot:&str)->bool{
+    let Some(owner)=state.directory.bot_owner_name(bot)else{return false};
+    crate::quota::paid(crate::quota::tier_of_user(state,&owner).await)
+}
+async fn put_spec(state:AppState,lease:Lease,s:Spec)->Result<StatusCode,Err>{
+    let s=clean(s).map_err(|e|(StatusCode::BAD_REQUEST,e))?;
+    // A revoked token/old owner cannot use a delayed entitlement response
+    // to write a replacement bot. Revalidate and commit under the guard.
+    if s.scenario.is_some()&&!pro_enabled(&state,&lease.bot).await{return Err((StatusCode::FORBIDDEN,"Stars subscription required".into()))}
+    let _guard=lifecycle(&lease.bot).await;
+    if !lease.valid(&state){return Err(lease.stale())}
+    if matches!(&lease.principal,Principal::Token(_))&&s.scenario.is_none()&&spec_of(&state,&lease.bot,&lease.generation).is_some_and(|old|old.scenario.is_some()){
+        return Err((StatusCode::CONFLICT,"edit the Pro scenario from your account".into()))
     }
-    put_spec(state, bot, s).await
-}
-
-async fn pro_enabled(state: &AppState, bot: &str) -> bool {
-    let Some(owner) = state.directory.bot_owner_name(bot) else { return false; };
-    crate::quota::paid(crate::quota::tier_of_user(state, &owner).await)
-}
-
-async fn put_spec(state: AppState, bot: String, s: Spec) -> Result<StatusCode, Err> {
-    if s.scenario.is_some() && !pro_enabled(&state, &bot).await {
-        return Err((StatusCode::FORBIDDEN, "Stars subscription required".into()));
-    }
-    let s = clean(s).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    specs().write().unwrap_or_else(|e| e.into_inner()).insert(bot.clone(), s.clone());
-    save();
-    publish(&state, &bot, &s).await;
-    run(state, bot);
+    let raw=serde_json::to_string(&s).map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"could not encode constructor".into()))?;
+    lease.commit(&state,Some(&raw))?;
+    publish(&state,&lease.bot,&s);
+    run(state,lease.bot,lease.generation);
     Ok(StatusCode::NO_CONTENT)
 }
-
-/// Back to a bot run by its own program (or none): the relay stops answering.
-pub async fn spec_delete(State(state): State<AppState>, headers: HeaderMap) -> Result<StatusCode, Err> {
-    let bot = crate::bot_auth(&state, &headers, "").await?;
-    forget(&bot);
-    state.tg.commands.remove(&bot);
+async fn delete_spec(state:AppState,lease:Lease)->Result<StatusCode,Err>{
+    let _guard=lifecycle(&lease.bot).await;
+    lease.commit(&state,None)?;
+    state.tg.commands.remove(&lease.bot);
     Ok(StatusCode::NO_CONTENT)
 }
-
-fn owned_bot(state: &AppState, dh: &[u8; 32], name: String) -> Result<String, Err> {
-    let name = name.to_ascii_lowercase();
-    let owner = state.directory.bot_account_identity(dh);
-    if state.directory.bot_owner(&name).as_deref() != Some(owner.as_slice()) {
-        return Err((StatusCode::NOT_FOUND, "bot not found".into()));
-    }
-    Ok(name)
+pub async fn spec_delete(State(state):State<AppState>,headers:HeaderMap)->Result<StatusCode,Err>{
+    let lease=token_lease(&state,&headers).await?;delete_spec(state,lease).await
 }
-
-pub async fn owner_get(State(state): State<AppState>, crate::Caller(dh): crate::Caller, Path(name): Path<String>) -> Result<Json<Value>, Err> {
-    let bot = owned_bot(&state, &dh, name)?;
-    Ok(Json(spec_of(&bot).map(|s| json!(s)).unwrap_or(Value::Null)))
+pub async fn owner_get(State(state):State<AppState>,crate::Caller(dh):crate::Caller,Path(name):Path<String>)->Result<Json<Value>,Err>{
+    let lease=owner_lease(&state,dh,name).await?;get_spec(state,lease).await
 }
-
-pub async fn owner_put(State(state): State<AppState>, crate::Caller(dh): crate::Caller, Path(name): Path<String>, Json(spec): Json<Spec>) -> Result<StatusCode, Err> {
-    let bot = owned_bot(&state, &dh, name)?;
-    put_spec(state, bot, spec).await
+pub async fn owner_put(State(state):State<AppState>,crate::Caller(dh):crate::Caller,Path(name):Path<String>,Json(spec):Json<Spec>)->Result<StatusCode,Err>{
+    let lease=owner_lease(&state,dh,name).await?;put_spec(state,lease,spec).await
 }
-
-pub async fn owner_delete(State(state): State<AppState>, crate::Caller(dh): crate::Caller, Path(name): Path<String>) -> Result<StatusCode, Err> {
-    let bot = owned_bot(&state, &dh, name)?;
-    forget(&bot);
-    state.tg.commands.remove(&bot);
-    Ok(StatusCode::NO_CONTENT)
-}
-
-/// The bot was deleted: its spec goes too.
-pub fn forget(bot: &str) {
-    if specs().write().unwrap_or_else(|e| e.into_inner()).remove(bot).is_some() {
-        save();
-    }
+pub async fn owner_delete(State(state):State<AppState>,crate::Caller(dh):crate::Caller,Path(name):Path<String>)->Result<StatusCode,Err>{
+    let lease=owner_lease(&state,dh,name).await?;delete_spec(state,lease).await
 }
 
 #[cfg(test)]
@@ -552,6 +557,89 @@ mod tests {
         assert!(out.starts_with(crate::tgapi::KB_PREFIX));
         assert!(out.contains(r#""cb":"go:prices""#) && out.ends_with("\nHi"));
         assert_eq!(render(&r("plain")), "plain");
+    }
+
+    /// Deterministically interleave a stale authorized constructor request
+    /// with replacement ownership. Exercise the actual commit and worker,
+    /// not a mock cache. This test uses only an isolated temporary directory.
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    async fn constructor_lifecycle_stale_lease_and_worker() {
+        use crate::directory::Directory;
+        let tmp=tempfile::tempdir().unwrap();
+        let mut state=AppState::isolated(tmp.path().join("blobs"),None);
+        let db_path=tmp.path().join("lineage.sqlite");
+        state.directory=std::sync::Arc::new(Directory::open_path(db_path.to_str().unwrap()).unwrap());
+        let name="qa_lifecycle";
+        let a=[7u8;32];let b=[8u8;32];
+        let old_token=state.directory.register_bot(name,&a,"Alice bot").unwrap();
+        let alice=Lease::new(&state,name.into(),Principal::Owner(a)).unwrap();
+        let old_key=Lease::new(&state,name.into(),Principal::Token(old_token.clone())).unwrap();
+        let first=alice.generation.clone();
+        alice.commit(&state,Some(&serde_json::to_string(&spec()).unwrap())).unwrap();
+        let rotated=state.directory.register_bot(name,&a,"Alice bot").unwrap();
+        assert_eq!(state.directory.bot_incarnation(name).as_deref(),Some(first.as_str()));
+        assert!(old_key.commit(&state,Some("{}")).is_err());
+        assert!(old_key.commit(&state,None).is_err());
+        let rotated_lease=Lease::new(&state,name.into(),Principal::Token(rotated)).unwrap();
+        assert_eq!(rotated_lease.generation,first);
+        assert!(spec_of(&state,name,&first).is_some());
+        // Real DB reopened: lineage and bound spec survive restart.
+        let reopened=Directory::open_path(db_path.to_str().unwrap()).unwrap();
+        assert_eq!(reopened.bot_incarnation(name).as_deref(),Some(first.as_str()));
+        assert!(reopened.bot_spec_json(name,&first).is_some());drop(reopened);
+
+        // Start actual old worker, wait until it holds the OLD queue and is
+        // waiting, then replace the bot while holding the same lifecycle
+        // stripe. No old worker may drain/dispatch into Bob's incarnation.
+        run(state.clone(),name.into(),first.clone());
+        tokio::time::timeout(std::time::Duration::from_secs(3),async{
+            while !state.bot_queues.contains_key(name){tokio::task::yield_now().await;}
+        }).await.unwrap();
+        let old_queue=state.bot_queue(name);
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let bob_generation;
+        let new_queue;
+        {
+            let _guard=lifecycle(name).await;
+            // Alice's pre-authorized PUT/DELETE lease remains alive, but not
+            // valid after deletion. Bob takes the same public username.
+            state.directory.delete_bot(name,&a).unwrap();
+            state.bot_queues.remove(name);
+            state.directory.register_bot(name,&b,"Bob bot").unwrap();
+            let bob=Lease::new(&state,name.into(),Principal::Owner(b)).unwrap();
+            bob_generation=bob.generation.clone();assert_ne!(bob_generation,first);
+            assert!(spec_of(&state,name,&bob_generation).is_none());
+            let mut fresh=spec();fresh.about="Bob only".into();
+            bob.commit(&state,Some(&serde_json::to_string(&fresh).unwrap())).unwrap();
+            assert!(alice.commit(&state,Some("{}")).is_err());
+            assert!(alice.commit(&state,None).is_err());
+            assert!(rotated_lease.commit(&state,Some("{}")).is_err());
+            assert!(rotated_lease.commit(&state,None).is_err());
+            assert_eq!(spec_of(&state,name,&bob_generation).unwrap().about,"Bob only");
+            new_queue=state.bot_queue(name);
+            assert!(!std::sync::Arc::ptr_eq(&old_queue,&new_queue));
+            new_queue.lock().await.updates.push_back(upd("/start",None));
+            let mut old=old_queue.lock().await;old.updates.push_back(upd("/start",None));old.notify.notify_waiters();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(12),async{
+            while running().contains(&(name.to_string(),first.clone())){tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
+        }).await.unwrap();
+        assert_eq!(new_queue.lock().await.updates.len(),1,"old worker cannot drain replacement queue");
+        assert_eq!(old_queue.lock().await.updates.len(),1,"old worker cannot dispatch a retired batch");
+        assert_eq!(state.directory.inbox_len("u"),0,"old worker must not send");
+        assert!(spec_of(&state,name,&first).is_none());
+        assert_eq!(spec_of(&state,name,&bob_generation).unwrap().about,"Bob only");
+
+        // Even a same-owner recreation has a new lineage although public
+        // UID is deterministic. An old Bob lease cannot mutate the new bot.
+        let bob=Lease::new(&state,name.into(),Principal::Owner(b)).unwrap();
+        let uid=state.directory.uid_of(name);
+        state.directory.delete_bot(name,&b).unwrap();
+        state.directory.register_bot(name,&b,"Bob again").unwrap();
+        assert_eq!(state.directory.uid_of(name),uid);
+        assert_ne!(state.directory.bot_incarnation(name).as_deref(),Some(bob_generation.as_str()));
+        assert!(bob.commit(&state,Some("{}")).is_err());
+        assert!(bob.commit(&state,None).is_err());
     }
 
     #[test]

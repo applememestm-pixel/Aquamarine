@@ -214,8 +214,10 @@ export interface Settings {
   /** Telegram's day / night themes: what "Night mode" / "Day mode" switches
    *  to — the theme last used in that mode (preset, palette, own colours). */
   dayNight?: Partial<Record<"light" | "dark", { mode: Mode; palette: string; themePreset?: string; customColors?: Record<string, string>; bubbleOut?: string; bubbleIn?: string }>>;
-  /** Opacity of block backgrounds, 0.3–1 (wallpaper shows through). */
-  alphas?: { bubbles?: number; panels?: number; inputs?: number };
+  /** Last resolved appearance while mode=auto; keeps edits with the actual day/night look. */
+  autoBase?: "light" | "dark";
+  /** Opacity of block/ordinary control fills, 0–1. Foreground remains opaque. */
+  alphas?: { bubbles?: number; panels?: number; inputs?: number; buttons?: number };
   // --- Chat look & media ---
   stickerSize: number;     // px
   mediaMaxWidth: number;   // px, photos / GIFs / videos in bubbles
@@ -376,16 +378,81 @@ if (typeof window !== "undefined" && PHONE_UA) {
   window.addEventListener("orientationchange", () => setTimeout(() => applyUiScale(uiScaleNow, true), 250));
 }
 
-/** The complete theme in effect. CeZeOs follows the light/dark/auto mode
- *  (its two looks are one theme); other presets have a fixed mode. */
-function presetOf(s: Settings): ThemePreset | undefined {
-  if (!s.themePreset) return undefined;
-  if (s.themePreset.startsWith("wave-") && s.mode === "auto") return THEMES.find(x => x.id === (window.matchMedia("(prefers-color-scheme: light)").matches ? "wave-light" : "wave-dark"));
-  if (s.themePreset.startsWith("cezeos")) {
-    const light = s.mode === "auto" ? !!window.matchMedia?.("(prefers-color-scheme: light)").matches : s.mode === "light";
-    return THEMES.find((x) => x.id === (light ? "cezeos-light" : "cezeos"));
-  }
-  return THEMES.find((x) => x.id === s.themePreset);
+type DayMode = "light" | "dark";
+const deviceMode = (): DayMode => typeof window !== "undefined" && !!window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+const byId = (id?: string) => THEMES.find(x => x.id === id);
+const PAIRS: readonly (readonly [string,string])[] = [
+  ["wave-dark","wave-light"], ["classic-dark","classic-light"], ["cezeos","cezeos-light"],
+  ["github-dark","github-light"], ["vscode-dark","vscode-light"], ["solarized-dark","solarized-light"],
+  ["tg-night","tg-day"], ["catppuccin-mocha","catppuccin-latte"],
+];
+function pairedPreset(id: string | undefined, mode: DayMode): string {
+  if (!id) return "";
+  const own = byId(id);
+  if (own?.mode === mode) return id;
+  const pair = PAIRS.find(p => p.includes(id));
+  return pair ? (byId(pair[0])?.mode === mode ? pair[0] : pair[1]) : "";
+}
+/** Saved theme fields intentionally exclude device-wide UI/opacity, wallpapers and behavior. */
+function rememberLook(s: Settings, mode: DayMode) {
+  return { mode, palette: s.palette, themePreset: s.themePreset ?? "", customColors: s.customColors, bubbleOut: s.bubbleOut, bubbleIn: s.bubbleIn };
+}
+function changeLook(s: Settings, from: DayMode, to: DayMode): Settings {
+  if (from === to) return s;
+  const saved = s.dayNight?.[to];
+  const valid = saved && typeof saved === "object" && !Array.isArray(saved) && typeof saved.palette === "string" && (!saved.themePreset || byId(saved.themePreset)?.mode === to);
+  const next = valid ? saved : { mode: to, palette: s.palette, themePreset: pairedPreset(s.themePreset,to), customColors: undefined, bubbleOut: undefined, bubbleIn: undefined };
+  return { ...s, ...next, themePreset: next.themePreset ?? "", dayNight: { ...s.dayNight, [from]: rememberLook(s,from) } };
+}
+function syncAuto(s: Settings): Settings {
+  if (s.mode !== "auto") return s;
+  const now = deviceMode();
+  const from = s.autoBase === "dark" || s.autoBase === "light" ? s.autoBase : byId(s.themePreset)?.mode ?? now;
+  const switched = changeLook(s,from,now);
+  if (switched === s && s.autoBase === now && (!s.themePreset || byId(s.themePreset)?.mode === now)) return s;
+  return { ...switched, mode: "auto", autoBase: now, themePreset: pairedPreset(switched.themePreset,now) };
+}
+/** Fixed preset selection and Mode share one source of truth. */
+export function selectTheme(id: string) {
+  const p = byId(id);
+  if (id && !p) return;
+  settings.update(original => {
+    const s = syncAuto(original), from = shownMode(s), to = p?.mode ?? from;
+    // Tapping the already-selected card must not silently discard edits to it.
+    if ((activeTheme(s)?.id ?? "") === id) return s.mode === "auto" ? { ...s, mode: to, autoBase: undefined, themePreset: id } : s;
+    return { ...s, mode: to, autoBase: undefined, themePreset: id, customColors: {}, bubbleOut: undefined, bubbleIn: undefined,
+      dayNight: from === to ? s.dayNight : { ...s.dayNight, [from]: rememberLook(s,from) } };
+  });
+}
+export function setThemeMode(mode: Mode) {
+  settings.update(original => {
+    const s = syncAuto(original), from = shownMode(s);
+    if (mode === "auto") return syncAuto({ ...s, mode: "auto", autoBase: from });
+    const next=changeLook(s,from,mode);return { ...next, mode, autoBase: undefined, themePreset: pairedPreset(next.themePreset,mode) };
+  });
+}
+/** Actual effective preset (used by the editor, selected card and palette). */
+export function activeTheme(s: Settings): ThemePreset | undefined {
+  const current = syncAuto(s), mode = shownMode(current);
+  return byId(pairedPreset(current.themePreset,mode));
+}
+export function themeColor(s: Settings,key:string,dark:string,light:string): string {
+  const current=syncAuto(s), preset=activeTheme(current), p=PALETTES.find(x=>x.id===current.palette)??PALETTES[0];
+  return current.customColors?.[key] ?? preset?.colors[key] ?? (key==="--accent"?p.accent:key==="--accent-2"?p.accent2:shownMode(current)==="light"?light:dark);
+}
+export function selectedPalette(s: Settings,id:string): boolean {
+  const p=PALETTES.find(x=>x.id===id);return !!p&&themeColor(s,"--accent","","").toLowerCase()===p.accent.toLowerCase()&&themeColor(s,"--accent-2","","").toLowerCase()===p.accent2.toLowerCase();
+}
+export function normalizeTheme(s: Settings): Settings {
+  if (!["dark","light","auto"].includes(s.mode)) s={...s,mode:"dark"};
+  if (s.themePreset && !byId(s.themePreset)) s={...s,themePreset:""};
+  if (s.dayNight && (typeof s.dayNight!=="object"||Array.isArray(s.dayNight))) s={...s,dayNight:undefined};
+  if (s.mode === "auto") return syncAuto(s);
+  // The old selector stored a contradictory mode when picking a fixed preset.
+  // Respect the chosen preset on migration, including the former CeZeOs alias.
+  if (s.themePreset === "cezeos" && s.mode === "light") return {...s,themePreset:"cezeos-light",autoBase:undefined};
+  const p=byId(s.themePreset);
+  return p && p.mode !== s.mode ? {...s,mode:p.mode,autoBase:undefined} : s;
 }
 
 const KEY = "aqua-settings";
@@ -396,6 +463,9 @@ function load(): Settings {
     if (!raw) return { ...DEFAULTS };
     const parsed = JSON.parse(raw) as Partial<Settings>;
     const s = { ...DEFAULTS, ...parsed };
+    // A deliberately selected built-in theme was serialized without its old
+    // undefined property. Preserve that choice instead of reselecting Wave.
+    if (!Object.hasOwn(parsed,"themePreset") && (parsed.cezeosV1 || parsed.customColors || (parsed.palette && parsed.palette!=="aqua"))) s.themePreset = "";
     // 1.0.61: notifications are on by default (they used to start off, so
     // nobody saw them). Once; switching them off afterwards sticks.
     if (!parsed.notifyOnV2) { s.notifyDesktop = true; s.notifyOnV2 = true; }
@@ -409,7 +479,7 @@ function load(): Settings {
       }
       s.cezeosV1 = true;
     }
-    return s;
+    return normalizeTheme(s);
   } catch {
     return { ...DEFAULTS };
   }
@@ -425,7 +495,7 @@ export function previewAppearance(draft: Partial<Settings> | null) {
 }
 
 function applyAppearance(s: Settings) {
-  apply(appearanceDraft ? { ...s, ...appearanceDraft } : s);
+  apply(syncAuto(appearanceDraft ? { ...s, ...appearanceDraft } : s));
 }
 
 settings.subscribe((s) => {
@@ -439,13 +509,9 @@ function apply(s: Settings) {
   const root = document.documentElement;
 
   // Resolve mode (auto → prefers-color-scheme)
-  const preset = presetOf(s);
+  const preset = activeTheme(s);
   const classic = preset?.id.startsWith("classic-") ?? false;
-  const presetMode = preset?.mode;
-  const effectiveMode: Exclude<Mode, "auto"> = presetMode ??
-    (s.mode === "auto"
-      ? (window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark")
-      : s.mode);
+  const effectiveMode = shownMode(s);
 
   root.dataset.theme = effectiveMode;
   root.classList.toggle("classic-chat", classic);
@@ -469,9 +535,12 @@ function apply(s: Settings) {
   root.style.setProperty("--accent-2",     p.accent2);
   root.style.setProperty("--accent-soft",  p.accentSoft);
   root.style.setProperty("--accent-glow",  p.accentGlow);
+  root.style.setProperty("--accent-strong", p.accent);
+  root.style.setProperty("--accent-2-glow", hexToRgba(p.accent2,0.35));
 
   // Dark vs light surfaces
   if (effectiveMode === "light") {
+    root.style.setProperty("--bg-void",       "#EEF0F6");
     root.style.setProperty("--bg-shell",      "#F7F8FB");
     root.style.setProperty("--bg-rail",       "#EEF0F6");
     root.style.setProperty("--bg-list",       "#F2F3F8");
@@ -491,6 +560,7 @@ function apply(s: Settings) {
     root.style.setProperty("--fg-dim",        "#8A91A0");
   } else {
     // Restore dark defaults (same values as the baked-in :root styles)
+    root.style.setProperty("--bg-void",       "#06070C");
     root.style.setProperty("--bg-shell",      "#0C0F17");
     root.style.setProperty("--bg-rail",       "#070A12");
     root.style.setProperty("--bg-list",       "#0A0D15");
@@ -558,6 +628,10 @@ function apply(s: Settings) {
     const value = custom[key];
     if (value) root.style.setProperty(key, value);
   }
+  // The editor labels this as Inputs / cards; do not leave raised cards
+  // using an old preset when the input/card colour is explicitly overridden.
+  if(custom["--bg-input"]&&!custom["--bg-surface"])root.style.setProperty("--bg-surface",custom["--bg-input"]);
+  if(custom["--bg-input"]&&!custom["--bg-surface-2"])root.style.setProperty("--bg-surface-2",custom["--bg-input"]);
   // If the accent was customised, keep the soft/glow halos in step so
   // hovers and shadows match the new colour instead of the old teal.
   if (custom["--accent"]) {
@@ -566,24 +640,39 @@ function apply(s: Settings) {
     root.style.setProperty("--accent-strong", custom["--accent"]);
   }
 
-  // --- Transparency of blocks (wallpaper shows through) ---
-  const a = classic ? {} : s.alphas ?? {};
+  if (custom["--accent-2"]) root.style.setProperty("--accent-2-glow",hexToRgba(custom["--accent-2"],0.35));
+  // Save the opaque source colours before transparency. Button foreground
+  // is calculated from the actual theme and composited fills, not mode names.
+  const a = s.alphas ?? {};
+  const opacity = (n:number|undefined) => Number.isFinite(n) ? Math.max(0,Math.min(1,n!)) : 1;
+  const buttonAlpha = opacity(a.buttons ?? a.inputs);
+  const color = (key:string) => root.style.getPropertyValue(key).trim();
+  const accent=color("--accent"), shell=color("--bg-shell"), surface=color("--bg-surface");
+  root.style.setProperty("--bg-surface-solid",surface);
+  root.style.setProperty("--button-a",`${Math.round(buttonAlpha*100)}%`);
+  root.style.setProperty("--button-accent-fill",`color-mix(in srgb, ${accent} var(--button-a), transparent)`);
+  root.style.setProperty("--button-neutral-fill",`color-mix(in srgb, ${surface} var(--button-a), transparent)`);
+  root.style.setProperty("--button-accent-fg",contrastOnFill(accent,[shell,surface,color("--bg-list"),color("--bg-input")],buttonAlpha,effectiveMode));
+  root.style.setProperty("--on-accent",contrastOnFill(accent,[shell],1,effectiveMode));
+  root.classList.toggle("button-transparency",buttonAlpha<0.999);
   const fade = (key: string, alpha: number | undefined) => {
-    if (alpha == null || alpha >= 0.999) return;
+    const n=opacity(alpha); if (n >= 0.999) return;
     const cur = root.style.getPropertyValue(key).trim();
-    if (/^#[0-9a-f]{6}$/i.test(cur)) root.style.setProperty(key, hexToRgba(cur, Math.max(0, alpha)));
+    if (cur) root.style.setProperty(key,`color-mix(in srgb, ${cur} ${Math.round(n*100)}%, transparent)`);
   };
   fade("--bg-bubble-in", a.bubbles);
   fade("--bg-list", a.panels);
   fade("--bg-rail", a.panels);
   fade("--bg-input", a.inputs);
+  fade("--bg-surface", a.inputs);
+  fade("--bg-surface-2", a.inputs);
 
   // --- Chat look ---
   root.style.setProperty("--sticker-size", `${s.stickerSize ?? 128}px`);
   root.style.setProperty("--media-max", `${s.mediaMaxWidth ?? 360}px`);
   root.style.setProperty("--bubble-r", `${s.bubbleRadius ?? 14}px`);
   root.classList.toggle("no-autoplay-stickers", s.autoplayStickers === false);
-  root.classList.toggle("glass-menus", !classic && !!s.glassMenus);
+  root.classList.toggle("glass-menus", !!s.glassMenus);
   root.classList.toggle("contrast-rows", !!s.contrastRows);
   root.style.setProperty("--rk", String(s.corners ?? 1));
   const pct = (v: number | undefined) => `${Math.max(0, Math.min(50, v ?? 50))}%`;
@@ -594,7 +683,7 @@ function apply(s: Settings) {
   // Glass panels are a phone thing: a PC never turns them on, even when the
   // setting came over from a phone (backup / settings sync).
   // On by default (one look for header, message field and tab bar); off only when switched off.
-  const glass = !classic && (s.glass ?? true);
+  const glass = s.glass ?? true;
   root.classList.toggle("glass", glass && IS_MOBILE);
   root.classList.toggle("panels-square", s.panelShape === "square");
   if (glass) {
@@ -610,6 +699,19 @@ function apply(s: Settings) {
 
   // Custom UI font loaded from a file the user picked.
   applyCustomFont(s);
+}
+
+/** Choose black/white by worst-case WCAG contrast over common actual surfaces.
+ * Custom photos are unbounded, but text remains opaque and has an outline at low fill. */
+function contrastOnFill(accent:string,surfaces:string[],alpha:number,mode:DayMode):string {
+  const rgb=(v:string):number[]|null=>{const m=/^#([0-9a-f]{6}|[0-9a-f]{3})$/i.exec(v.trim());if(!m)return null;const x=m[1].length===3?m[1].split("").map(c=>c+c).join(""):m[1];return [0,2,4].map(i=>parseInt(x.slice(i,i+2),16));};
+  const lum=(v:number[])=>v.map(x=>{const c=x/255;return c<=.04045?c/12.92:((c+.055)/1.055)**2.4;}).reduce((sum,c,i)=>sum+c*[.2126,.7152,.0722][i],0);
+  const fg=rgb(accent);if(!fg)return mode==="light"?"#111318":"#ffffff";
+  const backgrounds=surfaces.map(x=>rgb(x)).filter((x): x is number[]=>!!x);
+  if(!backgrounds.length) backgrounds.push(mode==="light"?[255,255,255]:[20,24,31]);
+  const l=backgrounds.map(bg=>lum(bg.map((c,i)=>c*(1-alpha)+fg[i]*alpha)));
+  const black=Math.min(...l.map(v=>(v+.05)/.05));const white=Math.min(...l.map(v=>1.05/(v+.05)));
+  return black>=white?"#000000":"#ffffff";
 }
 
 /** Turn "#RRGGBB" into "rgba(r,g,b,a)". Falls back to the input on
@@ -657,7 +759,7 @@ export function initTheme() {
   if (typeof window !== "undefined" && window.matchMedia) {
     const mq = window.matchMedia("(prefers-color-scheme: light)");
     const listener = () => {
-      if (get(settings).mode === "auto") applyAppearance(get(settings));
+      if (get(settings).mode === "auto") settings.update(syncAuto);
     };
     try { mq.addEventListener("change", listener); } catch { mq.addListener(listener); }
   }
@@ -751,26 +853,10 @@ export async function migrateCustomWallpaper(save: (name: string, bytes: number[
   }
 }
 
-/** The mode the interface shows now (a theme preset decides it when on). */
-export function shownMode(s: Settings): "light" | "dark" {
-  const presetMode = presetOf(s)?.mode;
-  return presetMode ?? (s.mode === "auto" ? (window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark") : s.mode);
+/** The mode the interface actually shows, same source as selector and CSS. */
+export function shownMode(s: Settings): DayMode {
+  return s.mode === "auto" ? deviceMode() : s.mode;
 }
 
-/** "Night mode" / "Day mode" (Telegram): keep the current look as this
- *  mode's theme and put on the other mode's — the one last used there, or
- *  the built-in look in that mode. Before, it only changed `mode`, which a
- *  chosen theme or own colours override — nothing happened with them. */
-export function toggleDayNight() {
-  settings.update((s) => {
-    const from = shownMode(s), to = from === "light" ? "dark" : "light";
-    const keep = { mode: s.mode, palette: s.palette, themePreset: s.themePreset, customColors: s.customColors, bubbleOut: s.bubbleOut, bubbleIn: s.bubbleIn };
-    const saved = s.dayNight?.[to];
-    // A saved look that isn't of that mode any more (its preset changed) isn't used.
-    const usable = saved && shownMode({ ...s, ...saved }) === to ? saved : null;
-    // CeZeOs has a day and a night look of its own: it follows the mode.
-    if (s.themePreset?.startsWith("cezeos") && !usable) return { ...s, mode: to, themePreset: "cezeos", dayNight: { ...s.dayNight, [from]: keep } };
-    const next = usable ?? { mode: to, palette: s.palette, themePreset: s.themePreset?.startsWith("wave-") ? `wave-${to}` : s.themePreset?.startsWith("classic-") ? `classic-${to}` : undefined, customColors: undefined, bubbleOut: undefined, bubbleIn: undefined };
-    return { ...s, ...next, dayNight: { ...s.dayNight, [from]: keep } };
-  });
-}
+/** Day/night quick toggle shares the Appearance Mode transition. */
+export function toggleDayNight() { setThemeMode(shownMode(get(settings)) === "light" ? "dark" : "light"); }

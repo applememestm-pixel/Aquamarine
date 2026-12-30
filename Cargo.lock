@@ -109,6 +109,7 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac",
+ "image",
  "lettre",
  "libc",
  "nu-ansi-term",

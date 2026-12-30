@@ -1,5 +1,6 @@
 import { writable } from "svelte/store";
 import { streamSrc } from "./media";
+import { attachMediaPosition,mediaAccountScope,messagePositionKey } from "./mediaPositions";
 
 export interface CircleIdentity { chatId: string; messageId: string; src: string; allowFloat: boolean }
 interface CircleSession extends CircleIdentity {
@@ -7,6 +8,7 @@ interface CircleSession extends CircleIdentity {
   account: string;
   host: HTMLElement | null;
   source: ReturnType<typeof streamSrc>;
+  position?: ReturnType<typeof attachMediaPosition>;
 }
 export const activeCircle = writable<HTMLVideoElement | null>(null);
 export const floatingCircle = writable<CircleSession | null>(null);
@@ -18,6 +20,7 @@ let visibleChat = "";
 let eligible = false;
 
 function dispose(s: CircleSession) {
+  s.position?.flush();s.position?.destroy();
   s.source.destroy();
   s.video.pause();
   s.video.removeAttribute("src");
@@ -62,7 +65,7 @@ export function stopCircle() {
   activeCircle.set(null);
   floatingCircle.set(null);
   if (!s) return;
-  s.video.pause();
+  s.position?.flush();s.video.pause();
   if (s.host?.isConnected) s.host.append(s.video);
   else dispose(s);
 }
@@ -128,6 +131,7 @@ export function mountCircle(host: HTMLElement, identity: CircleIdentity) {
     video.muted = true;
     const source = streamSrc(video, identity.src);
     s = { ...identity, video, source, host, account };
+    if(identity.allowFloat)s.position=attachMediaPosition(video,messagePositionKey(identity.chatId,identity.messageId),mediaAccountScope());
     video.addEventListener("ended", () => {
       if (active !== s) return;
       // Only currently mounted, ordinary circles in the same visible conversation.
@@ -141,7 +145,7 @@ export function mountCircle(host: HTMLElement, identity: CircleIdentity) {
         : undefined;
       const muted = video.muted;
       stopCircle();
-      if (next) { next.video.muted = muted; next.video.currentTime = 0; toggleCircle(next.video,next); }
+      if (next) { next.video.muted = muted; toggleCircle(next.video,next); }
     });
     host.append(video);
   }
@@ -154,6 +158,8 @@ export function mountCircle(host: HTMLElement, identity: CircleIdentity) {
     update(next: CircleIdentity) {
       // A later policy update (for example a TTL fetched on open) is
       // respected immediately. Never transition a protected note outside.
+      if(!next.allowFloat&&s.position){s.position.destroy();s.position.forget();s.position=undefined;}
+      else if(next.allowFloat&&!s.position)s.position=attachMediaPosition(s.video,messagePositionKey(s.chatId,s.messageId),mediaAccountScope());
       s.allowFloat = next.allowFloat;
       if (active === s && !s.allowFloat && visibleChat !== s.chatId) stopCircle();
     },

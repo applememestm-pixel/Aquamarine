@@ -127,7 +127,7 @@ export function startBgNotify(): () => void {
         if (stopped || !get(lock.lockLoaded) || get(lock.locked)) return;
         const s = get(settings);
         const rules = get(privacy.privacy).messages;
-        const allowed = new Set(get(wrote.wroteTo));
+        const allowed = new Set([...get(wrote.wroteTo)].filter(peer=>!rules.deny.includes(peer)&&!get(ghost.blocked).has(peer)));
         for (const peer of rules.allow) if (!rules.deny.includes(peer)) allowed.add(peer);
         if (rules.who === "contacts") {
           for (const peer of Object.keys(get(contacts.contacts))) if (!rules.deny.includes(peer)) allowed.add(peer);

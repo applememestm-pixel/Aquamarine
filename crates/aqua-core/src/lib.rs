@@ -45,3 +45,5 @@ pub use ratchet::{DoubleRatchet, Header, RatchetError};
 pub use session::{Session, SessionError};
 pub use wire::{BundleUpload, Envelope, InitialMessage, PayloadKind, RelayMessage};
 pub use x3dh::{x3dh_initiator, x3dh_responder, X3DHError};
+
+pub mod sticker_publication;

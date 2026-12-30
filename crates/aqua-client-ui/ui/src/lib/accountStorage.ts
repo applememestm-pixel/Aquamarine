@@ -9,15 +9,33 @@ const DEVICE_KEYS = new Set([
 /** Whose the per-account part of localStorage is (an account slot). */
 export const OWNER = "aqua.acct";
 
-export function snapshot(): string {
+// Component writers register synchronous flushes; account switch captures the
+// latest edits before native code advances the active account pointer.
+const flushers = new Set<() => void>();
+export function registerAccountFlush(flush: () => void): () => void {
+  flushers.add(flush);
+  return () => { flushers.delete(flush); };
+}
+
+export function snapshot(storage: Storage = localStorage): string {
   const out: Record<string, string> = Object.create(null);
-  try {
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && !DEVICE_KEYS.has(k)) out[k] = localStorage.getItem(k) ?? "";
+  const count = storage.length;
+  for (let i = 0; i < count; i++) {
+    const k = storage.key(i);
+    if (k === null) throw new Error("Account storage changed during snapshot");
+    if (!DEVICE_KEYS.has(k)) {
+      const v = storage.getItem(k);
+      if (v === null) throw new Error("Account storage changed during snapshot");
+      out[k] = v;
     }
-  } catch { /* storage blocked */ }
+  }
+  if (storage.length !== count) throw new Error("Account storage changed during snapshot");
   return JSON.stringify(out);
+}
+
+export function prepareAccountSnapshot(storage: Storage = localStorage): string {
+  for (const flush of [...flushers]) flush();
+  return snapshot(storage);
 }
 
 function restore(store: string | null) {

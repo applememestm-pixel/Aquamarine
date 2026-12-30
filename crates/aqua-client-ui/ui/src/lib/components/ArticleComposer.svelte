@@ -11,6 +11,7 @@
    * preview, and a per-chat draft that survives closing the window.
    */
   import { onDestroy, onMount, tick } from "svelte";
+  import { registerAccountFlush } from "../accountStorage";
   import { api, bytesToDataUrl } from "../tauri";
   import type { ArticleMedia } from "../types";
   import { loadActiveMessages, chats } from "../stores";
@@ -108,12 +109,15 @@
     saveTimer = undefined;
     saveDraftNow = undefined;
   }
-  function saveDraft(peer: string, snap: ReturnType<typeof draftSnapshot>) {
+  function saveDraft(peer: string, snap: ReturnType<typeof draftSnapshot>, strict = false) {
     const empty = !snap.title && !snap.subtitle && !snap.body && !snap.cover && !snap.images.length && !snap.media.length;
     try {
       if (empty) localStorage.removeItem(draftKey(peer));
       else localStorage.setItem(draftKey(peer), JSON.stringify(snap));
-    } catch {
+    } catch (error) {
+      // Switching accounts cannot silently discard the most recent edits or
+      // attachments. Keep the editor open and report the storage error.
+      if (strict) throw error;
       // Keep the text if embedded images exceed the storage quota.
       try { localStorage.setItem(draftKey(peer), JSON.stringify({ ...snap, images: [], cover: null })); } catch { /* ignore */ }
     }
@@ -126,7 +130,13 @@
     saveDraftNow = () => { saveDraft(peer, snap); clearPendingSave(); };
     saveTimer = setTimeout(saveDraftNow, 500);
   });
-  onDestroy(() => { saveDraftNow?.(); clearPendingSave(); });
+  const unregisterAccountFlush = registerAccountFlush(() => {
+    if (!composer) return;
+    // Read the live editor, not the delayed 500 ms autosave snapshot.
+    saveDraft(composer.peerId, draftSnapshot(), true);
+    clearPendingSave();
+  });
+  onDestroy(() => { unregisterAccountFlush(); saveDraftNow?.(); clearPendingSave(); });
   function dropDraft(peer: string) { try { localStorage.removeItem(draftKey(peer)); } catch { /* ignore */ } }
 
   // ---------------------------------------------------------------- editing

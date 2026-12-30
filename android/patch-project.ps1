@@ -62,6 +62,18 @@ if ($x -notmatch 'pw.cezeos.tinyasr.ACCESS') {
   $x = ([regex]'<application').Replace($x, '<uses-permission android:name="pw.cezeos.tinyasr.ACCESS" /><queries><package android:name="pw.cezeos.tinyasr" /></queries><application', 1)
   [IO.File]::WriteAllText($m, $x)
 }
+# Explicit custom-scheme browser handoff.
+$x = [IO.File]::ReadAllText($m)
+if ($x -notmatch 'android:host="profile"') {
+  $x = ([regex]'</activity>').Replace($x, '<intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="aqua" android:host="profile" /></intent-filter></activity>', 1)
+  [IO.File]::WriteAllText($m, $x)
+}
+# Exact message-link handoff (separate from profile).
+$x = [IO.File]::ReadAllText($m)
+if ($x -notmatch 'android:host="message"') {
+  $x = ([regex]'</activity>').Replace($x, '<intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="aqua" android:host="message" /></intent-filter></activity>', 1)
+  [IO.File]::WriteAllText($m, $x)
+}
 # 1c. MainActivity that asks for local-network access on Android 17+.
 $x = [IO.File]::ReadAllText($m)
 if ($x -notmatch 'android:enableOnBackInvokedCallback') {
@@ -79,6 +91,7 @@ $ma = Get-ChildItem -Path (Join-Path $app 'src\main\java') -Recurse -Filter Main
 if ($ma) {
   Copy-Item (Join-Path $PSScriptRoot 'MainActivity.kt') $ma.FullName -Force
   Copy-Item (Join-Path $PSScriptRoot 'AquaTinyAsr.kt') (Join-Path $ma.Directory.FullName 'AquaTinyAsr.kt') -Force
+  Copy-Item (Join-Path $PSScriptRoot 'AquaProfileLinks.kt') (Join-Path $ma.Directory.FullName 'AquaProfileLinks.kt') -Force
   Copy-Item (Join-Path $PSScriptRoot 'AquaFilesPlugin.java') (Join-Path $ma.DirectoryName 'AquaFilesPlugin.java') -Force
   Write-Host '[patch] MainActivity requests local network access'
 }
@@ -245,3 +258,6 @@ Write-Host '[patch] done'
 
 python (Join-Path $PSScriptRoot "configure-fcm.py") $app
 if ($LASTEXITCODE -ne 0) { throw "Firebase build configuration failed" }
+
+python (Join-Path $PSScriptRoot "configure-launcher-icons.py") $app
+if ($LASTEXITCODE -ne 0) { throw "Launcher icon configuration failed" }

@@ -10,6 +10,8 @@
 //! On start the server imports `AQUA_DEFAULT_PACKS` (default: the
 //! `eltaller47` reaction pack) in the background, if a token is set.
 
+pub mod owned;
+
 use std::path::{Path, PathBuf};
 
 use axum::{
@@ -820,7 +822,7 @@ pub async fn admin_upload(State(state): State<AppState>, headers: axum::http::He
         return Err(bad("no files"));
     }
     let mut m = match b.to.as_deref().map(short_name).filter(|n| !n.is_empty()) {
-        Some(n) => load_manifest(&n).filter(|m| m.local).ok_or_else(|| bad("no such uploaded pack"))?,
+        Some(n) => { if owned::is_owned(&n) { return Err(bad("personal pack: use owner revision API")); } load_manifest(&n).filter(|m| m.local).ok_or_else(|| bad("no such uploaded pack"))? },
         None => {
             let title = b.title.trim();
             if title.is_empty() {
@@ -955,6 +957,8 @@ pub async fn admin_remove_file(
 pub async fn admin_delete(State(state): State<AppState>, headers: axum::http::HeaderMap, UrlPath(name): UrlPath<String>) -> Result<StatusCode, StatusCode> {
     admin_authed(&state, &headers)?;
     let name = short_name(&name);
+    let lock = pack_lock(&name.to_ascii_lowercase());
+    let _guard = lock.lock().await;
     if name.is_empty() || load_manifest(&name).is_none() {
         return Err(StatusCode::NOT_FOUND);
     }

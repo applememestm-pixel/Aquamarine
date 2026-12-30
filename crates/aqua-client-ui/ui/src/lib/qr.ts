@@ -12,9 +12,10 @@
  *    signing up and passes the code along.
  */
 import qrcode from "qrcode-generator";
+import { looksLikeProfileLink, parseProfileLink } from "./profileLink";
 
 export type QrPayload =
-  | { kind: "user"; username: string; server: string }
+  | { kind: "user"; username: string; server: string; relayKey?: string; uid?: string }
   | { kind: "key"; username: string; code: string }
   | { kind: "server"; url: string }
   | { kind: "join"; url: string; code: string };
@@ -31,6 +32,7 @@ export function keyQr(username: string, code: string): string {
 
 export function parseQr(text: string): QrPayload | null {
   const t = (text ?? "").trim();
+  if (looksLikeProfileLink(t)) { const target = parseProfileLink(t); return target ? { kind: "user", server: "", ...target } : null; }
   const decode = (s: string) => { try { return decodeURIComponent(s); } catch { return null; } };
   // Accept both the current query encoding and older hand-built payloads.
   let m = /^aqua:@([a-z0-9_.]{3,32})(?:\?s=([^&\s]+))?$/i.exec(t);

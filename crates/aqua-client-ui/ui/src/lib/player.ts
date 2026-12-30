@@ -15,6 +15,8 @@ import { writable, get } from "svelte/store";
 export interface Track {
   /** Media URL (data: / blob: / asset:). */
   src: string;
+  resumeKey?: string | false;
+  privatePlayback?: boolean;
   /** Primary label (file name / track title). */
   title: string;
   /** Secondary label (chat name, size, …). */

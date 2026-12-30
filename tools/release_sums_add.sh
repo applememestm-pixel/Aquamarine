@@ -11,6 +11,8 @@
 #   tools/release_sums_add.sh <tag> <file>...
 set -uo pipefail
 tag=$1; shift
+# v2.0.0 uses an atomic signed draft, never unsigned incremental updates.
+[ "${ATOMIC_RELEASE:-false}" != true ] || exit 0
 w=$(mktemp -d)
 hash_of() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum -- "$1" | awk '{print $1}' | tr -d '\\'

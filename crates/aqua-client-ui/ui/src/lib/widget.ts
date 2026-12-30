@@ -12,6 +12,7 @@ import { settings } from "./theme";
 import { tr } from "./i18n";
 import { chatLocks } from "./chatLocks";
 import { locked } from "./lock";
+import { requestIds } from "./privacy";
 
 const ANDROID = typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
 
@@ -19,11 +20,11 @@ export function startWidget(): () => void {
   if (!ANDROID) return () => {};
   let timer: ReturnType<typeof setTimeout> | null = null;
   let last = "";
-  const src = derived([chats, mutedChats, archived, settings, chatLocks, locked], (x) => x);
-  const un = src.subscribe(([list, muted, arch, s, locks, appLocked]) => {
+  const src = derived([chats, mutedChats, archived, settings, chatLocks, locked, requestIds], (x) => x);
+  const un = src.subscribe(([list, muted, arch, s, locks, appLocked, requests]) => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      const unreadChats = list.filter((c) => c.unread > 0 && !muted.has(c.id) && !arch.has(c.id) && !c.id.startsWith("__"));
+      const unreadChats = list.filter((c) => c.unread > 0 && !requests.has(c.id) && !muted.has(c.id) && !arch.has(c.id) && !c.id.startsWith("__"));
       const total = unreadChats.reduce((n, c) => n + c.unread, 0);
       const data = JSON.stringify({
         title: "Aquamarine",

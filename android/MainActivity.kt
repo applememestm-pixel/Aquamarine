@@ -223,6 +223,7 @@ class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    AquaProfileLinks.receive(intent)
     requestLocalNetworkAccess()
     // The answer to the screen-capture prompt: the capture runs in a
     // foreground service of type mediaProjection (required since Android 10,
@@ -284,12 +285,19 @@ class MainActivity : TauriActivity() {
     onBackPressedDispatcher.addCallback(this, backHandler)
   }
 
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    AquaProfileLinks.receive(intent)
+    setIntent(intent)
+  }
+
   // Let the page's viewport tag set the zoom: Settings → Appearance →
   // Interface scale changes its initial-scale (theme.ts), like a browser's
   // page zoom. The tag keeps width=device-width otherwise, so nothing else
   // changes.
   override fun onWebViewCreate(webView: WebView) {
     web = webView
+    AquaProfileLinks.install(webView)
     tinyAsr?.dispose()
     tinyAsr = AquaTinyAsr(this,webView).also { it.install() }
     webView.addJavascriptInterface(InsetsBridge(), "AquaInsets")

@@ -26,7 +26,7 @@
   const me = $derived($info?.username ?? "?");
   const CLOSE = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>`;
 
-  let { title, rootAuthor, rootText, rootTime, items, canWrite = true, onSend, onClose, onJump, onRootJump, startFull = false, asChoices = [], asPick = "", onAs }: {
+  let { title, rootAuthor, rootText, rootTime, items, canWrite = true, onSend, onClose, onJump, onRootJump, asChoices = [], asPick = "", onAs }: {
     title: string;
     rootAuthor: string;
     rootText: string;
@@ -37,7 +37,6 @@
     onClose: () => void;
     onJump?: (id: string) => void;
     onRootJump?: () => void;
-    startFull?: boolean;
     /** "Send message as…": groups / channels I run, the current pick ("" = me). */
     asChoices?: { id: string; title: string; gradient: string }[];
     asPick?: string;
@@ -52,9 +51,14 @@
   let listEl = $state<HTMLDivElement | null>(null);
   let input = $state<HTMLTextAreaElement | null>(null);
 
-  $effect(() => {
+  let initial = true;
+  $effect.pre(() => {
     void items.length;
-    queueMicrotask(() => { if (listEl) listEl.scrollTop = listEl.scrollHeight; });
+    const el = listEl;
+    if (!el) return;
+    const stick = initial || el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+    initial = false;
+    if (stick) queueMicrotask(() => { if (listEl === el) el.scrollTop = el.scrollHeight; });
   });
 
   async function send() {
@@ -78,16 +82,15 @@
   $effect(()=>{if(asOpen)return onBack(()=>{asOpen=false;});});
 </script>
 
-<dialog class="thread-dialog" class:phone={IS_MOBILE} use:mountModal data-own-back aria-label={title}
+<dialog class="thread-dialog comment-view" data-comment-view class:phone={IS_MOBILE} use:mountModal data-own-back aria-label={title}
   oncancel={(e)=>{e.preventDefault();back();}} onkeydown={(e)=>{if(e.key==="Escape"){e.preventDefault();e.stopImmediatePropagation();back();}}}>
-<aside class="th" class:phone={IS_MOBILE} class:full={IS_MOBILE} aria-label={title}>
+<aside class="th" class:phone={IS_MOBILE} class:full={true} aria-label={title}>
   <header class="th-head">
-    <button data-x data-keep-x class="th-x" onclick={back} aria-label={$t(IS_MOBILE ? "Back" : "Close")}>{@html IS_MOBILE ? icons.back : CLOSE}</button>
+    <button data-x data-keep-x class="th-x" onclick={back} aria-label={$t("Back")}>{@html icons.back}</button>
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
     <div class="th-title">
-      <b>{title}{#if IS_MOBILE && items.length}<small>{items.length}</small>{/if}</b>
-      {#if IS_MOBILE}<span>{rootAuthor} · {rootText}</span>
-      {:else if items.length}<span>{tr("{n} in the thread", { n: items.length })}</span>{/if}
+      <b>{title}{#if items.length}<small>{items.length}</small>{/if}</b>
+      <span>{rootAuthor} · {rootText}</span>
     </div>
 
   </header>
@@ -102,7 +105,7 @@
     {#if !IS_MOBILE || !items.length}<div class="th-sep"><span>{$t(items.length ? "Discussion started" : "No replies yet — start the discussion")}</span></div>{/if}
     {#each items as it (it.id)}
       {@const face = it.as ? it.as.gid : it.author}
-      <div class="th-item" data-thread-message={it.id} class:out={it.outgoing} style:padding-left="{Math.min(it.depth, 3) * 12}px">
+      <div class="th-item" data-thread-message={it.id} class:out={it.outgoing} >
         {#if !it.outgoing}<span class="th-av" style:background-image={$avatars[face] ? `url("${$avatars[face]}")` : undefined}>{$avatars[face] ? "" : (it.as?.title ?? it.author).slice(0, 1).toUpperCase()}</span>{/if}
         <div class="th-bubble">
           {#if !it.outgoing || it.as}<div class="th-name">{it.as?.title ?? it.author}</div>{/if}
@@ -153,10 +156,13 @@
 </dialog>
 
 <style>
-  .thread-dialog {position:fixed;inset:0 0 0 auto;width:min(510px,100vw);height:100dvh;max-height:none;max-width:none;margin:0;padding:0;border:0;background:var(--bg-shell);color:var(--fg);overflow:hidden;box-sizing:border-box;}
+  .thread-dialog {position:fixed;inset:0;width:100vw;height:100dvh;max-height:none;max-width:none;margin:0;padding:0;border:0;background:var(--bg-shell);color:var(--fg);overflow:hidden;box-sizing:border-box;}
   .thread-dialog.phone {width:100vw;}
-  .thread-dialog::backdrop {background:#0007;}
-  .thread-dialog .th {width:100%;box-sizing:border-box;}
+  .thread-dialog::backdrop {background:var(--bg-shell);}
+  .thread-dialog .th {width:100%;box-sizing:border-box;border:0;box-shadow:none;}
+  .thread-dialog .th-list {min-height:0;overscroll-behavior:contain;}
+  .thread-dialog .th-item, .thread-dialog .th-root, .thread-dialog .th-row, .thread-dialog .th-reply {width:100%;max-width:850px;box-sizing:border-box;align-self:center;}
+  .thread-dialog .th-foot, .thread-dialog .th-head {flex-shrink:0;}
   .thread-dialog .th.phone.full {position:absolute;width:100% !important;}
   .thread-dialog .phone .th-asmenu {top:auto;bottom:calc(100% + 10px);}
   .th { position: absolute; top: 0; right: 0; bottom: 0; width: min(380px, 100%); z-index: 25; display: flex; flex-direction: column; background: var(--bg-shell); border-left: 1px solid var(--border-strong); box-shadow: -16px 0 40px -22px rgba(0,0,0,0.6); animation: th-in 0.2s cubic-bezier(.2,.9,.3,1); }

@@ -94,7 +94,7 @@
       </div>
       <canvas bind:this={canvas} hidden></canvas>
       <div class="paste">
-        <input bind:value={pasted} placeholder="aqua:@name" onkeydown={(e) => { if (e.key === "Enter" && pasted.trim()) finish(pasted.trim()); }} />
+        <input bind:value={pasted} placeholder="https://aquamarinemessenger.pw/profile.html?u=…" onkeydown={(e) => { if (e.key === "Enter" && pasted.trim()) finish(pasted.trim()); }} />
         <button disabled={!pasted.trim()} onclick={() => finish(pasted.trim())}>{$t("Open")}</button>
       </div>
       <button class="image-pick" onclick={() => fileInput?.click()}>{$t("Choose image")}</button>

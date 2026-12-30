@@ -8,6 +8,9 @@
     name?: string;
     path?: string | null;
     messageId?: string;
+    resumeKey?: string | false;
+    onForward?: () => void;
+    onDelete?: () => void;
     size?: number;
     from?: string;
     time?: string;
@@ -21,6 +24,7 @@
     presentation?: "profile";
     origin?: DOMRectReadOnly;
     restricted?: boolean;
+    autoplayVideo?: boolean;
   }
 
   export const gallery = writable<GalleryState | null>(null);
@@ -29,14 +33,14 @@
 
   let enteredFullscreen = false;
 
-  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile", origin?: DOMRectReadOnly, restricted = false): void {
+  export function openGallery(items: GalleryItem[], index: number, presentation?: "profile", origin?: DOMRectReadOnly, restricted = false, autoplayVideo = false): void {
     if (!items || items.length === 0) return;
     const i = Math.max(0, Math.min(items.length - 1, Math.floor(index) || 0));
-    gallery.set({ items: [...items], index: i, presentation, origin, restricted });
+    gallery.set({ items: [...items], index: i, presentation, origin, restricted, autoplayVideo });
   }
 
-  export function openLightbox(item: GalleryItem): void {
-    openGallery([item], 0);
+  export function openLightbox(item: GalleryItem, autoplayVideo = false, restricted = false): void {
+    openGallery([item], 0, undefined, undefined, restricted, autoplayVideo);
   }
 
   export function closeLightbox(): void {
@@ -56,13 +60,13 @@
   import { compositedMotionMs } from "../motion";
   import { save } from "@tauri-apps/plugin-dialog";
   import MediaPlayer from "./MediaPlayer.svelte";
-  import { probeMedia } from "../imageTools";
-  import { streamable } from "../media";
   import { showToast } from "./Toast.svelte";
   import { api } from "../tauri";
   import { t, tr } from "../i18n";
   import { IS_MOBILE } from "../platform";
-  import { activeId } from "../stores";
+  import { activeId, activeTab, info } from "../stores";
+  import { mediaAccountScope } from "../mediaPositions";
+  import { onBack } from "../back";
   import { editAndSend } from "../panels/photoEditor";
   import { get as getStore } from "svelte/store";
 
@@ -87,7 +91,7 @@
   const isImage = $derived(cur?.kind === "image");
   const isProfile = $derived($gallery?.presentation === "profile");
   const restricted = $derived(!!$gallery?.restricted);
-  const fitPad = $derived(isProfile ? 0 : FIT_PAD);
+  const fitPad = 0;
 
   // ── Per-item view state ─────────────────────────────────────
   let loading = $state(true);
@@ -109,49 +113,6 @@
   let busy = $state(false);
 
   let stageEl = $state<HTMLDivElement | null>(null);
-  let stripEl = $state<HTMLDivElement | null>(null);
-  let stripReady = $state(false);
-  let posters = $state<Record<string, string>>({});
-  const triedPosters = new Set<string>();
-  let probing = false;
-  let lastDirection = 1;
-
-  $effect(() => {
-    void items;
-    stripReady = false;
-    posters = {};
-    triedPosters.clear();
-  });
-
-  $effect(() => {
-    const list = items;
-    const item = cur;
-    const i = index;
-    if (!item || loading || pendingRotation !== null) return;
-    const timer = setTimeout(() => {
-      stripReady = true;
-      if (IS_MOBILE || item.kind !== "image" || probing || list.length < 2) return;
-      const next = list[(i + lastDirection + list.length) % list.length];
-      if (next.kind !== "video" || triedPosters.has(next.url)) return;
-      triedPosters.add(next.url);
-      probing = true;
-      void streamable(next.url).then((url) => probeMedia(url, "video", 1800)).then((result) => {
-        if (result.poster && $gallery?.items === list) posters = { ...posters, [next.url]: result.poster };
-      }).catch(() => {}).finally(() => { probing = false; });
-    }, 180);
-    return () => clearTimeout(timer);
-  });
-
-  function visibleThumb(node: HTMLImageElement, url: string) {
-    if (typeof IntersectionObserver === "undefined") { node.src = url; return; }
-    const observer = new IntersectionObserver(([entry]) => {
-      if (!entry?.isIntersecting) return;
-      node.src = url;
-      observer.disconnect();
-    }, { root: node.closest(".lb-strip") });
-    observer.observe(node);
-    return { destroy: () => observer.disconnect() };
-  }
   let stageW = $state(0);
   let stageH = $state(0);
 
@@ -161,7 +122,7 @@
   const rotH = $derived(sideways ? natW : natH);
   const fitZoom = $derived(
     natW && natH && stageW && stageH
-      ? Math.min(1, Math.max(0.01, (stageW - fitPad) / rotW), Math.max(0.01, (stageH - fitPad) / rotH))
+      ? Math.min(Math.max(0.01, (stageW - fitPad) / rotW), Math.max(0.01, (stageH - fitPad) / rotH))
       : 1,
   );
   const minZoom = $derived(Math.min(MIN_ZOOM, fitZoom));
@@ -192,18 +153,6 @@
     dragging = false;
     drag = null;
     if (g && g.items[g.index]?.kind === "video") loading = false;
-  });
-
-  // Keep the active thumbnail in view.
-  $effect(() => {
-    const i = index;
-    const strip = stripEl;
-    if (!strip) return;
-    tick().then(() => {
-      if (index !== i || stripEl !== strip) return;
-      const el = strip.children[i] as HTMLElement | undefined;
-      if (el) strip.scrollLeft = el.offsetLeft + (el.offsetWidth - strip.clientWidth) / 2;
-    });
   });
 
   // Non-passive wheel listener so we can preventDefault.
@@ -256,13 +205,12 @@
     const g = $gallery;
     if (!g || g.items.length < 2) return;
     const n = g.items.length;
-    lastDirection = Math.sign(delta);
-    gallery.set({ ...g, index: (g.index + delta + n) % n, origin: undefined });
+    gallery.set({ ...g, index: (g.index + delta + n) % n, origin: undefined, autoplayVideo:false });
   }
   function jump(i: number) {
     const g = $gallery;
     if (!g || i === g.index) return;
-    gallery.set({ ...g, index: i, origin: undefined });
+    gallery.set({ ...g, index: i, origin: undefined, autoplayVideo:false });
   }
 
   // ── Zoom / pan ──────────────────────────────────────────────
@@ -368,9 +316,10 @@
   // Not zoomed in: a sideways swipe goes to the next / previous photo.
   let swipe: { id: number; x: number; y: number } | null = null;
   function onPointerDown(e: PointerEvent) {
+    if ((e.target as Element)?.closest("button,.ctl,input,.seek")) return;
     if (pinchDown(e)) { swipe = null; return; }
     suppressClick = false;
-    if (e.pointerType === "touch" && !canPan && total > 1) swipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
+    if ((e.pointerType === "touch" || e.pointerType === "mouse") && !canPan && total > 1) swipe = { id: e.pointerId, x: e.clientX, y: e.clientY };
     if (e.button !== 0 || !canPan) return;
     if ((e.target as HTMLElement).closest("button")) return;
     drag = { id: e.pointerId, x: e.clientX, y: e.clientY, tx: panX, ty: panY, moved: false };
@@ -405,28 +354,30 @@
     dragging = false;
   }
   let showPhotoTools = $state(false);
-  let hidePhotoTools: ReturnType<typeof setTimeout> | undefined;
-  $effect(() => {
-    void cur;
-    showPhotoTools = false;
-    return () => clearTimeout(hidePhotoTools);
+  $effect(() => {void cur;showPhotoTools=false;});
+  let openedRoute="";
+  let dialogEl=$state<HTMLDivElement|null>(null);
+  let returnFocus:HTMLElement|null=null;
+  $effect(()=>{if(!$gallery||!dialogEl)return;const el=dialogEl;returnFocus=document.activeElement instanceof HTMLElement?document.activeElement:null;el.focus();return()=>{if(returnFocus?.isConnected)returnFocus.focus();}});
+  $effect(()=>{
+    const g=$gallery, key=JSON.stringify([$activeTab,$activeId,mediaAccountScope()]);void $info;
+    if(!g){openedRoute="";return}
+    if(!openedRoute)openedRoute=key;
+    else if(key!==openedRoute)closeLightbox();
   });
-  function keepPhotoTools() {
-    clearTimeout(hidePhotoTools);
-    hidePhotoTools = setTimeout(() => (showPhotoTools = false), 7000);
-  }
-  function onStageClick(e: MouseEvent) {
-    if (suppressClick) { suppressClick = false; return; }
-    const tgt = e.target as HTMLElement;
-    if (IS_MOBILE && isImage && !tgt.closest("button")) {
-      showPhotoTools = !showPhotoTools;
-      if (showPhotoTools) keepPhotoTools();
-      else clearTimeout(hidePhotoTools);
-      return;
+  function tapViewer(e:MouseEvent):boolean{
+    if(suppressClick){suppressClick=false;return true;}
+    if(!showPhotoTools){showPhotoTools=true;return true;}
+    const rect=stageEl?.getBoundingClientRect();
+    if(!rect||isImage||e.clientX<rect.left+rect.width*.2||e.clientX>rect.right-rect.width*.2){
+      showPhotoTools=false;return true;
     }
-    if (tgt === stageEl || tgt.classList.contains("lb-center")) closeLightbox();
+    return false; // visible video: central tap is play/pause
   }
-
+  function onStageClick(e:MouseEvent){
+    if((e.target as Element)?.closest("button,.ctl"))return;
+    tapViewer(e);
+  }
   // ── Actions ─────────────────────────────────────────────────
   /** Phones (Telegram): "Edit" — crop, draw, text, colours — and send the
    *  result to the open chat. Pinch zooms, so no zoom buttons there. */
@@ -526,6 +477,8 @@
     return `${v < 10 ? v.toFixed(1) : Math.round(v)} ${u[i]}`;
   }
 
+  $effect(() => {if(!$gallery)return;return onBack(() => {closeLightbox();return true;});});
+
   // ── Keyboard ────────────────────────────────────────────────
   function onKey(e: KeyboardEvent) {
     if (!$gallery) return;
@@ -533,6 +486,7 @@
     let handled = true;
     switch (e.key) {
       case "Escape": closeLightbox(); break;
+      case "Enter": showPhotoTools=!showPhotoTools; break;
       case "ArrowLeft": if (e.altKey || mod) { handled = false; break; } go(-1); break;
       case "ArrowRight": if (e.altKey || mod) { handled = false; break; } go(1); break;
       case "+": case "=": if (isImage) zoomBy(BTN_STEP); else handled = false; break;
@@ -582,12 +536,12 @@
 {/snippet}
 
 {#if $gallery && cur}
-  <div class="lb fullscreen-layer" class:profile-view={isProfile} class:clean-photo={IS_MOBILE && isImage} class:photo-tools={showPhotoTools} role="dialog" aria-modal="true" aria-label={fileName(cur)}>
+  <div class="lb fullscreen-layer clean-photo" class:profile-view={isProfile} class:video-view={!isImage} class:photo-tools={showPhotoTools} role="dialog" aria-modal="true" aria-label={fileName(cur)} tabindex="-1" bind:this={dialogEl}>
     {#if isProfile}
       <div class="profile-shade" aria-hidden="true" style:animation-duration={`${compositedMotionMs(200)}ms`}></div>
     {/if}
     <!-- Top bar -->
-    <header class="lb-top" inert={IS_MOBILE && isImage && !showPhotoTools}>
+    <header class="lb-top" inert={!showPhotoTools}>
       <div class="lb-info">
         {#if total > 1}
           <span class="lb-count" title={$t("{n} of {total}", { n: index + 1, total })}>{index + 1} / {total}</span>
@@ -599,20 +553,23 @@
         {#if cur.time}<span class="dot">·</span><span class="meta">{cur.time}</span>{/if}
       </div>
       <div class="lb-actions">
-        {#if isImage}
+        {#if cur.onForward && !restricted}<button class="gbtn text-action" onclick={() => {const run=cur?.onForward;closeLightbox();run?.()}}>{$t("Forward")}</button>{/if}
+        {#if cur.onDelete}<button class="gbtn text-action danger" onclick={() => {const run=cur?.onDelete;closeLightbox();run?.()}}>{$t("Delete")}</button>{/if}
+        {#if isImage && IS_MOBILE && !restricted}<button class="gbtn text-action" onclick={() => void editCur()} disabled={loading||failed}>{$t("Edit")}</button>{/if}
+        {#if isImage && !IS_MOBILE}
           <button class="gbtn" onclick={rotate} disabled={loading || failed || pendingRotation !== null} title={$t("Rotate (R)")} aria-label={$t("Rotate")}>
             {@render ico("M20 11a8 8 0 1 0-2.34 5.66M20 4v7h-7")}
           </button>
         {/if}
-        {#if !restricted && (!IS_MOBILE || !isImage)}<button class="gbtn" onclick={saveAs} disabled={busy} title={$t("Save as…")} aria-label={$t("Save as…")}>
+        {#if !restricted}<button class="gbtn" onclick={saveAs} disabled={busy} title={$t("Save as…")} aria-label={$t("Save as…")}>
           {@render ico("M12 4v11M7 10l5 5 5-5M5 20h14")}
         </button>{/if}
-        {#if isImage && !restricted}
+        {#if isImage && !restricted && !IS_MOBILE}
           <button class="gbtn" onclick={copyImage} disabled={busy || loading || failed} title={$t("Copy image")} aria-label={$t("Copy image")}>
             {@render ico("M9 9h11v11H9zM5 15H4V4h11v1")}
           </button>
         {/if}
-        <button class="gbtn" onclick={toggleFullscreen}
+        {#if !IS_MOBILE}<button class="gbtn" onclick={toggleFullscreen}
                 title={isFs ? $t("Exit fullscreen (F11)") : $t("Fullscreen (F11)")}
                 aria-label={isFs ? $t("Exit fullscreen") : $t("Fullscreen")}>
           {#if isFs}
@@ -620,7 +577,7 @@
           {:else}
             {@render ico("M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5")}
           {/if}
-        </button>
+        </button>{/if}
         <button data-x data-keep-x class="gbtn close" onclick={closeLightbox} title={$t("Close (Esc)")} aria-label={$t("Close")}>
           {@render ico("M6 6l12 12M18 6L6 18")}
         </button>
@@ -674,12 +631,12 @@
         <!-- Video fills the whole viewer; the player has window / full-screen modes too. -->
         <div class="lb-video">
           {#key cur.url + "#" + index}
-            <MediaPlayer src={cur.url} kind="video" fill viewer autoplay name={fileName(cur)} size={cur.size} />
+            <MediaPlayer src={cur.url} kind="video" fill viewer viewerChrome={showPhotoTools} onViewerTap={tapViewer} autoplay={!!$gallery.autoplayVideo} resumeKey={restricted ? false : cur.resumeKey} name={fileName(cur)} size={cur.size} />
           {/key}
         </div>
       {/if}
 
-      {#if total > 1}
+      {#if total > 1 && showPhotoTools && !IS_MOBILE}
         <button class="side left" onclick={() => go(-1)} title={$t("Previous (←)")} aria-label={$t("Previous")}>
           {@render ico("M15 5l-7 7 7 7", 28)}
         </button>
@@ -689,26 +646,9 @@
       {/if}
     </div>
 
-    <!-- Thumbnails -->
-    {#if total > 1}
-      <div class="lb-strip" bind:this={stripEl} inert={IS_MOBILE && isImage && !showPhotoTools}>
-        {#each items as it, i (i)}
-          <button class="thumb" class:active={i === index} onclick={() => jump(i)} title={fileName(it)} aria-label={fileName(it)}>
-            {#if it.kind === "image"}
-              {#if stripReady}<img use:visibleThumb={it.url} alt="" decoding="async" draggable="false" />{/if}
-            {:else}
-              <span class="vthumb" style:background-image={posters[it.url] ? `url("${posters[it.url]}")` : undefined}>
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>
-              </span>
-            {/if}
-          </button>
-        {/each}
-      </div>
-    {/if}
-
     <!-- Bottom bar -->
-    {#if isImage || total > 1}
-    <footer class="lb-bottom" inert={IS_MOBILE && isImage && !showPhotoTools}>
+    {#if isImage && !IS_MOBILE}
+    <footer class="lb-bottom" inert={!showPhotoTools}>
       {#if total > 1 && !IS_MOBILE}
         <button class="gbtn" onclick={() => go(-1)} title={$t("Previous (←)")} aria-label={$t("Previous")}>
           {@render ico("M15 5l-7 7 7 7")}
@@ -750,8 +690,9 @@
 
 <style>
   .lb {
-    position: fixed; inset: var(--tb-h, 0px) 0 0 0;
-    z-index: 200;
+    outline:none;
+    position: fixed; inset: 0;
+    z-index: 450;
     display: flex; flex-direction: column;
     background: rgba(2, 3, 6, 0.94);
     backdrop-filter: blur(10px);
@@ -768,11 +709,21 @@
   @keyframes lb-fade { from { opacity: 0; } to { opacity: 1; } }
 
   /* ── Bars ─────────────────────────────── */
-  .clean-photo :is(.lb-top, .lb-bottom, .lb-strip) { position: absolute; z-index: 4; left: 0; right: 0; transition: opacity .16s ease; }
-  .clean-photo .lb-top { top: 0; }
-  .clean-photo .lb-bottom { bottom: 0; }
-  .clean-photo .lb-strip { bottom: calc(60px + var(--sab, 0px)); }
-  .clean-photo:not(.photo-tools) :is(.lb-top, .lb-bottom, .lb-strip) { opacity: 0; pointer-events: none; }
+  .clean-photo :is(.lb-top, .lb-bottom) { position: absolute; z-index: 4; left: 0; right: 0; transition: opacity .16s ease; }
+  .clean-photo .lb-top { top:auto;bottom:calc(12px + var(--sab,0px));left:50%;right:auto;transform:translateX(-50%);width:max-content;max-width:calc(100% - 20px);background:rgba(20,22,27,.88);border:1px solid #ffffff20;border-radius:18px;padding:8px;gap:6px;justify-content:center; }
+  .clean-photo.video-view .lb-top { bottom:calc(78px + var(--sab,0px)); }
+  .clean-photo .lb-info { display:none; }
+  .clean-photo .lb-actions { flex: 0 1 auto; flex-wrap:wrap; justify-content:center; margin:0!important; }
+  .clean-photo .lb-bottom { bottom:auto;top:12px; left:50%;right:auto;transform:translateX(-50%); }
+  .clean-photo .text-action { font-size:12px; }
+  .clean-photo .text-action.danger { color:#ff9ca6; }
+  .clean-photo .lb-stage { flex:1; }
+  .clean-photo .lb-img { border-radius:0;box-shadow:none; }
+  .clean-photo:not(.photo-tools) .side { display:none; }
+  :global(html.phone) .clean-photo .lb-top { flex-wrap:nowrap;padding:8px;gap:6px; }
+
+
+  .clean-photo:not(.photo-tools) :is(.lb-top, .lb-bottom) { opacity: 0; pointer-events: none; }
   .lb-top {
     flex: none;
     display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -947,48 +898,6 @@
     outline: none;
   }
 
-  /* ── Thumbnail strip ──────────────────── */
-  .lb-strip {
-    flex: none;
-    display: flex; gap: 8px;
-    padding: 8px 16px 2px;
-    overflow-x: auto;
-    overflow-y: hidden;
-    scrollbar-width: thin;
-    scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
-    position: relative; z-index: 3;
-  }
-  .thumb {
-    flex: none;
-    width: 56px; height: 56px;
-    padding: 0;
-    border-radius: calc(8px * var(--rk, 1));
-    overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(255, 255, 255, 0.06);
-    cursor: pointer;
-    opacity: 0.5;
-    transition: opacity 0.1s;
-  }
-  .thumb:first-child { margin-left: auto; }
-  .thumb:last-child { margin-right: auto; }
-  .thumb:hover { opacity: 0.85; }
-  .thumb.active {
-    opacity: 1;
-    border-color: var(--accent);
-    box-shadow: 0 0 12px var(--accent-glow);
-    transform: translateY(-2px);
-  }
-  .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .vthumb {
-    width: 100%; height: 100%; background-size: cover; background-position: center;
-    display: grid; place-items: center;
-    color: rgba(255, 255, 255, 0.8);
-    background: linear-gradient(135deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.02));
-  }
-
-  /* Phones: the name gets its own line above the buttons, nothing sits
-     under the status bar, and the bottom bar clears the gesture strip. */
   :global(html.phone) .lb-top { flex-wrap: wrap; gap: 8px; padding-top: calc(10px + max(var(--sat, env(safe-area-inset-top, 0px)), var(--status-h, 24px))); }
   :global(html.phone) .lb-info { flex: 1 1 100%; order: 2; }
   :global(html.phone) .lb-actions { margin-left: auto; }

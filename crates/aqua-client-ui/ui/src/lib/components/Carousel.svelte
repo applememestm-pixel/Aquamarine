@@ -8,6 +8,8 @@
     /** Videos that still have to be downloaded / decrypted. */
     resolve?: () => Promise<string>;
     label?: string;
+    mediaId?: string;
+    resumeKey?: string | false;
   }
 </script>
 
@@ -28,11 +30,13 @@
     /** Width / height of the stage. */
     aspect?: number;
     thumbs?: boolean;
+    restricted?: boolean;
     onopen?: (index: number) => void;
   }
-  let { items, aspect = 4 / 3, thumbs = false, onopen }: Props = $props();
+  let { items, aspect = 4 / 3, thumbs = false, restricted = false, onopen }: Props = $props();
 
   let index = $state(0);
+  let autoplayIndex=$state<number|null>(null);
   let strip = $state<HTMLDivElement>();
   $effect(() => {
     const bar = strip, active = index;
@@ -73,13 +77,14 @@
 
   function go(i: number) {
     const next = Math.max(0, Math.min(n - 1, i));
-    if (next !== index) stage?.querySelectorAll("video").forEach((v) => v.pause());
+    if (next !== index) {autoplayIndex=null;stage?.querySelectorAll("video").forEach((v) => v.pause());}
     index = next;
   }
 
   async function playVideo(i: number) {
     const it = items[i];
     if (!it || it.kind !== "video" || vstate[i] === "loading") return;
+    autoplayIndex=i;
     if (!vsrc[i]) {
       if (it.src) vsrc[i] = it.src;
       else if (it.resolve) {
@@ -89,11 +94,12 @@
       }
     }
   }
-  function fullscreen(i: number) {
+  function fullscreen(i: number, play=false) {
     const url = vsrc[i];
     if (url) {
+      autoplayIndex=null;
       stage?.querySelectorAll("video").forEach((v) => v.pause());
-      openLightbox({ url, kind: "video", name: items[i]?.label });
+      openLightbox({ url, kind: "video", name: items[i]?.label, resumeKey:restricted?false:items[i]?.resumeKey },play,restricted);
     }
   }
 
@@ -162,8 +168,8 @@
                 <button class="hit" onclick={() => click(i)} tabindex="-1" aria-label={`Photo ${i + 1}`}>
                   {#if it.src}<img src={it.src} alt="" draggable="false" decoding="async" />{:else}<span class="ph"></span>{/if}
                 </button>
-              {:else if vsrc[i]}
-                <MediaPlayer src={vsrc[i]} kind="video" poster={it.poster} name={it.label} fill autoplay onExpand={() => fullscreen(i)} />
+              {:else if vsrc[i] && i===index}
+                <MediaPlayer src={vsrc[i]} kind="video" resumeKey={restricted?false:it.resumeKey} poster={it.poster} name={it.label} fill autoplay={autoplayIndex===i} onFirstPlay={() => {if(autoplayIndex===i)autoplayIndex=null}} onExpand={(play) => fullscreen(i,play)} />
               {:else}
                 <button class="hit" onclick={() => click(i)} tabindex="-1" aria-label={`Video ${i + 1}`}>
                   {#if it.poster}<img src={it.poster} alt="" draggable="false" decoding="async" />{:else}<span class="ph vid"></span>{/if}

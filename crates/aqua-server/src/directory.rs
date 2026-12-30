@@ -116,6 +116,9 @@ pub struct Wipe {
     pub logs: bool,
 }
 
+#[derive(Clone,Copy)]
+pub(crate) enum BotPrincipal<'a> { Owner(&'a [u8;32]), Token(&'a str) }
+
 pub struct Directory {
     db: Mutex<Connection>,
     /// AQUA_DEV_CODES=1: codes go back in API answers (tests, local
@@ -429,6 +432,8 @@ pub enum DirError {
     NeedTotp,
     #[error("wrong two-step verification code")]
     BadTotp,
+    #[error("pending-device:{0}")]
+    PendingDevice(String),
     #[error("wrong @username or password")]
     BadNameLogin,
     #[error("this account lives on one device — turn on two-step verification there to sign in on another one")]
@@ -649,6 +654,7 @@ impl Directory {
     }
 
     fn init_schema(db: &Connection) -> rusqlite::Result<()> {
+        support::schema(db)?;
         // SQLite's own lower() folds ASCII only: "Полина" stayed "Полина"
         // and the query "полина" missed it. ulower() is Rust's Unicode one.
         use rusqlite::functions::FunctionFlags;
@@ -740,9 +746,16 @@ impl Directory {
                 username   TEXT NOT NULL UNIQUE,
                 owner_dh   BLOB NOT NULL,
                 created_at INTEGER NOT NULL,
-                hint       TEXT NOT NULL DEFAULT ''
+                hint       TEXT NOT NULL DEFAULT '',
+                incarnation TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_botkey_owner ON bot_keys(owner_dh);
+            -- Constructor specs belong to a bot incarnation, not its reusable name.
+            CREATE TABLE IF NOT EXISTS bot_specs (
+                username TEXT PRIMARY KEY,
+                incarnation TEXT NOT NULL,
+                spec TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS bot_peers (
                 bot  TEXT NOT NULL,
                 user TEXT NOT NULL,
@@ -847,6 +860,7 @@ impl Directory {
         // on databases that already have them.
         for stmt in [
             "ALTER TABLE users ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE bot_keys ADD COLUMN incarnation TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE users ADD COLUMN avatar_ver INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN banner_ver INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN media_acl TEXT NOT NULL DEFAULT ''",
@@ -865,6 +879,9 @@ impl Directory {
             "ALTER TABLE users ADD COLUMN devlist TEXT NOT NULL DEFAULT ''",
             // The account's seal by one of its devices (JSON `Seal`, 1.21.0-23).
             "ALTER TABLE users ADD COLUMN seal TEXT NOT NULL DEFAULT ''",
+            // Private local publication owner key, stable across username and primary-device changes.
+            "ALTER TABLE users ADD COLUMN pack_owner_key TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN pack_owner_uid TEXT NOT NULL DEFAULT ''",
             // The ticket passed the two-step code (1) or the recovery key (2).
             "ALTER TABLE email_codes ADD COLUMN mfa INTEGER NOT NULL DEFAULT 0",
             // Wrong e-mail codes for the current code (AQUA-SEC-005, 1.21.0-21).
@@ -899,6 +916,9 @@ impl Directory {
             }
             db.execute("DROP TABLE bot_tokens", [])?;
         }
+        // Existing bots receive an internal incarnation. It survives token
+        // rotation but never deletion/recreation, including the same owner.
+        db.execute("UPDATE bot_keys SET incarnation=lower(hex(randomblob(16))) WHERE incarnation=''", [])?;
         // Federation: every change to a user row bumps updated_at, so peers
         // can pull "everything since T". Each change gets a time after every
         // other row's (1.21.0-25): with "this second + random ms" a row made
@@ -923,6 +943,7 @@ impl Directory {
             BEGIN UPDATE users SET updated_at = max(OLD.updated_at + 1, CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER), (SELECT COALESCE(MAX(updated_at), 0) + 1 FROM users)) WHERE username = NEW.username; END;
             CREATE INDEX IF NOT EXISTS idx_users_updated ON users(updated_at);
             CREATE INDEX IF NOT EXISTS idx_users_uid ON users(uid);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_pack_owner ON users(pack_owner_key) WHERE pack_owner_key != '';
             "#,
         )?;
         Self::fill_uids(db);
@@ -1745,6 +1766,7 @@ impl Directory {
         }
         let mut sec: Security = serde_json::from_str(&json).unwrap_or_default();
         let by_recovery = !recovery.trim().is_empty();
+        if by_recovery { Self::support_recovery_scope(&db,&username,identity_dh)?; }
         if !sec.portable() && !by_recovery {
             return Err(if rec.is_empty() { DirError::DeviceBound } else { DirError::NeedRecovery });
         }
@@ -1775,7 +1797,11 @@ impl Directory {
             }
             Self::put_security(&db, &username, &sec)?;
         }
+        if !by_recovery {
+            if let Some(id) = self.support_begin(&db, &username, identity_dh, name)? { db.commit()?; return Err(DirError::PendingDevice(id)); }
+        }
         Self::append_device(&db, &username, identity_dh, name, now)?;
+        if by_recovery { Self::support_recovery_complete(&db,&username,identity_dh)?; }
         db.commit()?;
         name_fails().lock().unwrap().remove(&username);
         tracing::info!(%username, "signed in on another device (no e-mail)");
@@ -1825,6 +1851,7 @@ impl Directory {
             }
             Self::put_security(&db, &username, &sec)?;
         }
+        if let Some(id) = self.support_begin(&db, &username, identity_dh, name)? { db.commit()?; return Err(DirError::PendingDevice(id)); }
         Self::append_device(&db, &username, identity_dh, name, now)?;
         db.commit()?;
         name_fails().lock().unwrap().remove(&username);
@@ -2135,10 +2162,20 @@ impl Directory {
     pub fn login_checked(&self, ticket: &str, password: &str, identity_dh: &[u8; 32], name: &str, code: &str, recovery: &str) -> Result<String, DirError> {
         let (username, _) = self.check_login(ticket, password)?;
         self.sign_in_gate(ticket, &username, Some(identity_dh), code, recovery)?;
-        self.add_device(&username, identity_dh, name)?;
-        let db = self.db.lock().unwrap();
-        // One-time ticket.
-        db.execute("UPDATE email_codes SET ticket=NULL WHERE ticket=?1", rusqlite::params![ticket])?;
+        let mut conn = self.db.lock().unwrap();
+        let db = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(other) = Self::find_device_account(&db, identity_dh) {
+            if other != username { return Err(DirError::KeyHasAccount(other)); }
+        } else {
+            let mfa:i64 = db.query_row("SELECT mfa FROM email_codes WHERE ticket=?1",[ticket],|r|r.get(0)).map_err(|_|DirError::BadTicket)?;
+            if mfa != 2 { if let Some(id) = self.support_begin(&db, &username, identity_dh, name)? {
+                db.execute("UPDATE email_codes SET ticket=NULL WHERE ticket=?1",[ticket])?;
+                db.commit()?; return Err(DirError::PendingDevice(id));
+            } }
+            Self::append_device(&db,&username,identity_dh,name,now_secs())?;
+        }
+        db.execute("UPDATE email_codes SET ticket=NULL WHERE ticket=?1",[ticket])?;
+        db.commit()?;
         Ok(username)
     }
 
@@ -3505,6 +3542,21 @@ impl Directory {
         .ok()
     }
 
+    /// Private, locally persistent owner key for public sticker packs. Unlike the
+    /// primary DH identity it survives device rotation, and unlike the short
+    /// public UID it cannot collide between accounts. Resolve the device and
+    /// assign/read the key under the same DB lock; a deleted/replaced account
+    /// cannot inherit publication ownership.
+    pub fn publication_owner(&self, caller: &[u8;32]) -> Result<String, DirError> {
+        let db=self.db.lock().unwrap();
+        let username=Self::find_device_account(&db,caller).ok_or(DirError::NotOwner)?;
+        let (uid,key,bound):(String,String,String)=db.query_row("SELECT uid,pack_owner_key,pack_owner_uid FROM users WHERE username=?1 AND is_bot=0",rusqlite::params![username],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        if uid.is_empty(){return Err(DirError::NotOwner);}
+        if !key.is_empty()&&bound==uid{return Ok(key);}
+        let key=uuid::Uuid::new_v4().simple().to_string();
+        db.execute("UPDATE users SET pack_owner_key=?2,pack_owner_uid=?3 WHERE username=?1 AND uid=?3 AND is_bot=0",rusqlite::params![username,key,uid])?;Ok(key)
+    }
+
     /// A registered device manages bots under its account's primary identity.
     pub fn bot_account_identity(&self, caller: &[u8; 32]) -> [u8; 32] {
         self.username_for_identity(caller)
@@ -3625,7 +3677,7 @@ impl Directory {
             for (what, table) in [
                 ("accounts", "users"), ("keys", "prekeys"), ("profile pictures", "profile_media"), ("last seen", "last_seen"),
                 ("backups", "backups"), ("synced history", "hist_store"), ("waiting messages", "inbox"), ("capsules", "capsules"),
-                ("bot tokens", "bot_keys"), ("bot chats", "bot_peers"), ("renames", "renames"), ("check marks", "verified"),
+                ("bot tokens", "bot_keys"), ("bot specs", "bot_specs"), ("bot chats", "bot_peers"), ("renames", "renames"), ("check marks", "verified"),
                 ("e-mail codes", "email_codes"), ("network names", "fed_names"), ("sign-up addresses", "signup_ips"),
             ] {
                 run(what, &format!("DELETE FROM {table}"));
@@ -3660,6 +3712,7 @@ impl Directory {
             if w.bots {
                 run("bot chats", "DELETE FROM bot_peers");
                 run("bot tokens", "DELETE FROM bot_keys");
+                run("bot specs", "DELETE FROM bot_specs");
                 run("bots", "DELETE FROM users WHERE is_bot=1");
             }
             if w.marks { run("check marks", "DELETE FROM verified"); }
@@ -3932,31 +3985,52 @@ impl Directory {
         display_name: &str,
         max: i64,
     ) -> Result<String, DirError> {
+        self.register_bot_mode(username, owner_dh, display_name, max, None, None)
+    }
+
+    /// Strict Some(false)=create only; Some(true)=rotate only. None is the
+    /// backwards-compatible legacy combined endpoint. The existence check
+    /// and key updates share this one SQLite write transaction.
+    pub(crate) fn register_bot_mode(
+        &self, username: &str, owner_dh: &[u8; 32], display_name: &str,
+        max: i64, rotate: Option<bool>, strict_caller: Option<&[u8; 32]>,
+    ) -> Result<String, DirError> {
         let username = username.trim().to_lowercase();
         if !Self::valid_username(&username) {
             return Err(DirError::BadUsername);
         }
-        let display_name: String = display_name.trim().chars().take(64).collect();
+        let mut display_name: String = display_name.trim().chars().take(64).collect();
         let mut connection = self.db.lock().unwrap();
         // Reserve the writer before reading the name and quota. This lets
         // SQLite wait for a concurrent writer instead of failing on upgrade.
         let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        // Recheck the registered device's account under this same write
+        // transaction, not just before the asynchronous quota lookup.
+        if let Some(caller) = strict_caller {
+            let account = Self::find_device_account(&db, caller).ok_or(DirError::NotOwner)?;
+            let primary: Vec<u8> = db.query_row("SELECT identity_dh FROM users WHERE username=?1 AND is_bot=0", rusqlite::params![account], |row| row.get(0)).map_err(|_|DirError::NotOwner)?;
+            if primary.as_slice() != owner_dh.as_slice() { return Err(DirError::NotOwner); }
+        }
         // A public group's / channel's @name.
         if db.query_row("SELECT 1 FROM group_names WHERE username=?1", rusqlite::params![username], |_| Ok(())).is_ok() {
             return Err(DirError::UsernameTaken);
         }
         // If the username exists and isn't a bot owned by us, refuse.
         let mut existing = false;
-        if let Ok((owner, is_bot)) = db.query_row(
-            "SELECT identity_dh, is_bot FROM users WHERE username=?1",
+        if let Ok((owner, is_bot, stored_name)) = db.query_row(
+            "SELECT identity_dh, is_bot, display_name FROM users WHERE username=?1",
             rusqlite::params![username],
-            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)),
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
         ) {
             if is_bot == 0 || owner.as_slice() != owner_dh.as_slice() {
-                return Err(DirError::UsernameTaken);
+                return Err(if rotate == Some(true) { DirError::NotOwner } else { DirError::UsernameTaken });
             }
+            if rotate == Some(false) { return Err(DirError::UsernameTaken); }
+            // A token reset must not overwrite profile metadata from a stale client.
+            if rotate == Some(true) { display_name = stored_name; }
             existing = true;
         }
+        if rotate == Some(true) && !existing { return Err(DirError::NotOwner); }
         if !existing {
             let n: i64 = db
                 .query_row("SELECT COUNT(*) FROM bot_keys WHERE owner_dh=?1", rusqlite::params![owner_dh.as_slice()], |r| r.get(0))?;
@@ -3972,14 +4046,21 @@ impl Directory {
             rusqlite::params![username, owner_dh.as_slice(), display_name, now_secs() as i64],
         )?;
         Self::fill_uids(&db);
+        // Preserve an existing incarnation across token rotation. A new
+        // registration gets a random lineage even if the UID/name repeats.
+        let generation: String = if existing {
+            db.query_row("SELECT incarnation FROM bot_keys WHERE username=?1", [&username], |r|r.get(0)).unwrap_or_default()
+        } else { String::new() };
+        let generation = if generation.is_empty() { let mut g=[0u8;16]; OsRng.fill_bytes(&mut g); hex::encode(g) } else { generation };
+        if !existing { db.execute("DELETE FROM bot_specs WHERE username=?1", [&username])?; }
         // Rotate any old token for this bot, mint a fresh one.
         db.execute("DELETE FROM bot_keys WHERE username=?1", rusqlite::params![username])?;
         let mut t = [0u8; 24];
         OsRng.fill_bytes(&mut t);
         let token = format!("aqbot_{}", hex::encode(t));
         db.execute(
-            "INSERT INTO bot_keys (token_hash, username, owner_dh, created_at, hint) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![bot_token_hash(&token), username, owner_dh.as_slice(), now_secs() as i64, token_hint(&token)],
+            "INSERT INTO bot_keys (token_hash, username, owner_dh, created_at, hint, incarnation) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![bot_token_hash(&token), username, owner_dh.as_slice(), now_secs() as i64, token_hint(&token), generation],
         )?;
         db.commit()?;
         tracing::info!(%username, "bot registered");
@@ -3989,16 +4070,19 @@ impl Directory {
     /// Delete a bot the caller owns (its account, token and contacts).
     pub fn delete_bot(&self, username: &str, owner_dh: &[u8; 32]) -> Result<(), DirError> {
         let username = username.trim().to_lowercase();
-        let db = self.db.lock().unwrap();
+        let mut connection = self.db.lock().unwrap();
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let owner: Vec<u8> = db
             .query_row("SELECT owner_dh FROM bot_keys WHERE username=?1", rusqlite::params![username], |r| r.get(0))
             .map_err(|_| DirError::NotOwner)?;
         if owner.as_slice() != owner_dh.as_slice() {
             return Err(DirError::NotOwner);
         }
+        db.execute("DELETE FROM bot_specs WHERE username=?1", rusqlite::params![username])?;
         db.execute("DELETE FROM bot_keys WHERE username=?1", rusqlite::params![username])?;
         db.execute("DELETE FROM bot_peers WHERE bot=?1", rusqlite::params![username])?;
         db.execute("DELETE FROM users WHERE username=?1 AND is_bot=1", rusqlite::params![username])?;
+        db.commit()?;
         tracing::info!(%username, "bot deleted");
         Ok(())
     }
@@ -4025,16 +4109,19 @@ impl Directory {
     /// own bots (`system`) are made again at start, so they stay.
     pub fn admin_delete_bot(&self, username: &str, system: &[u8; 32]) -> Result<bool, DirError> {
         let username = username.trim().to_lowercase();
-        let db = self.db.lock().unwrap();
+        let mut connection = self.db.lock().unwrap();
+        let db = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let owner: Option<Vec<u8>> = db
             .query_row("SELECT owner_dh FROM bot_keys WHERE username=?1", rusqlite::params![username], |r| r.get(0))
             .ok();
         if owner.as_deref() == Some(system.as_slice()) {
             return Err(DirError::NotOwner);
         }
+        db.execute("DELETE FROM bot_specs WHERE username=?1", rusqlite::params![username])?;
         db.execute("DELETE FROM bot_keys WHERE username=?1", rusqlite::params![username])?;
         db.execute("DELETE FROM bot_peers WHERE bot=?1", rusqlite::params![username])?;
         let n = db.execute("DELETE FROM users WHERE username=?1 AND is_bot=1", rusqlite::params![username])?;
+        db.commit()?;
         tracing::info!(%username, "bot deleted by the admin");
         Ok(n > 0)
     }
@@ -4112,6 +4199,58 @@ impl Directory {
         let db = self.db.lock().unwrap();
         db.query_row("SELECT display_name FROM users WHERE username=?1", rusqlite::params![username], |r| r.get(0))
             .unwrap_or_default()
+    }
+
+    /// Constructor lineage, private to this relay. Not the public UID which
+    /// is deterministic for owner+name and can repeat after recreation.
+    pub(crate) fn bot_incarnation(&self, name: &str) -> Option<String> {
+        self.db.lock().unwrap().query_row(
+            "SELECT k.incarnation FROM bot_keys k JOIN users u ON u.username=k.username AND u.is_bot=1 WHERE k.username=?1 AND k.incarnation<>''",
+            [name], |r|r.get(0)).ok()
+    }
+
+    fn bot_authorized_incarnation(db: &Connection, name: &str, principal: BotPrincipal<'_>) -> Option<String> {
+        match principal {
+            BotPrincipal::Owner(caller) => {
+                let owner = Self::find_device_account(db,caller).and_then(|u|db.query_row(
+                    "SELECT identity_dh FROM users WHERE username=?1 AND is_bot=0", [u], |r|r.get::<_,Vec<u8>>(0)).ok()).unwrap_or_else(||caller.to_vec());
+                db.query_row("SELECT k.incarnation FROM bot_keys k JOIN users u ON u.username=k.username AND u.is_bot=1 WHERE k.username=?1 AND k.owner_dh=?2 AND k.incarnation<>''",
+                    rusqlite::params![name,owner], |r|r.get(0)).ok()
+            }
+            BotPrincipal::Token(token) => {
+                if !token.starts_with("aqbot_") || token.len()>80 { return None; }
+                db.query_row("SELECT k.incarnation FROM bot_keys k JOIN users u ON u.username=k.username AND u.is_bot=1 WHERE k.username=?1 AND k.token_hash=?2 AND k.incarnation<>''",
+                    rusqlite::params![name,bot_token_hash(token)], |r|r.get(0)).ok()
+            }
+        }
+    }
+    pub(crate) fn bot_authorized_generation(&self, name:&str, principal:BotPrincipal<'_>)->Option<String>{
+        Self::bot_authorized_incarnation(&self.db.lock().unwrap(),name,principal)
+    }
+    /// Read only current bound specs; unbound legacy JSON is never imported.
+    pub(crate) fn bot_spec_json(&self,name:&str,generation:&str)->Option<String>{
+        self.db.lock().unwrap().query_row(
+            "SELECT s.spec FROM bot_specs s JOIN bot_keys k ON k.username=s.username AND k.incarnation=s.incarnation JOIN users u ON u.username=k.username AND u.is_bot=1 WHERE s.username=?1 AND s.incarnation=?2",
+            rusqlite::params![name,generation],|r|r.get(0)).ok()
+    }
+    pub(crate) fn bot_spec_lineages(&self)->Vec<(String,String)>{
+        let db=self.db.lock().unwrap();
+        let Ok(mut st)=db.prepare("SELECT s.username,s.incarnation FROM bot_specs s JOIN bot_keys k ON k.username=s.username AND k.incarnation=s.incarnation JOIN users u ON u.username=k.username AND u.is_bot=1") else {return Vec::new()};
+        let rows=st.query_map([],|r|Ok((r.get(0)?,r.get(1)?)));
+        match rows {Ok(iter)=>iter.flatten().collect(),Err(_)=>Vec::new()}
+    }
+    /// Authorization and generation are rechecked in the same write
+    /// transaction as storing/clearing the constructor spec.
+    pub(crate) fn bot_spec_commit(&self,name:&str,generation:&str,principal:BotPrincipal<'_>,spec:Option<&str>)->Result<bool,DirError>{
+        let mut connection=self.db.lock().unwrap();
+        let db=connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::bot_authorized_incarnation(&db,name,principal).as_deref()!=Some(generation){return Ok(false)}
+        if let Some(spec)=spec {
+            db.execute("INSERT INTO bot_specs(username,incarnation,spec) VALUES(?1,?2,?3) ON CONFLICT(username) DO UPDATE SET incarnation=excluded.incarnation,spec=excluded.spec",rusqlite::params![name,generation,spec])?;
+        }else{
+            db.execute("DELETE FROM bot_specs WHERE username=?1 AND incarnation=?2",rusqlite::params![name,generation])?;
+        }
+        db.commit()?;Ok(true)
     }
 
     /// Resolve a bot token → its username.
@@ -5123,6 +5262,35 @@ mod tests {
     }
 
     #[test]
+    fn constructor_lineage_migrates_old_bot_keys_without_importing_unbound_spec() {
+        let tmp=tempfile::tempdir().unwrap();
+        let file=tmp.path().join("legacy.sqlite");
+        let owner=[4u8;32];
+        let token={
+            let db=Directory::open_path(file.to_str().unwrap()).unwrap();
+            db.register_bot("legacyqa",&owner,"Legacy bot").unwrap()
+        };
+        // Simulate a directory from before incarnation/spec schema existed.
+        {
+            let conn=rusqlite::Connection::open(&file).unwrap();
+            conn.execute_batch("DROP TABLE bot_specs;ALTER TABLE bot_keys DROP COLUMN incarnation;").unwrap();
+        }
+        let db=Directory::open_path(file.to_str().unwrap()).unwrap();
+        let gen=db.bot_incarnation("legacyqa").unwrap();
+        assert_eq!(gen.len(),32);
+        assert_eq!(db.bot_by_token(&token).as_deref(),Some("legacyqa"));
+        assert!(db.bot_spec_json("legacyqa",&gen).is_none());
+        // Legacy JSON is deliberately not a source of authority. Only
+        // generation-bound owner writes can enter the new SQLite table.
+        assert!(db.bot_spec_lineages().is_empty());
+        assert!(db.bot_spec_commit("legacyqa",&gen,BotPrincipal::Owner(&owner),Some(r#"{"fresh":true}"#)).unwrap());
+        drop(db);
+        let db=Directory::open_path(file.to_str().unwrap()).unwrap();
+        assert_eq!(db.bot_incarnation("legacyqa").as_deref(),Some(gen.as_str()));
+        assert_eq!(db.bot_spec_json("legacyqa",&gen).as_deref(),Some(r#"{"fresh":true}"#));
+    }
+
+    #[test]
     fn bot_at_quota_can_rotate_its_token() {
         let d = dir();
         let owner = [5u8; 32];
@@ -5188,3 +5356,6 @@ mod tests {
         assert_eq!(d.inbox_take("bkuser").len(), 1);
     }
 }
+
+#[path="support.rs"]
+pub(crate) mod support;

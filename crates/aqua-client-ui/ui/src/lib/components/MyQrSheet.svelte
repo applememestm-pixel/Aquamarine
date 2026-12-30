@@ -3,13 +3,28 @@
   import { onBack } from "../back";
   import { api } from "../tauri";
   import { userQr } from "../qr";
+  import { profileShareUrl } from "../profileLink";
+  import { copyText } from "../clipboard";
+  import { showToast } from "./Toast.svelte";
   import { t, tr } from "../i18n";
   import QrCode from "./QrCode.svelte";
 
-  let { username, server, name, onClose }: { username: string; server: string; name: string; onClose: () => void } = $props();
+  let { username, server, uid = "", name, onClose }: { username: string; server: string; uid?: string; name: string; onClose: () => void } = $props();
   let meetCode = $state("");
   let error = $state("");
-  const profileCode = $derived(userQr(username, server));
+  let webLink = $state<string | null>(null);
+  const profileCode = $derived(webLink ?? userQr(username));
+  $effect(() => {
+    const u = username, r = server, id = uid;
+    let current = true; webLink = null;
+    void profileShareUrl(u, r, id).then(link => { if (current) webLink = link; });
+    return () => { current = false; };
+  });
+  async function copyProfile() {
+    const link = webLink;
+    if (!link) return;
+    showToast(tr(await copyText(link) ? "Copied" : "Copy blocked"));
+  }
 
   $effect(() => {
     let current = true;
@@ -48,7 +63,7 @@
     <div class="full-screen">
       <header><button class="close full-back" bind:this={fullBack} onclick={dismiss} aria-label={$t("Back")}>‹</button><h2>{$t(full === "profile" ? "Profile" : "Meet nearby")}</h2></header>
       <div class="full-card">
-        {#if full === "profile"}<QrCode text={profileCode} size={720} tg /><strong>@{username}</strong>
+        {#if full === "profile"}<QrCode text={profileCode} size={720} tg /><strong>@{username}</strong>{#if webLink}<button class="copy-link" onclick={copyProfile}>{$t("Copy profile link")}</button>{/if}
         {:else}<QrCode text={meetCode} size={720} plain /><strong>{name || username}</strong>{/if}
       </div>
     </div>
@@ -59,6 +74,7 @@
         <button class="card" onclick={(e)=>expand("profile", e)}><div class="copy"><h3>{$t("Profile")}</h3><p>{$t("Scan to open this profile")}</p></div><QrCode text={profileCode} size={188} tg /><strong>@{username}</strong></button>
         <button class="card" disabled={!meetCode} onclick={(e)=>expand("nearby", e)}><div class="copy"><h3>{$t("Meet nearby")}</h3><p>{$t("Scan to start a private nearby chat")}</p></div>{#if meetCode}<QrCode text={meetCode} size={188} plain />{:else if error}<p class="error">{tr("Could not create QR code")}</p>{:else}<div class="loading" aria-label={$t("Loading")}><span></span></div>{/if}<strong>{name || username}</strong></button>
       </div>
+      {#if webLink}<button class="copy-link" onclick={copyProfile}>{$t("Copy profile link")}</button>{/if}
     </div>
   {/if}
 </dialog>
@@ -79,6 +95,7 @@
   .cards { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
   .card { min-width:0; display:flex; flex-direction:column; align-items:center; gap:12px; padding:18px 12px; border:1px solid var(--border); border-radius:calc(18px * var(--rk, 1)); background:var(--bg-input); text-align:center; }
   .copy h3 { font-size:16px; } .copy p { margin-top:4px; color:var(--fg-muted); font-size:13px; }
+  .copy-link { margin-top:14px; width:100%; max-width:360px; align-self:center; padding:10px 15px; border:0; border-radius:calc(12px * var(--rk, 1)); background:var(--accent-soft); color:var(--accent); font:inherit; cursor:pointer; }
   .card strong { color:var(--accent); font-size:14px; overflow-wrap:anywhere; }
   .loading { width:188px; aspect-ratio:1; display:grid; place-items:center; color:var(--accent); } .loading span { width:24px; height:24px; border:3px solid var(--border-strong); border-top-color:var(--accent); border-radius:50%; animation:spin .7s linear infinite; }
   .error { min-height:188px; display:grid; place-items:center; color:var(--danger); font-size:13px; }

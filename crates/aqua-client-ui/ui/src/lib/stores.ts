@@ -3,6 +3,7 @@ import { compositedMotionMs } from "./motion";
 import { writable, derived, get } from "svelte/store";
 import type { ChatMessage, ChatSummary, InitInfo } from "./types";
 import { api, events } from "./tauri";
+import { chatListSnapshots } from "./chatListSnapshots";
 import { historyCache } from "./chatHistory";
 import { onBack } from "./back";
 import { contacts, contactMatches, displayName, saveContact } from "./contacts";
@@ -63,7 +64,12 @@ export const info = writable<InitInfo | null>(null);
 }
 
 /** All chats, in server order. */
-export const chats = writable<ChatSummary[]>([]);
+const chatRows = writable<ChatSummary[]>([]);
+export const chats = {
+  subscribe: chatRows.subscribe,
+  set: (rows: ChatSummary[]) => { if (chatListSnapshots.accept(rows)) chatRows.set(rows); },
+  update: chatRows.update,
+};
 // Service chats ("Saved Messages", "Replies") are named in the UI language
 // when the list loads (tauri.ts::listChats): reload it when the language changes.
 let langSeen: string | null = null;

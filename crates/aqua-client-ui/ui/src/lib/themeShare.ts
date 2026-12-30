@@ -7,7 +7,7 @@
 import { get } from "svelte/store";
 import { save, open } from "@tauri-apps/plugin-dialog";
 import { api } from "./tauri";
-import { settings, shownMode, type Settings } from "./theme";
+import { settings, shownMode, normalizeTheme, type Settings } from "./theme";
 import { customSounds, refreshSounds } from "./sounds";
 import { streamUrl } from "./media";
 
@@ -95,7 +95,7 @@ export async function applyThemeText(text: string): Promise<string> {
     try { await api.saveSound(snd.name, Array.from(fromB64(snd.data))); } catch { /* skip */ }
   }
   if (f.sounds?.length) await refreshSounds();
-  settings.update((s) => ({ ...s, ...f.settings }));
+  settings.update((s) => normalizeTheme({ ...s, ...f.settings, themePreset:f.settings.themePreset??"", autoBase:undefined,dayNight:undefined }));
   return f.name;
 }
 
@@ -117,7 +117,7 @@ async function readAceProfile(bytes: Uint8Array<ArrayBuffer>) {
     "--bg-rail": palette.bar, "--bg-surface": palette.surface, "--bg-surface-2": palette.raised, "--fg-dim": palette.muted,
   };
   const changes: Partial<Settings> = {
-    mode, themePreset: undefined, customColors,
+    mode, themePreset: "", autoBase: undefined, customColors,
     density: tokens.density === "compact" ? "compact" : "comfortable",
     avatarRadius: tokens.avatarShape === "rounded" ? 23 : 50,
     fontScale: tokens.textSize === "large" ? 1.15 : 1,
@@ -156,7 +156,7 @@ export async function applyAceProfile(profile: Awaited<ReturnType<typeof readAce
     changes.wallpaperPath = await api.saveWallpaper("ace-wallpaper.png", Array.from(profile.background));
     changes.wallpaperCustom = undefined;
   }
-  settings.update((current) => ({ ...current, ...changes }));
+  settings.update((current) => normalizeTheme({ ...current, ...changes, dayNight:undefined }));
   return profile.name;
 }
 

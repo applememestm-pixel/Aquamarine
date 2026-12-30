@@ -327,6 +327,16 @@ impl AppState {
                 panic!("aqua-server: the user directory can't be opened: {e}");
             }
         };
+        let fed = fed::slot_from_config();
+        // An offline config edit must not silently activate a mixed relay and
+        // bypass protected memberships. Preserve standalone access and log.
+        if directory.support_any_enabled() {
+            let mut slot = fed.write().unwrap_or_else(|e| e.into_inner());
+            if slot.is_some() {
+                tracing::error!("federation disabled at startup: local device-authorization policies require standalone mode; disable policies explicitly before enabling federation");
+                *slot = None;
+            }
+        }
         Self {
             users: Arc::new(DashMap::new()),
             bindings: Arc::new(DashMap::new()),
@@ -338,7 +348,7 @@ impl AppState {
             games: games::GameDb::default(),
             require_registration,
             admin: Arc::new(std::sync::RwLock::new(AdminConfig::load())),
-            fed: fed::slot_from_config(),
+            fed,
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
@@ -536,7 +546,7 @@ async fn fetch_bundle(
         .and_then(|t| state.auth.verify_token(t.trim()).ok())
         // A banned account keeps an old token for up to an hour: it gets
         // no one-time prekeys (REV-003, as `Caller` and the WebSocket do).
-        .filter(|dh| !state.directory.is_banned_dh(dh));
+        .filter(|dh| !state.directory.is_banned_dh(dh) && !state.directory.support_blocks(dh));
     let take_opk = caller.is_some_and(|dh| state.bot_limits.take(&format!("opk:{}", hex::encode(dh)), OPK_BURST, OPK_RATE));
     if let Some(b) = local_bundle_ex(&state, &user, take_opk).await {
         return Ok(Json(b));
@@ -639,6 +649,7 @@ async fn ws_upgrade(
     if state.directory.is_banned_dh(&dh_pub) {
         return Err((StatusCode::FORBIDDEN, auth::BANNED.into()));
     }
+    if state.directory.support_blocks(&dh_pub) { return Err((StatusCode::FORBIDDEN,"trusted device approval required".into())); }
     let token_fp = short_hex(&dh_pub);
     tracing::info!(user = %q.user, token = %token_fp, "WS: token verified");
 
@@ -1612,6 +1623,11 @@ async fn signin_user(
     Caller(dh_pub): Caller,
     Json(body): Json<SigninBody>,
 ) -> Result<Json<LoginResp>, (StatusCode, String)> {
+    // Pending keys may attempt only explicit recovery of their original account.
+    // The directory validates membership scope, password and recovery proof atomically.
+    if state.directory.support_blocks(&dh_pub) && (body.recovery.trim().is_empty() || body.telegram_only || !body.tg_ticket.trim().is_empty()) {
+        return Err((StatusCode::FORBIDDEN,"trusted device approval required".into()));
+    }
     let tg = if body.tg_ticket.trim().is_empty() {
         None
     } else {
@@ -2430,6 +2446,11 @@ fn caller_username(state: &AppState, dh: &[u8; 32]) -> Result<String, (StatusCod
     state.directory.username_for_identity(dh).ok_or((StatusCode::FORBIDDEN, "register a username first".into()))
 }
 
+async fn rtc2_ice(State(state): State<AppState>, Caller(dh): Caller) -> Result<([(axum::http::HeaderName, &'static str); 1], Json<serde_json::Value>), (StatusCode, String)> {
+    let _member = caller_username(&state, &dh)?;
+    Ok(([(axum::http::header::CACHE_CONTROL, "no-store")], turnsrv::rtc2_credentials()))
+}
+
 async fn backup_put(
     State(state): State<AppState>,
     Caller(dh_pub): Caller,
@@ -2620,6 +2641,7 @@ async fn backup_fetch(
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     use axum::response::IntoResponse;
     let (user, _) = state.directory.check_login(&b.ticket, &b.password).map_err(|e| (dir_err_status(&e), e.to_string()))?;
+    if state.directory.support_protected_user(&user).map_err(|e| (dir_err_status(&e), e.to_string()))? { return Err((StatusCode::FORBIDDEN,"Use the authenticated device backup route after approval".into())); }
     // The backup holds the account's keys: the same protection as signing in.
     state.directory.sign_in_gate(&b.ticket, &user, None, &b.totp, &b.recovery).map_err(|e| (dir_err_status(&e), e.to_string()))?;
     match state.directory.get_backup(&user) {
@@ -2746,6 +2768,7 @@ struct UpdateProfileBody {
 
 fn dir_err_status(e: &directory::DirError) -> StatusCode {
     match e {
+        directory::DirError::PendingDevice(_) => StatusCode::PRECONDITION_REQUIRED,
         directory::DirError::NotOwner => StatusCode::FORBIDDEN,
         directory::DirError::DevicesLocked | directory::DirError::DeviceBound => StatusCode::FORBIDDEN,
         directory::DirError::TooManyTries => StatusCode::TOO_MANY_REQUESTS,
@@ -2927,6 +2950,8 @@ async fn bot_register(
         None if !state.require_registration => q.account.bots,
         None => q.guest.bots,
     };
+    let _guard=botmaker::lifecycle(&username).await;
+    let before=state.directory.bot_incarnation(&username);
     let token = state
         .directory
         .register_bot_with_limit(&username, &state.directory.bot_account_identity(&dh_pub), &body.display_name, i64::from(max))
@@ -2934,6 +2959,47 @@ async fn bot_register(
             directory::DirError::TooManyBots => (StatusCode::FORBIDDEN, format!("quota: bots {max}")),
             other => (StatusCode::BAD_REQUEST, other.to_string()),
         })?;
+    if before!=state.directory.bot_incarnation(&username){
+        state.bot_queues.remove(&username);tgapi::retire_bot(&state,&username);
+    }
+    let telegram_token = tgapi::telegram_token(&username, &token);
+    Ok(Json(BotRegisterResp { ok: true, username, token, telegram_token }))
+}
+
+#[derive(Deserialize)]
+struct StrictBotRegisterBody {
+    username: String,
+    #[serde(default)]
+    display_name: String,
+    operation: StrictBotOperation,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StrictBotOperation { Create, Rotate }
+
+/// Versioned, atomic create-only or rotate-only operation. No ambiguous
+/// fall back to legacy register and no token in a conflict response.
+async fn bot_register_strict(
+    State(state): State<AppState>, Caller(dh_pub): Caller,
+    Json(body): Json<StrictBotRegisterBody>,
+) -> Result<Json<BotRegisterResp>, (StatusCode, String)> {
+    let username = body.username.trim().to_lowercase();
+    let rotate = matches!(body.operation, StrictBotOperation::Rotate);
+    let account = state.directory.username_for_identity(&dh_pub)
+        .ok_or((StatusCode::FORBIDDEN, "registered account required".into()))?;
+    let max = quota::quotas(&state).of(quota::tier_of_user(&state, &account).await).bots;
+    let _guard=botmaker::lifecycle(&username).await;
+    let before=state.directory.bot_incarnation(&username);
+    let token = state.directory.register_bot_mode(&username, &state.directory.bot_account_identity(&dh_pub), &body.display_name, i64::from(max), Some(rotate), Some(&dh_pub))
+        .map_err(|error| match error {
+            directory::DirError::TooManyBots => (StatusCode::FORBIDDEN, format!("quota: bots {max}")),
+            directory::DirError::UsernameTaken => (StatusCode::CONFLICT, "username unavailable".into()),
+            directory::DirError::NotOwner => (StatusCode::NOT_FOUND, "bot not found".into()),
+            other => (dir_err_status(&other), other.to_string()),
+        })?;
+    if before!=state.directory.bot_incarnation(&username){
+        state.bot_queues.remove(&username);tgapi::retire_bot(&state,&username);
+    }
     let telegram_token = tgapi::telegram_token(&username, &token);
     Ok(Json(BotRegisterResp { ok: true, username, token, telegram_token }))
 }
@@ -3047,9 +3113,11 @@ async fn bot_delete(
     Caller(dh_pub): Caller,
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let name=name.trim().to_lowercase();
+    let _guard=botmaker::lifecycle(&name).await;
     state.directory.delete_bot(&name, &state.directory.bot_account_identity(&dh_pub)).map_err(|e| (dir_err_status(&e), e.to_string()))?;
-    state.bot_queues.remove(&name.trim().to_lowercase());
-    botmaker::forget(&name.trim().to_lowercase());
+    state.bot_queues.remove(&name);
+    tgapi::retire_bot(&state,&name);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3545,10 +3613,12 @@ async fn admin_delete_bot(
     Path(name): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     admin_authed(&state, &headers).map_err(|c| (c, String::new()))?;
+    let name=name.trim().to_lowercase();
+    let _guard=botmaker::lifecycle(&name).await;
     match state.directory.admin_delete_bot(&name, &music::relay_bot_owner()) {
         Ok(true) => {
-            state.bot_queues.remove(&name.trim().to_lowercase());
-            botmaker::forget(&name.trim().to_lowercase());
+            state.bot_queues.remove(&name);
+            tgapi::retire_bot(&state,&name);
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err((StatusCode::NOT_FOUND, "no such bot".into())),
@@ -3692,6 +3762,7 @@ async fn admin_wipe(State(state): State<AppState>, headers: axum::http::HeaderMa
         return Err(StatusCode::BAD_REQUEST);
     }
     let w = b.what;
+    let _bot_guards=if w.accounts||w.bots{Some(botmaker::lifecycle_all().await)}else{None};
     let mut removed = {
         let dir = state.directory.clone();
         let w = w.clone();
@@ -3724,6 +3795,8 @@ async fn admin_wipe(State(state): State<AppState>, headers: axum::http::HeaderMa
         removed.push(("connections", before.saturating_sub(state.users.len())));
     }
     if w.accounts || w.bots {
+        state.bot_queues.clear();
+        tgapi::retire_all_bots(&state);
         verify::ensure_bot(&state);
         if stars::has_key() {
             stars::ensure_bot(&state);
@@ -3841,6 +3914,9 @@ async fn version_gate(req: axum::extract::Request, next: axum::middleware::Next)
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/v1/stats", get(server_stats))
+        .route("/v1/me/support", get(directory::support::feed).put(directory::support::policy))
+        .route("/v1/me/support/decide", post(directory::support::decide))
+        .route("/v1/me/support/finish", post(directory::support::finish))
         .route("/admin", get(admin_page))
         .route("/v1/admin/stats", get(admin_stats))
         .route("/v1/admin/reports", get(report::admin_list))
@@ -3872,6 +3948,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/music-app/send", post(music::app::send))
         .route("/v1/fed/webapp/init", post(fed::h_webapp_init))
         .route("/v1/ice", get(turnsrv::ice))
+        .route("/v1/rtc2/ice", get(rtc2_ice))
         .route("/v1/admin/stars", get(stars::admin_get).post(stars::admin_make))
         .route("/v1/admin/stars/boosty", get(stars::admin_boosty_get).post(stars::admin_boosty_set))
         .route("/v1/admin/smtp", get(admin_get_smtp).post(admin_set_smtp))
@@ -3892,6 +3969,8 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/music/download/:id", get(music::download))
         .route("/v1/music/cover/:id", get(music::cover))
         .route("/v1/packs", get(packs::list))
+        .route("/v1/me/sticker-packs", get(packs::owned::list_owned).post(packs::owned::publish).layer(DefaultBodyLimit::max(packs::owned::BODY_LIMIT)))
+        .route("/v1/me/sticker-packs/:name", axum::routing::put(packs::owned::replace).delete(packs::owned::unpublish).layer(DefaultBodyLimit::max(packs::owned::BODY_LIMIT)))
         .route("/v1/packs/import", post(packs::import_http))
         .route("/v1/packs/:name", get(packs::manifest))
         .route("/v1/packs/:name/refresh", post(packs::refresh_http))
@@ -3955,6 +4034,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/games/icon/:id",     get(games_icon))
         .route("/v1/games/cover/:id",    get(games_cover))
         .route("/v1/bot/register",       post(bot_register))
+        .route("/v1/bot/register-strict-v1", post(bot_register_strict))
         .route("/v1/bot/list",           get(bot_list))
         .route("/v1/bot/updates",        get(bot_updates))
         .route("/v1/bot/send",           post(bot_send))

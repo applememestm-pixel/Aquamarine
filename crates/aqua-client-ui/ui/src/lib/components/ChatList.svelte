@@ -40,6 +40,8 @@
   import StarMark from "./StarMark.svelte";
   import { keepOnScreen, scrollX } from "../actions";
   import { requestIds } from "../privacy";
+  import { looksLikeProfileLink } from "../profileLink";
+  import { looksLikeMessageLink, parseMessageLink, openMessageLink } from "../messageLink";
   import { archived, archiveHidden, mutedChats, setArchived, setMuted, pinnedChats, togglePin, movePin, MAX_PINS, markedUnread, setMarkedUnread } from "../chatPrefs";
   import { folders as allFolders, folderHas, updateFolder, folderTags, FOLDER_COLORS, type Folder, type ChatFacts } from "../folders";
   import { parseJoinLink, parseNameLink } from "../groupRules";
@@ -54,6 +56,9 @@
   import { icons } from "../icons";
   import { info, search, visibleChats, activeId, selectChat, startChat, chats, connect, backToList } from "../stores";
   import { askConfirm } from "./Confirm.svelte";
+  import SupportChat from "./SupportChat.svelte";
+  import StickerManagerChat from "./StickerManagerChat.svelte";
+  import BotManagerChat from "./BotManagerChat.svelte";
   import { showToast } from "./Toast.svelte";
   import { openNewChatDialog } from "../newChat";
   import { openNewChat } from "./NewChatSheet.svelte";
@@ -125,7 +130,7 @@
     }
     fabPick(FAB_ITEMS[fabIndexAt(el, e.clientY)][0]);
   }
-  import { contacts, saveContact, displayName } from "../contacts";
+  import { contacts, displayName } from "../contacts";
   import { chatLines } from "../listLook";
   import { botMenus } from "../botMenus";
   import { settings as themeSettings, toggleDayNight, shownMode } from "../theme";
@@ -283,12 +288,12 @@
   }
   // A chat opened while searching goes to "Recent".
   $effect(() => { const id = $activeId; if (id && searchMode) untrack(() => rememberSearch(id)); });
-  const recentChats = $derived(recentSearch.map((id) => $visibleChats.find((c) => c.id === id)).filter(Boolean) as ChatSummary[]);
+  const recentChats = $derived(recentSearch.filter(id=>!$requestIds.has(id)).map((id) => $visibleChats.find((c) => c.id === id)).filter(Boolean) as ChatSummary[]);
   /** People you write to most lately (the list is newest first). */
-  const frequent = $derived($visibleChats.filter((c) => kindOfChat(c) === "people" && !c.id.startsWith("__")).slice(0, 12));
+  const frequent = $derived($visibleChats.filter((c) => kindOfChat(c) === "people" && !c.id.startsWith("__") && !$requestIds.has(c.id)).slice(0, 12));
   /** A tab picked with nothing typed: every chat of that kind (Telegram) —
    *  the tabs changed nothing here, recent and frequent stayed mixed. */
-  const tabChats = $derived(searchTab === "all" ? [] : $visibleChats.filter((c) => kindOfChat(c) === searchTab && !c.id.startsWith("__")));
+  const tabChats = $derived(searchTab === "all" ? [] : $visibleChats.filter((c) => kindOfChat(c) === searchTab && !c.id.startsWith("__") && !$requestIds.has(c.id)));
   function openFromSearch(id: string) {
     rememberSearch(id);
     void selectChat(id);
@@ -328,7 +333,7 @@
     if (af !== "all" && !showArchive && !$search.trim()) {
       const f = $folders.find((x) => x.id === af);
       // A folder's rules see the archive too ("exclude archived" is a rule).
-      if (f) list = $visibleChats.filter((c) => folderHas(f, factsOf(c)));
+      if (f) list = $visibleChats.filter((c) => !$requestIds.has(c.id) && folderHas(f, factsOf(c)));
     }
     if ($search.trim() && searchTab !== "all") list = list.filter((c) => kindOfChat(c) === searchTab);
     // Pinned chats on top, in pin order (not while searching).
@@ -1029,9 +1034,11 @@
   // Decide whether the current search term "looks like" a username we
   // could reasonably try to start a chat with: non-empty, no spaces,
   // not already the name of a visible chat.
+  const profileSearchInput=(value:string)=>looksLikeProfileLink(value)||/^aqua:@/i.test(value.trim());
   function computeStartHint(term: string, chats: typeof $visibleChats): boolean {
     const t = term.trim().replace(/^@+/, "");
     if (t.length === 0) return false;
+    if(profileSearchInput(t)||looksLikeMessageLink(t))return true;
     if (t.includes("://")) return false;
     if (t.includes(" ")) return false;
     const lower = t.toLowerCase();
@@ -1058,33 +1065,35 @@
     } catch (e) { showToast(String(e)); }
   }
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let directoryEpoch=0;
 
   $effect(() => {
-    const q = $search.trim().replace(/^@+/, "");
+    const q = $search.trim().replace(/^@+/, ""), epoch=++directoryEpoch;
+    const owner=$info?.username, dataDir=$info?.data_dir;
+    const current=()=>epoch===directoryEpoch&&$search.trim().replace(/^@+/,"")===q&&$info?.username===owner&&$info?.data_dir===dataDir;
     if (debounceTimer) clearTimeout(debounceTimer);
-    if (q.length < 2 || !$info?.connected) { dirResults = []; groupResults = []; return; }
+    if (q.length < 2 || !$info?.connected || profileSearchInput(q)||looksLikeMessageLink(q)) { dirResults = []; groupResults = []; dirSearching=false; return; }
     debounceTimer = setTimeout(async () => {
+      if(!current())return;
       dirSearching = true;
       try {
         const [r, gs] = await Promise.all([api.searchDirectory(q), api.groupSearch(q).catch(() => [] as PublicGroup[])]);
+        if(!current())return;
         // Hide people whose chat is shown above — only the rows really
         // there: a chat hidden by a filter left the person nowhere.
         const existing = new Set(shownChats.map((c) => c.id));
-        dirResults = r.filter((p) => !existing.has(p.username));
+        dirResults = r.filter((p) => p.username!==owner && !existing.has(p.username));
         // Public groups / channels by @name: the ones I'm in are already above.
         groupResults = gs.filter((g) => !existing.has(g.gid));
       } catch {
-        dirResults = [];
+        if(current()){dirResults = [];groupResults=[];}
       } finally {
-        dirSearching = false;
+        if(current())dirSearching = false;
       }
     }, 280);
   });
 
   async function startWithDir(p: DirProfile) {
-    if (p.display_name || p.phone) {
-      saveContact(p.username, { full_name: p.display_name, phone: p.phone });
-    }
     if (p.is_bot) {
       // Bots use a plaintext channel (no X3DH).
       try {
@@ -1451,6 +1460,9 @@
         {/if}
       </div>
     {/if}
+    {#if !$search.trim() && !showRequests && !showArchive && $activeFolder === "all"}<SupportChat />{/if}
+    {#if !$search.trim() && !showRequests && !showArchive && $activeFolder === "all"}<StickerManagerChat />{/if}
+    {#if !$search.trim() && !showRequests && !showArchive && $activeFolder === "all"}<BotManagerChat />{/if}
     {#if !$search.trim() && showRequests}
       <button class="arch-back" onclick={() => (showRequests = false)}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
@@ -1525,13 +1537,12 @@
     {#if showStartHint && dirResults.length === 0 && !dirSearching}
       <button
         class="start-row"
-        onclick={() => openNewChatDialog(searchTerm)}
-        title={`Start a new chat with "${searchTerm}" on the server`}
+        onclick={() => {if(looksLikeMessageLink(searchTerm)){const ref=parseMessageLink(searchTerm);if(ref)void openMessageLink(ref);else showToast(tr("Invalid Aquamarine message link"));}else openNewChatDialog(searchTerm);}}
+        title={looksLikeMessageLink(searchTerm)?$t("Open message link"):`Start a new chat with "${searchTerm}" on the server`}
       >
         <div class="start-icon">{@html icons.edit}</div>
         <div class="start-body">
-          <div class="start-title">{$t("Start chat with")} <b>“{searchTerm}”</b></div>
-          <div class="start-sub">{$t("No directory match — click to open a chat with that exact username")}</div>
+          {#if looksLikeMessageLink(searchTerm)}<div class="start-title">{$t("Open message link")}</div>{:else if profileSearchInput(searchTerm)}<div class="start-title">{$t("Open profile link")}</div>{:else}<div class="start-title">{$t("Start chat with")} <b>“{searchTerm}”</b></div><div class="start-sub">{$t("No directory match — click to open a chat with that exact username")}</div>{/if}
         </div>
       </button>
     {/if}

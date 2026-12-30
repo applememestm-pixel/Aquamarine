@@ -12,7 +12,10 @@
    * bot (aqua-server botmaker.rs); saved with the bot's token.
    */
   import { t, tr } from "../i18n";
-  import { api } from "../tauri";
+  import { api, type BotAccount } from "../tauri";
+  import { info } from "../stores";
+  import { locked } from "../lock";
+  import { untrack } from "svelte";
   import { showToast } from "./Toast.svelte";
   import Select from "./Select.svelte";
   import { processing, refreshProcessing } from "../paid";
@@ -34,24 +37,37 @@
   let on = $state(false);
   /** The saved spec didn't load: saving now would replace it with this draft. */
   let loadFailed = $state(false);
+  let loaded = $state("");
+  let requestId = 0;
+  const account = $derived<BotAccount | null>($info?.registered && $info.connected && !$locked && $info.username && $info.data_dir && $info.server_url
+    ? {username:$info.username,data_dir:$info.data_dir,server_url:$info.server_url} : null);
+  const owner = $derived(account ? JSON.stringify([account.username, account.data_dir, account.server_url, $info?.uid]) : "");
+  let lastOwner = "";
+  $effect(() => { const now = owner; untrack(() => { if (lastOwner && lastOwner !== now) botMakerFor.set(null); lastOwner = now; }); });
 
   $effect(() => {
-    const bot = $botMakerFor;
+    const bot = $botMakerFor, scope = account, key = owner, serial = ++requestId;
+    loaded = "";
+    saving = false;
     if (!bot) return;
+    if (!scope) { botMakerFor.set(null); return; }
     let active = true;
+    const current = () => active && serial===requestId && $botMakerFor===bot && owner===key;
     void refreshProcessing(true);
     loading = true;
     on = false; loadFailed = false;
     spec = { about: "", start: empty(tr("Hi! I'm a bot.")), commands: [], keywords: [] };
     hasFallback = false; fallback = empty();
-    api.botSpec(bot, "get").then((v) => {
-      if (!active || $botMakerFor !== bot || !v || typeof v !== "object") return;
+    api.botSpec(bot, "get", undefined, scope).then((v) => {
+      if (!current()) return;
+      loaded = key + "|" + bot;
+      if (!v || typeof v !== "object") return;
       const s = v as Spec;
       const fix = (r?: Reply | null): Reply => ({ text: r?.text ?? "", buttons: (r?.buttons ?? []).map((row) => row.map((b) => ({ text: b.text ?? "", goto: b.goto ?? "", url: b.url ?? "" }))) });
       spec = { about: s.about ?? "", start: fix(s.start), commands: (s.commands ?? []).map((c) => ({ command: c.command, description: c.description ?? "", reply: fix(c.reply) })), keywords: (s.keywords ?? []).map((k) => ({ words: k.words, reply: fix(k.reply) })), scenario: s.scenario ?? null };
       hasFallback = !!s.fallback; fallback = fix(s.fallback);
       on = true;
-    }).catch((e) => { if (active && $botMakerFor === bot) { loadFailed = true; showToast(String(e), 6000); } }).finally(() => { if (active && $botMakerFor === bot) loading = false; });
+    }).catch(() => { if (current()) { loadFailed = true; showToast(tr("Could not load owned bots"), 6000); } }).finally(() => { if (current()) loading = false; });
     return () => { active = false; };
   });
   $effect(() => { if ($botMakerFor) return onBack(() => botMakerFor.set(null)); });
@@ -85,22 +101,27 @@
   }
 
   async function save() {
-    const bot = $botMakerFor;
-    if (!bot || loading || saving || loadFailed) return;
+    const bot = $botMakerFor, scope = account, key = owner, serial = requestId;
+    if (!bot || !scope || loaded!==key+"|"+bot || loading || saving || loadFailed) return;
+    const current=()=>serial===requestId && $botMakerFor===bot && owner===key;
     saving = true;
     try {
-      await api.botSpec(bot, "put", payload());
+      await api.botSpec(bot, "put", payload(), scope);
+      if (!current()) return;
       on = true;
       showToast(tr("Saved — the bot answers now"));
-    } catch (e) {
-      showToast(tr("Couldn't save: {e}", { e: String(e) }), 7000);
-    } finally { saving = false; }
+    } catch {
+      if (current()) showToast(tr("Couldn't save: {e}", { e: tr("Bot operation failed") }), 7000);
+    } finally { if (current()) saving = false; }
   }
   async function turnOff() {
-    const bot = $botMakerFor;
-    if (!bot) return;
-    try { await api.botSpec(bot, "delete"); on = false; showToast(tr("The constructor is off — the bot is silent until a program runs it")); }
-    catch (e) { showToast(String(e), 6000); }
+    const bot = $botMakerFor, scope = account, key = owner, serial = requestId;
+    if (!bot || !scope || loaded!==key+"|"+bot || loading || saving || loadFailed) return;
+    const current=()=>serial===requestId && $botMakerFor===bot && owner===key;
+    saving=true;
+    try { await api.botSpec(bot, "delete", undefined, scope); if (current()) { on = false; showToast(tr("The constructor is off — the bot is silent until a program runs it")); } }
+    catch { if (current()) showToast(tr("Bot operation failed"), 6000); }
+    finally { if (current()) saving=false; }
   }
 </script>
 
@@ -124,7 +145,7 @@
     <div class="bm" role="dialog" aria-modal="true" aria-label={$t("Bot constructor")}>
       <div class="bm-head">
         <div class="bm-title">{$t("Bot constructor")} <span class="bm-at">@{$botMakerFor}</span></div>
-        <button data-x class="bm-close" onclick={() => botMakerFor.set(null)} aria-label={$t("Close")}>×</button>
+        <button class="bm-close" onclick={() => botMakerFor.set(null)} aria-label={$t("Close")}>×</button>
       </div>
       {#if loading}
         <div class="bm-note">{$t("Loading…")}</div>
@@ -173,9 +194,9 @@
         {/if}
       </div>
       <div class="bm-foot">
-        {#if on}<button class="bm-off" onclick={turnOff}>{$t("Turn off")}</button>{/if}
+        {#if on}<button class="bm-off" onclick={turnOff} disabled={saving || loading || loadFailed || !loaded}>{$t("Turn off")}</button>{/if}
         <span class="bm-sp"></span>
-        <button class="bm-save" onclick={save} disabled={saving || loadFailed}>{$t(saving ? "Saving…" : "Save")}</button>
+        <button class="bm-save" onclick={save} disabled={saving || loading || loadFailed || !loaded}>{$t(saving ? "Saving…" : "Save")}</button>
       </div>
       {/if}
     </div>

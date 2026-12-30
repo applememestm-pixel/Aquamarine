@@ -78,11 +78,11 @@
   import { fitWallpaper, followWallpaper } from "../theme";
   import SegFit from "./SegFit.svelte";
   import { BUILD, BUILD_SHORT, updatePrefs, updateState, checkUpdates } from "../updates";
-  import { settings, PALETTES, WALLPAPERS, EDITABLE_COLORS, THEMES, DEFAULTS, MENU_ALPHA, shownMode, previewAppearance, type Mode, type Density } from "../theme";
+  import { settings, PALETTES, WALLPAPERS, EDITABLE_COLORS, THEMES, DEFAULTS, MENU_ALPHA, shownMode, activeTheme, selectTheme, setThemeMode, themeColor, selectedPalette, previewAppearance, type Mode, type Density } from "../theme";
   import { info } from "../stores";
   import { icons } from "../icons";
   import { openFileDialog } from "../dialog";
-  import { DEFAULT_ICON, waveIcons, setAppIcon } from "../appIcon";
+  import { DEFAULT_ICON, waveIcons, setAppIcon, validPickedIcon } from "../appIcon";
   import { cropImage } from "./ImageCropper.svelte";
   import { openStickerEditor, openStickerQueue, stickerLibraryTick } from "../panels/stickerEditor";
   import { openPackManager } from "./PackManager.svelte";
@@ -434,14 +434,8 @@
 
   // ---- Theme editor ----
   // Effective hex for a slot: the user's override, else the mode default.
-  function effMode(): "dark" | "light" {
-    if ($settings.mode === "auto") {
-      return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
-    }
-    return $settings.mode;
-  }
   function colorValue(key: string, dark: string, light: string): string {
-    return $settings.customColors?.[key] ?? (effMode() === "light" ? light : dark);
+    return themeColor($settings,key,dark,light);
   }
   function setColor(key: string, value: string) {
     settings.update((s) => ({ ...s, customColors: { ...(s.customColors ?? {}), [key]: value } }));
@@ -453,7 +447,7 @@
       ...s,
       mode: DEFAULTS.mode, palette: DEFAULTS.palette, wallpaper: DEFAULTS.wallpaper,
       bubbleRadius: DEFAULTS.bubbleRadius, fontScale: DEFAULTS.fontScale, density: DEFAULTS.density,
-      themePreset: DEFAULTS.themePreset, customColors: {}, bubbleOut: undefined, bubbleIn: undefined,
+      themePreset: DEFAULTS.themePreset, customColors: {}, bubbleOut: undefined, bubbleIn: undefined, autoBase: undefined, dayNight: undefined, alphas: {},
     }));
     showToast(tr("Theme reset to defaults"));
   }
@@ -754,24 +748,47 @@
     } finally { proxyBusy = false; }
   }
 
+  // The old settings entry uses the same strict create/reset contract.
+  // Legacy network registration remains compatible for older clients, but
+  // a new client must never silently rotate when the user chose Create.
+  function botAccount() {
+    const i = $info;
+    return i?.registered && i.connected && i.username && i.data_dir && i.server_url
+      ? { username: i.username, data_dir: i.data_dir, server_url: i.server_url } : null;
+  }
+  function botOwnerMatches(a: ReturnType<typeof botAccount>) {
+    const b = botAccount();
+    return !!a && !!b && a.username===b.username && a.data_dir===b.data_dir && a.server_url===b.server_url;
+  }
+  function botErrorText(e: unknown) {
+    return String(e).includes("bot manager needs a relay update")
+      ? tr("This relay needs an update for safe bot creation and token reset.") : tr("Bot operation failed");
+  }
   async function loadBots() {
-    if (!$info?.connected) return;
-    try { bots = await api.listBots(); } catch { bots = []; }
+    const owner=botAccount();
+    if (!owner) { bots=[];botShown=new Set();return; }
+    try { const rows=await api.listBots();if(botOwnerMatches(owner))bots=rows; }
+    catch { if(botOwnerMatches(owner))bots=[]; }
   }
 
   async function createBot() {
     botError = null;
     const u = botUsername.trim().toLowerCase().replace(/^@/, "");
     if (!/^[a-z0-9_.]{3,32}$/.test(u)) { botError = tr("Username: 3–32 chars, a-z 0-9 _ ."); return; }
+    const owner=botAccount();
+    if(!owner||botBusy)return;
+    if(bots.some(b=>b.username===u)){botError=tr("This bot already exists. Open it to reset its token.");return;}
     botBusy = true;
     try {
-      const made = await api.createBot(u, botDisplay.trim() || u);
+      const made = await api.botManagerRegister(owner,u,botDisplay.trim() || u,"create");
+      if(!botOwnerMatches(owner))return;
       botUsername = ""; botDisplay = "";
       await loadBots();
+      if(!botOwnerMatches(owner))return;
       botShown = new Set([...botShown, made.username]);
       showToast(tr("Bot @{u} created", { u }));
     } catch (e) {
-      botError = String(e);
+      if(botOwnerMatches(owner)) botError = botErrorText(e);
     } finally {
       botBusy = false;
     }
@@ -803,34 +820,43 @@
   const tgBase = $derived(($info?.server_url || "http://127.0.0.1:7777").replace(/\/+$/, ""));
 
   async function resetBotToken(b: BotInfo) {
+    const owner=botAccount(); if(!owner||botBusy)return;
     const ok = await askConfirm({
       title: tr("Reset the token of @{u}?", { u: b.username }),
       text: tr("The old token stops working at once — programs using it must get the new one."),
       ok: tr("Reset token"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !botOwnerMatches(owner) || botBusy) return;
+    botBusy=true;
     try {
-      await api.createBot(b.username, b.display_name || b.username);
+      await api.botManagerRegister(owner,b.username,"","rotate");
+      if(!botOwnerMatches(owner))return;
       await loadBots();
+      if(!botOwnerMatches(owner))return;
       botShown = new Set([...botShown, b.username]);
       showToast(tr("New token issued"));
-    } catch (e) { showToast(String(e)); }
+    } catch (e) { if(botOwnerMatches(owner))showToast(botErrorText(e)); }
+    finally { botBusy=false; }
   }
 
   async function deleteBot(b: BotInfo) {
+    const owner=botAccount();if(!owner||botBusy)return;
     const ok = await askConfirm({
       title: tr("Delete @{u}?", { u: b.username }),
       text: tr("The bot disappears from the directory and its token stops working. The username becomes free."),
       ok: tr("Delete"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !botOwnerMatches(owner) || botBusy) return;
+    botBusy=true;
     try {
-      await api.deleteBot(b.username);
+      await api.botManagerDelete(owner,b.username);
+      if(!botOwnerMatches(owner))return;
       bots = bots.filter((x) => x.username !== b.username);
       showToast(tr("Bot deleted"));
-    } catch (e) { showToast(String(e)); }
+    } catch (e) { if(botOwnerMatches(owner))showToast(botErrorText(e)); }
+    finally {botBusy=false;}
   }
 
   async function openBotChat(b: BotInfo) {
@@ -905,7 +931,7 @@
     if ($settingsOpen) void loadBots();
   });
 
-  function setMode(m: Mode) { settings.update((s) => ({ ...s, mode: m })); }
+  function setMode(m: Mode) { setThemeMode(m); }
   function setPalette(id: string) {
     const color = PALETTES.find(p => p.id === id);
     if (!color) return;
@@ -1019,22 +1045,38 @@
 
   // ---- app icon ----
   let iconMode = $derived($settings.appIcon?.mode === "preset" && waveIcons.includes($settings.appIcon.preset ?? "") ? $settings.appIcon.preset : $settings.appIcon?.mode === "custom" ? "custom" : "default");
-  async function pickCustomIcon() {
+  let iconBusy=$state(false);
+  async function applySelectedIcon(a:Parameters<typeof setAppIcon>[0]) {
+    if(iconBusy)return;
+    iconBusy=true;
     try {
-      const result = await openFileDialog({ multiple: false, directory: false, title: tr("Pick an icon"), filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }] });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
-      if (!path) return;
-      const raw = await api.readUserImage(path);
-      const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-      const blob = await cropImage(src, { aspect: 1, outWidth: 256, title: tr("Position the icon") });
-      URL.revokeObjectURL(src);
-      if (!blob) return;
-      const url = bytesToDataUrl(Array.from(new Uint8Array(await blob.arrayBuffer())), blob.type || "image/webp");
-      setAppIcon({ mode: "custom", custom: url });
-      showToast(tr("App icon changed"));
-    } catch (e) {
-      showToast(`${e}`);
-    }
+      const status=await setAppIcon(a);
+      const note=status==="launcher-updated" ? "Launcher icon updated; the home screen may refresh later."
+        : status==="custom-shortcut-requested" ? "Confirm the new home-screen shortcut in Android. The app drawer icon stays unchanged."
+        : status==="custom-shortcut-updated" ? "Custom home-screen shortcut updated. The app drawer icon stays unchanged."
+        : status==="window-and-shortcuts-requested" ? "Window icon updated; Windows may refresh shortcuts later."
+        : "In-app icon updated; the system launcher could not be changed.";
+      showToast(tr(note));
+    } catch(e) {showToast(`${e}`);} finally{iconBusy=false;}
+  }
+  async function pickCustomIcon() {
+    if(iconBusy)return;
+    let src="";
+    try {
+      const result=await openFileDialog({multiple:false,directory:false,title:tr("Pick an icon"),filters:[{name:"Images",extensions:["png","jpg","jpeg","webp"]}]});
+      const path=Array.isArray(result)?(result[0]??null):result;
+      if(!path)return;
+      const raw=new Uint8Array(await api.readUserImage(path));
+      if(!validPickedIcon(raw))throw new Error(tr("Invalid icon image"));
+      src=URL.createObjectURL(new Blob([raw]));
+      // Decode before the cropper opens; reject malformed or oversized pictures.
+      const probe=new Image();probe.src=src;await probe.decode();
+      if(!probe.naturalWidth||!probe.naturalHeight||probe.naturalWidth>8192||probe.naturalHeight>8192||probe.naturalWidth*probe.naturalHeight>32_000_000)throw new Error(tr("Invalid icon image"));
+      const blob=await cropImage(src,{aspect:1,outWidth:256,title:tr("Position the icon")});
+      if(!blob)return;
+      const url=bytesToDataUrl(Array.from(new Uint8Array(await blob.arrayBuffer())),blob.type||"image/webp");
+      await applySelectedIcon({mode:"custom",custom:url});
+    }catch(e){showToast(`${e}`);}finally{if(src)URL.revokeObjectURL(src);}
   }
 
   function setWallpaper(id: string) { settings.update((s) => ({ ...s, wallpaper: id })); }
@@ -1110,26 +1152,15 @@
   }
 
   // ---- Themes / customisation / sounds ----
-  function pickTheme(id: string) {
-    // CeZeOs's day and night looks are one theme that follows the mode.
-    if (id.startsWith("cezeos")) {
-      settings.update((s) => ({ ...s, themePreset: "cezeos", mode: id === "cezeos-light" ? "light" : "dark", customColors: {} }));
-      return;
-    }
-    settings.update((s) => ({ ...s, themePreset: id || undefined, ...(id ? { customColors: {} } : {}) }));
-  }
-  /** Which card is lit: CeZeOs by the mode in effect. */
-  function themeOn(id: string, s: typeof $settings): boolean {
-    if (id.startsWith("cezeos") && s.themePreset?.startsWith("cezeos")) return (id === "cezeos-light") === (shownMode(s) === "light");
-    return s.themePreset === id;
-  }
+  function pickTheme(id: string) { selectTheme(id); }
+  function themeOn(id: string, s: typeof $settings): boolean { return activeTheme(s)?.id === id; }
   function setNum(key: "stickerSize" | "mediaMaxWidth" | "bubbleRadius" | "soundVolume", v: number) {
     settings.update((s) => ({ ...s, [key]: v }));
   }
   function setFlag(key: "autoplayGifs" | "autoplayStickers" | "autoplayVideos") {
     settings.update((s) => ({ ...s, [key]: !s[key] }));
   }
-  function setAlpha(key: "bubbles" | "panels" | "inputs", v: number) {
+  function setAlpha(key: "bubbles" | "panels" | "inputs" | "buttons", v: number) {
     settings.update((s) => ({ ...s, alphas: { ...(s.alphas ?? {}), [key]: v } }));
   }
   let themeName = $state("My theme");
@@ -1702,14 +1733,14 @@
             <div class="themes">
               {#each group as th}
               {#if !th}
-          <button class="theme-card" class:active={!$settings.themePreset} onclick={() => pickTheme("")}>
-            <span class="tc-prev" style="--s:#0C0F17;--l:#0A0D15;--b:#141825;--a:#00E5C7;--f:#E5EAF2">
+          <button class="theme-card" class:active={!activeTheme($settings)} aria-pressed={!activeTheme($settings)} data-theme-id="builtin" onclick={() => pickTheme("")} title={$t("Built-in palette")}>
+            <span class="tc-prev" style={shownMode($settings)==="light"?"--s:#F7F8FB;--l:#F2F3F8;--b:#FFFFFF;--a:#00B59E;--f:#15181F":"--s:#0C0F17;--l:#0A0D15;--b:#141825;--a:#00E5C7;--f:#E5EAF2"}>
               <i class="tc-l"></i><i class="tc-in"></i><i class="tc-out"></i>
             </span>
-            <span class="tc-name">Aquamarine</span>
+            <span class="tc-name">{$t("Built-in palette")}</span>
           </button>
           {:else}
-            <button class="theme-card" class:active={themeOn(th.id, $settings)} onclick={() => pickTheme(th.id)} title={th.name}>
+            <button class="theme-card" class:active={themeOn(th.id, $settings)} aria-pressed={themeOn(th.id,$settings)} data-theme-id={th.id} onclick={() => pickTheme(th.id)} title={th.name}>
               <span class="tc-prev" style={`--s:${th.colors["--bg-shell"]};--l:${th.colors["--bg-list"]};--b:${th.colors["--bg-bubble-in"]};--a:${th.colors["--accent"]};--f:${th.colors["--fg"]}`}>
                 <i class="tc-l"></i><i class="tc-in"></i><i class="tc-out"></i>
               </span>
@@ -1733,7 +1764,7 @@
         <!-- Telegram: the accent right under the themes, as a row of circles. -->
         <div class="acc-row" role="radiogroup" aria-label={$t("Accent colour")}>
           {#each PALETTES as p (p.id)}
-            <button class="acc-dot" class:on={$settings.palette === p.id} role="radio" aria-checked={$settings.palette === p.id} title={p.name} aria-label={p.name}
+            <button class="acc-dot" class:on={selectedPalette($settings,p.id)} role="radio" aria-checked={selectedPalette($settings,p.id)} title={p.name} aria-label={p.name}
               style={`--pa:${p.accent}; --pb:${p.accent2};`} onclick={() => setPalette(p.id)}></button>
           {/each}
         </div>
@@ -1759,7 +1790,7 @@
           <div class="row">
             <span class="row-label">{$t("Transparency")}</span>
             <div class="range">
-              <input type="range" min="5" max="65" step="5" value={Math.round((1 - ($settings.menuAlpha ?? MENU_ALPHA)) * 100)}
+              <input type="range" aria-label={$t("Menu transparency")} min="5" max="65" step="5" value={Math.round((1 - ($settings.menuAlpha ?? MENU_ALPHA)) * 100)}
                 oninput={(e) => settings.update((x) => ({ ...x, menuAlpha: 1 - +(e.target as HTMLInputElement).value / 100 }))} />
               <span class="range-val">{Math.round((1 - ($settings.menuAlpha ?? MENU_ALPHA)) * 100)}%</span>
             </div>
@@ -1841,7 +1872,7 @@
           <div class="ava-row">
             <div class="ava-ctl">
               <div class="ava-head"><b>{$t("Transparency")}</b><span class="pill-tag">{ga === 0 ? $t("Outline only") : `${100 - ga}%`}</span></div>
-              <div class="range"><input type="range" min="0" max="100" step="5" value={100 - ga}
+              <div class="range"><input type="range" aria-label={$t("Floating panel transparency")} min="0" max="100" step="5" value={100 - ga}
                 oninput={(e) => settings.update((x) => ({ ...x, glassAlpha: 100 - parseInt((e.target as HTMLInputElement).value) }))} /></div>
             </div>
           </div>
@@ -1995,19 +2026,19 @@
       <section class="group">
         <div class="label">{$t("App icon")}</div>
         <div class="icons-row">
-          <button class="app-ic" class:active={iconMode === "default"} onclick={() => setAppIcon({ mode: "default" })} title="Aquamarine">
+          <button class="app-ic" class:active={iconMode === "default"} disabled={iconBusy} onclick={() => applySelectedIcon({ mode: "default" })} title="Aquamarine">
             <img src={DEFAULT_ICON} alt="" /><span>Aquamarine</span>
           </button>
           {#each waveIcons as preset, i}
-            <button class="app-ic" class:active={iconMode === preset} onclick={() => setAppIcon({ mode: "preset", preset })}>
+            <button class="app-ic" class:active={iconMode === preset} disabled={iconBusy} onclick={() => applySelectedIcon({ mode: "preset", preset })}>
               <img src={"/" + preset + ".webp"} alt="" /><span>{["Pearl","Tide","Crystal","Bubbles"][i]}</span>
             </button>
           {/each}
-          <button class="app-ic" class:active={iconMode === "custom"} onclick={pickCustomIcon} title={$t("Your own picture")}>
+          <button class="app-ic" class:active={iconMode === "custom"} disabled={iconBusy} onclick={pickCustomIcon} title={$t("Your own picture")}>
             {#if $settings.appIcon?.custom}<img src={$settings.appIcon.custom} alt="" />{:else}<span class="plus">＋</span>{/if}<span>{$t("Custom…")}</span>
           </button>
         </div>
-        <div class="foot-note">{$t("Shown in the title bar, the sidebar and the taskbar. On Wayland the taskbar uses the installed icon.")}</div>
+        <div class="foot-note">{$t("Built-in icons can change the launcher. On Android, a custom picture is a separate home-screen shortcut.")}</div>
       </section>
       <div class="ap-div" id="ap-dock"><span>{$t("Attachment bar colours")}</span></div>
       <section class="group">
@@ -2057,13 +2088,14 @@
         </div>
 
         <div class="te-group-title">{$t("Transparency")}</div>
-        {#each ([["bubbles", "Message bubbles"], ["panels", "Chat list & rail"], ["inputs", "Fields & cards"]] as const) as [k, lbl] (k)}
+        {#each ([["bubbles", "Message bubbles"], ["panels", "Chat list & rail"], ["inputs", "Fields & cards"], ["buttons", "Button fills"]] as const) as [k, lbl] (k)}
+          {@const opacity = k==="buttons" ? ($settings.alphas?.buttons ?? $settings.alphas?.inputs ?? 1) : ($settings.alphas?.[k] ?? 1)}
           <div class="row">
             <span class="row-label">{$t(lbl)}</span>
             <div class="range">
               <!-- Shown as transparency (0 % = solid, 100 % = see-through); stored as opacity. -->
-              <input type="range" min="0" max="100" step="2" value={Math.round((1 - ($settings.alphas?.[k] ?? 1)) * 100)} oninput={(e) => setAlpha(k, 1 - +(e.target as HTMLInputElement).value / 100)} />
-              <span class="range-val">{Math.round((1 - ($settings.alphas?.[k] ?? 1)) * 100)}%</span>
+              <input type="range" min="0" max="100" step="2" aria-label={$t(lbl)} value={Math.round((1-opacity)*100)} oninput={(e) => setAlpha(k, 1 - +(e.target as HTMLInputElement).value / 100)} />
+              <span class="range-val">{Math.round((1-opacity)*100)}%</span>
             </div>
           </div>
         {/each}
@@ -3293,7 +3325,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   </div>
 {/if}
 {#if $settingsOpen && qrSheetOpen && $info?.username}
-  <MyQrSheet username={$info.username} server={$info.server_url ?? ""} name={$profile.display_name} onClose={() => (qrSheetOpen = false)} />
+  <MyQrSheet username={$info.username} uid={$info.uid ?? ""} server={$info.server_url ?? ""} name={$profile.display_name} onClose={() => (qrSheetOpen = false)} />
 {/if}
 
 <style>

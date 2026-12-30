@@ -236,6 +236,7 @@ pub fn hide_on_lock(app: &AppHandle) {
 }
 
 pub(crate) fn allowed(p: &Prefs, peer: &str) -> bool {
+    if p.denied.iter().any(|id| id == peer) || p.blocked.iter().any(|id| id == peer) { return false; }
     peer.starts_with("grp_")
         || peer.starts_with("dm~")
         || p.allowed.iter().any(|id| id == peer)
@@ -541,7 +542,7 @@ fn widget(app: &AppHandle, p: &Prefs) {
         };
         s.chat_order
             .iter()
-            .filter(|id| !id.starts_with("__") && !p.muted.contains(id) && !p.archived.contains(id))
+            .filter(|id| !id.starts_with("__") && allowed(p,id) && !p.muted.contains(id) && !p.archived.contains(id))
             .filter_map(|id| s.chats.get(id).map(|b| (id, b)))
             .filter(|(_, b)| b.summary.unread > 0)
             .map(|(id, b)| {

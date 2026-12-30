@@ -4,6 +4,7 @@
   import { startAppIcon } from "./lib/appIcon";
   import { startKeyboardInset } from "./lib/keyboard";
   import { startBack, onBack } from "./lib/back";
+  import { startProfileHandoff } from "./lib/profileHandoff";
   import { startRenames } from "./lib/rename";
   import { startNetwork } from "./lib/network";
   import { migrateCustomWallpaper, fitCurrentWallpaper, followWallpaper } from "./lib/theme";
@@ -46,6 +47,7 @@
   import { mediaSupport, installHint } from "./lib/media";
   import { tr } from "./lib/i18n";
   import CallModal from "./lib/components/CallModal.svelte";
+  import Rtc2CallPanel from "./lib/components/Rtc2CallPanel.svelte";
   import MediaPicker from "./lib/components/MediaPicker.svelte";
   import { settingsOpen, openSettings, loadSettingsPanel } from "./lib/panels/settings";
   import ProfileModal from "./lib/components/ProfileModal.svelte";
@@ -299,6 +301,7 @@
     };
     // Phone Back button / back gesture: closes whatever is on top (lib/back.ts).
     const stopBack = startBack();
+    const stopProfileHandoff = startProfileHandoff();
     const stopRenames = startRenames();
     const stopNetwork = startNetwork();
     document.addEventListener("keydown", onKey);
@@ -318,6 +321,7 @@
       stopUpdates();
       stopShortcuts();
       stopBack();
+      stopProfileHandoff();
       stopRenames();
       stopNetwork();
       document.removeEventListener("keydown", onKey);
@@ -385,6 +389,7 @@
 <QrScanner />
 <WhatsNew />
 <CallModal />
+<Rtc2CallPanel />
 <MediaPicker />
 <Lazy when={$settingsOpen} load={loadSettingsPanel} />
 <ProfileModal />

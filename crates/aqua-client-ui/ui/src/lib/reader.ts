@@ -8,6 +8,7 @@ import { telegraphPathOf } from "./markup";
 import { inAppBrowser } from "./browser";
 import { IS_DESKTOP } from "./platform";
 import { get } from "svelte/store";
+import { parseProfileLink, looksLikeProfileLink } from "./profileLink";
 
 export interface ReaderArticle {
   title: string;
@@ -19,12 +20,12 @@ export interface ReaderArticle {
 }
 
 export type ReaderState =
-  | { kind: "article"; article: ReaderArticle; author?: string; time?: string }
+  | { kind: "article"; article: ReaderArticle; author?: string; time?: string; resumePrefix?: string | false; restricted?: boolean }
   | { kind: "telegraph"; path: string; url: string };
 
 export const reader = writable<ReaderState | null>(null);
 
-export function openArticleReader(article: ReaderArticle, meta: { author?: string; time?: string } = {}) {
+export function openArticleReader(article: ReaderArticle, meta: { author?: string; time?: string; resumePrefix?: string | false; restricted?: boolean } = {}) {
   reader.set({ kind: "article", article, ...meta });
 }
 export function openTelegraph(path: string, url?: string) {
@@ -37,6 +38,19 @@ export function closeReader() {
 /** Telegraph links open in the reader; web links in the built-in browser
  *  (computers, when on), everything else in the system browser. */
 export async function openLink(href: string): Promise<void> {
+  const { looksLikeMessageLink, parseMessageLink, openMessageLink } = await import("./messageLink");
+  if(looksLikeMessageLink(href)){
+    const ref=parseMessageLink(href);if(ref)await openMessageLink(ref);
+    else {const {showToast}=await import("./components/Toast.svelte");const {tr}=await import("./i18n");showToast(tr("Invalid Aquamarine message link"));}
+    return;
+  }
+  if (await (await import("./publicStickerLink")).openPublicStickerLink(href)) return;
+  if (looksLikeProfileLink(href)) {
+    const ref = parseProfileLink(href);
+    if (ref) await (await import("./profileOpen")).openLinkedProfile(ref);
+    else { const { showToast } = await import("./components/Toast.svelte"); const { tr } = await import("./i18n"); showToast(tr("Invalid Aquamarine profile link")); }
+    return;
+  }
   // A group invitation: the chat list's search shows the join card for it.
   if (/^aqua:\/\/join\//i.test(href)) {
     const { search, backToList, activeTab } = await import("./stores");

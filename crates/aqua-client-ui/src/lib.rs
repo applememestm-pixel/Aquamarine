@@ -9,6 +9,7 @@ pub mod applock;
 pub mod stars;
 #[cfg(desktop)]
 pub mod single;
+pub mod profile_links;
 pub mod commands;
 mod incoming_crypto;
 #[cfg(any(target_os = "android", test))]
@@ -18,6 +19,8 @@ pub mod activity;
 pub mod web;
 pub mod media_server;
 pub mod personal;
+#[cfg(target_os = "linux")]
+mod launcher_icon_linux;
 pub mod history;
 pub mod history_sync;
 mod history_delta;
@@ -28,6 +31,15 @@ pub mod backups;
 pub mod gpu;
 pub mod stickers;
 pub mod multidev;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(dead_code)] // gated development module, not registered in invoke handler
+mod rtc_scope;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(dead_code)]
+mod rtc2;
+mod rtc2_product;
+#[cfg(any(target_os="android",test))]
+mod rtc_choice;
 pub mod autodelete;
 pub mod windows;
 pub mod bluetooth;
@@ -41,6 +53,8 @@ pub mod accounts;
 pub mod fsx;
 pub mod vault_key;
 pub mod ice;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod rtc2_ice;
 pub mod updates;
 pub mod storage;
 pub mod tray;
@@ -166,6 +180,7 @@ pub fn run() -> Result<()> {
             }
             commands::spawn_activity_watcher(app.handle().clone());
             autodelete::spawn(app.handle().clone());
+            rtc2_product::start(app.handle().clone());
             // Nearby delivery (Bluetooth, like Briar): listen for contacts.
             {
                 let handle = app.handle().clone();
@@ -251,6 +266,9 @@ pub fn run() -> Result<()> {
             commands::prepare_banner_video,
             gpu::gpu_status,
             stickers::create_sticker_pack,
+            stickers::list_owned_sticker_packs,
+            stickers::publish_owned_sticker_pack,
+            stickers::unpublish_owned_sticker_pack,
             stickers::pack_add_files,
             stickers::pack_set_order,
             stickers::pack_set_icon,
@@ -289,6 +307,7 @@ pub fn run() -> Result<()> {
             personal::temp_append,
             personal::set_window_icon,
             personal::set_shortcut_icon,
+            personal::apply_launcher_icon,
             personal::save_wallpaper,
             personal::games_search,
             personal::game_icon,
@@ -306,6 +325,7 @@ pub fn run() -> Result<()> {
             gallery::file_pick_from,
             servers::server_ping,
             servers::public_servers,
+            profile_links::take_profile_link,
             accounts::accounts_list,
             accounts::account_switch,
             accounts::account_boot,
@@ -389,6 +409,10 @@ pub fn run() -> Result<()> {
             devtrust::device_approve,
             devtrust::device_decline,
             security::security_get,
+            security::support_feed,
+            security::support_policy,
+            security::support_decide,
+            security::support_finish,
             security::security_set_lock,
             security::totp_setup,
             security::totp_enable,
@@ -422,6 +446,10 @@ pub fn run() -> Result<()> {
             commands::list_bots,
             commands::delete_bot,
             commands::bot_spec,
+            commands::bot_manager_list,
+            commands::bot_manager_register,
+            commands::bot_manager_token,
+            commands::bot_manager_delete,
             commands::server_quota,
             commands::start_chat_with,
             commands::list_groups,
@@ -473,6 +501,13 @@ pub fn run() -> Result<()> {
             relay_host::call_service_set,
             relay_host::battery_exempt,
             commands::send_call_signal,
+            rtc2_product::rtc2_available,
+            rtc2_product::rtc2_android_enabled,
+            rtc2_product::rtc2_android_exchange,
+            rtc2_product::rtc2_peer_known,
+            rtc2_product::rtc2_android_choice,
+            rtc2_product::rtc2_android_legacy_choice,
+            rtc2_product::rtc2_action,
             commands::send_control,
             commands::send_sticker,
             commands::send_gif,
@@ -487,6 +522,8 @@ pub fn run() -> Result<()> {
             commands::import_telegram_stickers,
             commands::server_packs,
             commands::import_pack_via_server,
+            commands::inspect_owned_pack_link,
+            commands::import_owned_pack_link,
             commands::pack_file_path,
             commands::list_local_media,
             commands::read_media_bytes,
@@ -512,6 +549,7 @@ pub fn run() -> Result<()> {
         .map(|app| {
             app.run(|handle, ev| {
                 if let tauri::RunEvent::Exit = ev {
+                    rtc2_product::stop(handle);
                     history::flush_app(handle);
                 }
             })

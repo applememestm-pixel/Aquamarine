@@ -21,6 +21,10 @@
   --border:         rgba(255,255,255,0.055);
   --border-strong:  rgba(255,255,255,0.11);
 
+  /* Common semantic aliases for system and call dialogs. */
+  --surface: var(--bg-surface-solid,var(--bg-surface));
+  --text: var(--fg);
+  --accent-fg: var(--on-accent,#10141a);
   --fg:             #E6EBF5;
   --fg-muted:       #8892A6;
   --fg-dim:         #5C6478;
@@ -109,8 +113,7 @@ html.wk-lowfx .messages .bubble,
 html.wk-lowfx .messages .bubble.code {
   box-shadow: 0 1px 0 rgba(0,0,0,0.35) !important;
 }
-/* Without the blur, see-through panels would show the text behind them. */
-html.phone.wk-lowfx { --glass-a: 95% !important; }
+/* Low-effects mode removes blur (below), never overrides the user’s opacity. */
 html.wk-lowfx *,
 html.wk-lowfx *::before,
 html.wk-lowfx *::after {
@@ -194,29 +197,21 @@ html.phone.call-strip body, html.phone.gcall-strip body {
 }
 /* Both at once (a call came in during a voice chat): two bars. */
 html.phone.call-strip.gcall-strip body { padding-top: calc(var(--sat, env(safe-area-inset-top, 0px)) + 104px); }
-/* Scrollbars — thin, themed, rounded, and invisible until the pointer is
-   over the area they scroll (they used to be always on, a grey stripe). */
-*::-webkit-scrollbar { width: 8px; height: 8px; }
-*::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: calc(8px * var(--rk, 1));
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  transition: background 0.15s ease;
+/* Aqua owns its UI chrome at every page zoom. Hide the browser's native
+   scrollbars (including the document viewport), not the scroll containers:
+   wheel, keyboard, touch, selection, and programmatic scrolling stay native.
+   The gutter reset also removes space reserved by component-local styles.
+   Real app-drawn controls (sliders, timelines, buttons) are unaffected. */
+html, html * {
+  scrollbar-width: none !important;
+  scrollbar-gutter: auto !important;
+  scrollbar-color: transparent transparent !important;
 }
-*:hover::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--fg-dim) 40%, transparent);
-  background-clip: padding-box;
+html::-webkit-scrollbar, html *::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
 }
-*::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--accent) 70%, transparent);
-  background-clip: padding-box;
-}
-*::-webkit-scrollbar-track { background: transparent; }
-*::-webkit-scrollbar-corner { background: transparent; }
-/* Firefox */
-* { scrollbar-width: thin; scrollbar-color: transparent transparent; }
-*:hover { scrollbar-color: color-mix(in srgb, var(--fg-dim) 40%, transparent) transparent; }
 
 /* ---- Suppress Chromium/webview chrome ----
    No text caret/selection on UI chrome, no native image drag ghost,
@@ -406,12 +401,10 @@ html.autoscrolling.as-down, html.autoscrolling.as-down * { cursor: url("data:ima
 .soft-render * { box-shadow: none !important; text-shadow: none !important; }
 .soft-render *, .soft-render *::before, .soft-render *::after { transition-duration: 0s !important; }
 
-/* Phones: thin overlay-like scrollbars (a 10 px gutter eats the edge), and
-   nothing scrolls sideways — a page that "wobbles" left and right under the
-   thumb feels broken. Rows that don't fit wrap or become drop-downs. */
+/* Phones: nothing scrolls sideways at the page level — a page that
+   "wobbles" left and right under the thumb feels broken. Explicit horizontal
+   scrollers keep their existing overflow rules. */
 @media (max-width: 720px) {
-  *::-webkit-scrollbar { width: 3px; height: 3px; }
-  *::-webkit-scrollbar-thumb { border: none; }
   [role="dialog"], .content, .panel, .list { overscroll-behavior-x: none; }
 }
 
@@ -437,6 +430,23 @@ html.autoscrolling.as-down, html.autoscrolling.as-down * { cursor: url("data:ima
   :is(.backdrop, .modal-bg, .pm-veil):has(> [data-phone-full]) { padding: 0 !important; }
 }
 
+/* Theme editor: fade the control fill, never the label or icon. Scope to
+   app action controls; swatches, avatars, media, destructive/recording controls
+   and hover state indicators retain their independent meaning. */
+html :is(button.fab,button.mini-btn.primary,button.cf-btn.ok:not(.danger),button.rec-send,.lock button.primary,.sheet.login button.primary,dialog button.policy) { color:var(--on-accent,#111) !important; }
+html.phone button.send-btn:not(.media-btn):not(.recording) { color:var(--on-accent,#111) !important; }
+html.button-transparency :is(button.fab,button.mini-btn.primary,button.cf-btn.ok:not(.danger),button.rec-send,dialog button.policy) {
+  background:var(--button-accent-fill) !important; color:var(--button-accent-fg,var(--fg)) !important;
+  border:1px solid color-mix(in srgb,var(--accent) 65%,var(--border-strong)) !important;
+}
+html.button-transparency :is(button.fab-cam,button.mini-btn:not(.primary),button.rec-pause,button.send-btn:not(.recording)) {
+  background:var(--button-neutral-fill) !important; border:1px solid var(--border-strong) !important;
+}
+html.button-transparency.phone button.send-btn:not(.media-btn):not(.recording) {
+  background:var(--button-accent-fill) !important; color:var(--button-accent-fg,var(--fg)) !important;
+  border:1px solid color-mix(in srgb,var(--accent) 65%,var(--border-strong)) !important;
+}
+
 /* Settings → Appearance → See-through menus: frosted glass for menus,
    pop-ups and dialogs. --menu-alpha is how solid they stay. */
 html.glass-menus :is(.ctx-menu, .chat-ctx, .room-menu, .attach-pop, .plus-pop, [role="menu"],
@@ -448,7 +458,7 @@ html.glass-menus :is(.ctx-menu, .chat-ctx, .room-menu, .attach-pop, .plus-pop, [
 }
 /* Inner cards stay a touch more solid so text keeps its contrast. */
 html.glass-menus :is([role="dialog"][aria-modal="true"], .pm) :is(.card, .group, .pm-sel) {
-  background: color-mix(in srgb, var(--bg-surface) calc(var(--menu-alpha, 70%) + 10%), transparent) !important;
+  background: color-mix(in srgb, var(--bg-surface-solid,var(--bg-surface)) calc(var(--menu-alpha, 70%) + 10%), transparent) !important;
 }
 /* WebKitGTK paints blur on the CPU: keep the see-through, skip the blur. */
 html.wk-lowfx.glass-menus :is(.ctx-menu, .chat-ctx, .room-menu, .attach-pop, .plus-pop, [role="menu"],
@@ -478,13 +488,8 @@ html.ps-calls .stage *, html.ps-calls .stage *::before, html.ps-calls .stage *::
    Telegram — no × on them (lib/back.ts closes them, data-x marks the
    buttons it presses). iOS has no Back, so it keeps them. */
 html.android [data-x]:not([data-keep-x]) { display: none !important; }
-/* Phones: no scrollbars taking room (a styled one isn't an overlay — it
-   took a strip at the right and the bottom of the whole window, and
-   full-screen panels stopped short of the edges), and the window itself
-   never scrolls. */
+/* Phones: the window itself never scrolls; inner scrollers still do. */
 html.phone { overflow: hidden; }
-html.phone, html.phone * { scrollbar-width: none !important; }
-html.phone ::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
 
 /* Power saving → Particles: the ambient glows behind the app stay still. */
 html.ps-particles body::before, html.ps-particles body::after { animation: none !important; }

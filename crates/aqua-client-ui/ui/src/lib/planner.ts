@@ -20,6 +20,7 @@ import { playSound } from "./sounds";
 import { tr } from "./i18n";
 import { info } from "./stores";
 import { ttlLabel } from "./ttl";
+import { validPlan,dailyScope,setDailyTick,type DailyPlan,type DailyTicks } from "./daily";
 
 export const ME = "__me__";
 
@@ -27,13 +28,16 @@ export interface EventMsg { id: string; title: string; at: number; dur?: number;
 export interface TaskItem { id: string; t: string; by?: string }
 export interface TasksMsg { id: string; title: string; items: TaskItem[]; need: { mode: "all" | "k" | "pct"; n: number }; seq?: boolean; open?: boolean }
 
-export type Special = { kind: "event"; ev: EventMsg } | { kind: "tasks"; tl: TasksMsg };
+export type Special = { kind: "event"; ev: EventMsg } | { kind: "tasks"; tl: TasksMsg } | { kind:"daily"; plan:DailyPlan };
 
 const clip = (s: unknown, n: number) => (typeof s === "string" ? s.slice(0, n) : "");
 
 /** A structured planner message, or null. Fields are checked: peers write them. */
 export function parseSpecial(text: string): Special | null {
   try {
+    if (text.startsWith("[daily:v1]")) {
+      const plan=validPlan(JSON.parse(text.slice(10)));return plan ? {kind:"daily",plan}:null;
+    }
     if (text.startsWith("[event:v1]")) {
       const v = JSON.parse(text.slice(10));
       if (typeof v?.id !== "string" || typeof v?.at !== "number" || !isFinite(v.at)) return null;
@@ -76,6 +80,26 @@ export const knownEvents = persisted<Record<string, EventMsg & { chat: string }>
 const fired = persisted<Record<string, number>>("aqua.remindFired.v1", {});
 /** list id → item id → users who ticked it; plus items people added. */
 export const taskState = persisted<Record<string, { ticks: Record<string, string[]>; added: TaskItem[] }>>("aqua.tasks.v1", {});
+export const knownDailies = persisted<Record<string,DailyPlan & {chat:string}>>("aqua.dailies.v1",{});
+export const dailyTicks = persisted<DailyTicks>("aqua.dailyTicks.v1",{});
+export function rememberDaily(chat:string,plan:DailyPlan) {
+  const scope=dailyScope(chat,plan.id),old=get(knownDailies)[scope];
+  if(old)return; // id defines immutable dates; do not rewrite through conflicting copies
+  knownDailies.update(s=>{
+    const n={...s,[scope]:{...plan,chat}};
+    const keys=Object.keys(n);if(keys.length>500)delete n[keys[0]];
+    return n;
+  });
+}
+export async function tickDaily(chat:string,plan:DailyPlan,day:string,on:boolean) {
+  rememberDaily(chat,plan);
+  const actual=get(knownDailies)[dailyScope(chat,plan.id)];
+  if(!actual?.days.includes(day))throw Error("Invalid daily date");
+  const account=get(info);const sameAccount=()=>get(info)?.data_dir===account?.data_dir&&get(info)?.username===account?.username;
+  if(chat!=="__saved__")await sendChatControl(chat,"[ctl:v1]"+JSON.stringify({t:"daily_tick",list:plan.id,day,on}));
+  if(sameAccount())dailyTicks.update(s=>setDailyTick(s,chat,actual,day,ME,on));
+}
+
 
 export const REMIND_PRESETS = [5, 15, 60, 24 * 60] as const;
 export const DEFAULT_REMIND = [60, 5];
@@ -146,6 +170,26 @@ export function needed(tl: TasksMsg, members: number): number {
   return m;
 }
 
+const dailyLookup = new Map<string,Promise<DailyPlan|null>>();
+async function learnDaily(chat:string,id:string):Promise<DailyPlan|null>{
+  const scope=dailyScope(chat,id),known=get(knownDailies)[scope];if(known)return known;
+  const prior=dailyLookup.get(scope);if(prior)return prior;
+  if(dailyLookup.size>=8)return null;
+  const account=get(info);
+  const pending=(async()=>{
+    try{
+      for(const m of await api.getMessages(chat)){
+        if(m.kind.type!=="text")continue;
+        const sp=parseSpecial(m.kind.content.text);
+        if(sp?.kind==="daily"&&sp.plan.id===id&&get(info)?.data_dir===account?.data_dir&&get(info)?.username===account?.username){
+          rememberDaily(chat,sp.plan);return get(knownDailies)[scope]??null;
+        }
+      }
+    }catch{/* unknown plan or inaccessible chat */}
+    return null;
+  })().finally(()=>dailyLookup.delete(scope));
+  dailyLookup.set(scope,pending);return pending;
+}
 /** A control from someone (or from my other device: `own`). */
 function onCtl(p: { from: string; chat: string; body: Record<string, unknown>; own?: boolean }) {
   const b = p.body ?? {};
@@ -156,6 +200,16 @@ function onCtl(p: { from: string; chat: string; body: Record<string, unknown>; o
       const ev = clip(b.ev, 40), s = b.s;
       if (!ev || (s !== "yes" && s !== "maybe" && s !== "no")) return;
       rsvps.update((r) => ({ ...r, [ev]: { ...(r[ev] ?? {}), [who]: s } }));
+      break;
+    }
+    case "daily_tick": {
+      if(typeof b.list!=="string"||typeof b.day!=="string"||typeof b.on!=="boolean")return;
+      const id=b.list,day=b.day,on=b.on;
+      if(!/^[a-zA-Z0-9_-]{1,40}$/.test(id)||!/^\d{4}-\d{2}-\d{2}$/.test(day))return;
+      const account=get(info);
+      const apply=(plan:DailyPlan|null)=>{if(plan&&get(info)?.data_dir===account?.data_dir&&get(info)?.username===account?.username)dailyTicks.update(s=>setDailyTick(s,p.chat,plan,day,who,on));};
+      const plan=get(knownDailies)[dailyScope(p.chat,id)];
+      if(plan)apply(plan);else void learnDaily(p.chat,id).then(apply);
       break;
     }
     case "tick": {
@@ -218,6 +272,7 @@ export function startPlanner() {
   void listen<{ peer_id: string; text: string }>("aqua://incoming", (e) => {
     const sp = e.payload.text ? parseSpecial(e.payload.text) : null;
     if (sp?.kind === "event") remember(e.payload.peer_id, sp.ev);
+    else if(sp?.kind==="daily")rememberDaily(e.payload.peer_id,sp.plan);
   }).catch(() => {});
   check();
   setInterval(check, 15_000);
@@ -225,9 +280,9 @@ export function startPlanner() {
   setTimeout(async () => {
     try {
       const chats = await api.listChats();
-      for (const c of chats.filter((c) => c.preview.startsWith("📅"))) {
+      for (const c of chats.filter((c) => c.preview.startsWith("📅") || c.preview.startsWith("✅"))) {
         for (const m of await api.getMessages(c.id)) {
-          if (m.kind.type === "text") { const sp = parseSpecial(m.kind.content.text); if (sp?.kind === "event") remember(c.id, sp.ev); }
+          if (m.kind.type === "text") { const sp = parseSpecial(m.kind.content.text); if (sp?.kind === "event") remember(c.id, sp.ev); else if(sp?.kind==="daily")rememberDaily(c.id,sp.plan); }
         }
       }
     } catch { /* ignore */ }

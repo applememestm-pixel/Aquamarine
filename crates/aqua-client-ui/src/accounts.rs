@@ -149,6 +149,26 @@ pub struct Switched {
 /// Make `slot` the account the app starts with ("new" makes a fresh one).
 /// `store` is this account's localStorage, kept for when it comes back.
 /// Takes effect on `app_relaunch`.
+fn validate_store(store: &str) -> Result<(), String> {
+    serde_json::from_str::<std::collections::HashMap<String, String>>(store)
+        .map(|_| ())
+        .map_err(|_| "Invalid account storage".to_string())
+}
+
+fn read_store(dir: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(dir.join(STORE)) {
+        Ok(value) => { validate_store(&value)?; Ok(Some(value)) }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Could not read account storage: {error}")),
+    }
+}
+
+fn save_store(dir: &Path, store: &str) -> Result<(), String> {
+    validate_store(store)?;
+    crate::fsx::write_atomic(&dir.join(STORE), store.as_bytes())
+        .map_err(|error| format!("Could not save account storage: {error}"))
+}
+
 fn switch_at(base: &Path, slot: String, store: &str) -> Result<Switched, String> {
     let cur = active(base);
     let target = if slot == "new" {
@@ -172,10 +192,10 @@ fn switch_at(base: &Path, slot: String, store: &str) -> Result<Switched, String>
     }
     let dir = dir_of(base, &target);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    if serde_json::from_str::<serde_json::Value>(&store).is_ok() {
-        let _ = crate::fsx::write_atomic(&dir_of(base, &cur).join(STORE), store.as_bytes());
-    }
-    let back = std::fs::read_to_string(dir.join(STORE)).ok();
+    // Never advance the pointer until both account snapshots are usable.
+    // Disk-full / permission errors must leave the current account active.
+    let back = read_store(&dir)?;
+    save_store(&dir_of(base, &cur), store)?;
     set_active(base, &target)?;
     Ok(Switched { slot: target, store: back })
 }
@@ -190,6 +210,7 @@ pub fn account_switch(app: AppHandle, slot: String, store: String) -> Result<Swi
     // download or stale result may commit after the active account changes.
     state.media_download_epoch = state.media_download_epoch.wrapping_add(1);
     state.media_download_suspended = true;
+    if let Some(t)=&state.transport{t.revoke_ephemeral();}
     crate::commands::cancel_media_streams();
     Ok(result)
 }
@@ -203,13 +224,20 @@ pub fn account_switch(app: AppHandle, slot: String, store: String) -> Result<Swi
 #[tauri::command]
 pub fn account_boot(app: AppHandle, owner: Option<String>, store: String) -> Result<Switched, String> {
     let base = base_of(&app)?;
-    let cur = active(&base);
+    boot_at(&base, owner, &store)
+}
+
+fn boot_at(base: &Path, owner: Option<String>, store: &str) -> Result<Switched, String> {
+    let cur = active(base);
     match owner {
-        Some(o) if o != cur && valid_slot(&o) && dir_of(&base, &o).is_dir() => {
-            if serde_json::from_str::<serde_json::Value>(&store).is_ok() {
-                let _ = crate::fsx::write_atomic(&dir_of(&base, &o).join(STORE), store.as_bytes());
+        Some(o) if o != cur => {
+            // A stale or unknown owner must never be adopted as the active account.
+            if !valid_slot(&o) || !dir_of(base, &o).is_dir() {
+                return Err("Unknown account storage owner".into());
             }
-            Ok(Switched { store: Some(std::fs::read_to_string(dir_of(&base, &cur).join(STORE)).unwrap_or_else(|_| "{}".into())), slot: cur })
+            let next = read_store(&dir_of(base, &cur))?.unwrap_or_else(|| "{}".into());
+            save_store(&dir_of(base, &o), store)?;
+            Ok(Switched { store: Some(next), slot: cur })
         }
         _ => Ok(Switched { slot: cur, store: None }),
     }
@@ -284,6 +312,41 @@ mod tests {
         assert_eq!(std::fs::read(base.join("accounts/b/vault.sqlite")).unwrap(), b"B vault sentinel");
         assert_eq!(std::fs::read(base.join("accounts/b/history.sqlite")).unwrap(), b"B history sentinel");
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_switch_never_advances_pointer_or_discards_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("accounts/b")).unwrap();
+        std::fs::write(base.join(STORE), r#"{"draft":"A"}"#).unwrap();
+        std::fs::write(base.join("accounts/b").join(STORE), "not json").unwrap();
+        assert!(switch_at(base, "b".into(), r#"{"draft":"A-new"}"#).is_err());
+        assert_eq!(active(base), "");
+        assert_eq!(std::fs::read_to_string(base.join(STORE)).unwrap(), r#"{"draft":"A"}"#);
+        std::fs::write(base.join("accounts/b").join(STORE), "{}").unwrap();
+        assert!(switch_at(base, "b".into(), r#"{"draft":123}"#).is_err());
+        assert_eq!(active(base), "");
+        std::fs::remove_file(base.join(STORE)).unwrap();
+        std::fs::create_dir(base.join(STORE)).unwrap(); // deterministic write/rename failure
+        assert!(switch_at(base, "b".into(), "{}").is_err());
+        assert_eq!(active(base), "");
+    }
+
+    #[test]
+    fn boot_rejects_unknown_owner_and_preserves_existing_snapshots_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        std::fs::create_dir_all(base.join("accounts/b")).unwrap();
+        std::fs::write(base.join(STORE), r#"{"draft":"A"}"#).unwrap();
+        std::fs::write(base.join("accounts/b").join(STORE), r#"{"draft":"B"}"#).unwrap();
+        set_active(base, "b").unwrap();
+        assert!(boot_at(base, Some("missing".into()), r#"{"draft":"foreign"}"#).is_err());
+        assert!(boot_at(base, Some("".into()), "[]").is_err());
+        assert_eq!(std::fs::read_to_string(base.join(STORE)).unwrap(), r#"{"draft":"A"}"#);
+        let b = boot_at(base, Some("".into()), r#"{"draft":"A-late"}"#).unwrap();
+        assert_eq!(b.store.as_deref(), Some(r#"{"draft":"B"}"#));
+        assert_eq!(std::fs::read_to_string(base.join(STORE)).unwrap(), r#"{"draft":"A-late"}"#);
     }
 
     #[test]

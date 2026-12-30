@@ -3,6 +3,8 @@
   import { logCall } from "../callHistory";
   import { peerPresence } from "../presence";
   import { showToast as toastM } from "./Toast.svelte";
+  import { rtcAvailable, RTC_UNAVAILABLE, RTC_PEER_UNAVAILABLE } from "../rtcAvailable";
+  import { tr as trM } from "../i18n";
 
   type CallState =
     | { kind: "idle" }
@@ -30,12 +32,18 @@
   let camOnConnect = false;
   export function takeCamOnConnect() { const v = camOnConnect; camOnConnect = false; return v; }
   export function startOutgoingCall(peer: string, video = false) {
-    camOnConnect = video;
+    // Check before changing state, ringing, using the mic, sending signalling
+    // or writing any local/peer call-history record.
     if (getStore(peerPresence)[peer]?.nc) {
       toastM(`@${peer} doesn't accept calls from you`);
       return;
     }
-    callState.set({ kind: "outgoing", peer, started: Date.now() });
+    if (!rtcAvailable()) { void import("../rtc2Call").then(m=>m.startRtc2Call(peer,video)); return; }
+    const legacy=()=>{camOnConnect=video;callState.set({kind:"outgoing",peer,started:Date.now()});};
+    if(!video&&/Android/i.test(navigator.userAgent)){
+      void import("../rtc2Call").then(m=>m.requestAndroidAudioMode(peer,legacy));return;
+    }
+    legacy();
   }
 
   /**
@@ -66,7 +74,7 @@
       direction = "in";
       status = reason === "rejected-local" ? "rejected" : "missed";
     }
-    if (reason === "local-error") status = "failed";
+    if (reason === "local-error" || reason === "remote-unsupported") status = "failed";
 
     logCall({ peer_id: peer, direction, status, started_at: placedAt, duration_seconds: durationSeconds });
     // …and a line in the chat itself, like Telegram (1:1 calls).
@@ -373,6 +381,10 @@
         await api.sendCallSignal(from, { type: "reject", reason: "privacy" }).catch(() => {});
         return;
       }
+      if (!rtcAvailable()) {
+        await api.sendCallSignal(from, {type:"reject", reason:"unsupported"}).catch(()=>{});
+        return;
+      }
       peerId = from;
       polite = true;
       callState.set({ kind: "incoming", peer: from, started: Date.now() });
@@ -388,7 +400,7 @@
     }
 
     if (sig.type === "ice") {
-      if (!sig.candidate) return;
+      if (!rtcAvailable() || !sig.candidate) return;
       if (pc && from === peerId && pc.remoteDescription) {
         await pc.addIceCandidate(sig.candidate).catch((e) => console.warn("addIceCandidate", e));
       } else {
@@ -411,6 +423,7 @@
         break;
       }
       case "reject":
+        if(sig.reason==="unsupported"){showToast(tr(RTC_PEER_UNAVAILABLE),6000);teardown("remote-unsupported");break;}
         showToast(sig.reason === "busy" ? `${from} is in another call` : sig.reason === "privacy" ? `@${from} doesn't accept calls from you` : "Call declined");
         teardown("remote-reject");
         break;

@@ -34,6 +34,87 @@ public final class AquaFilesPlugin extends Plugin {
         this.activity = activity;
     }
 
+    // Only fixed manifest aliases may change the application drawer icon.
+    // The arbitrary custom picture requests a separate OS-confirmed home shortcut.
+    @Command
+    public void applyLauncherIcon(Invoke invoke) {
+        final org.json.JSONObject args = invoke.getArgs();
+        final String mode = args.optString("mode", "");
+        final boolean pin = args.optBoolean("pin", false);
+        activity.runOnUiThread(() -> {
+            try {
+                String status;
+                if ("custom".equals(mode)) {
+                    if (!pin) { status = "custom-shortcut-only"; }
+                    else if (Build.VERSION.SDK_INT < 26) { status = "in-app-only"; }
+                    else {
+                        android.content.pm.ShortcutManager manager = activity.getSystemService(android.content.pm.ShortcutManager.class);
+                        if (manager == null || !manager.isRequestPinShortcutSupported()) { status = "in-app-only"; }
+                        else {
+                            String value = args.optString("png", "");
+                            if (value.isEmpty() || value.length() > 2700000) throw new IllegalArgumentException("invalid icon image");
+                            byte[] bytes = android.util.Base64.decode(value, android.util.Base64.DEFAULT);
+                            android.graphics.BitmapFactory.Options bounds = new android.graphics.BitmapFactory.Options(); bounds.inJustDecodeBounds = true;
+                            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                            if (bounds.outWidth != 256 || bounds.outHeight != 256 || !"image/png".equals(bounds.outMimeType)) throw new IllegalArgumentException("invalid 256px PNG");
+                            android.graphics.Bitmap bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                            if (bitmap == null) throw new IllegalArgumentException("invalid icon bitmap");
+                            android.content.Intent open = new android.content.Intent(activity, MainActivity.class).setAction(android.content.Intent.ACTION_MAIN).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                            android.content.pm.ShortcutInfo shortcut = new android.content.pm.ShortcutInfo.Builder(activity, "aquamarine-custom-icon")
+                                .setShortLabel("Aquamarine").setIcon(android.graphics.drawable.Icon.createWithBitmap(bitmap)).setIntent(open).build();
+                            boolean exists = false;
+                            for (android.content.pm.ShortcutInfo old : manager.getPinnedShortcuts()) if (old.getId().equals(shortcut.getId())) exists = true;
+                            if (exists) status = manager.updateShortcuts(java.util.Collections.singletonList(shortcut)) ? "custom-shortcut-updated" : "in-app-only";
+                            else status = manager.requestPinShortcut(shortcut, null) ? "custom-shortcut-requested" : "in-app-only";
+                        }
+                    }
+                } else {
+                    String[] names = {"Default", "Pearl", "Tide", "Crystal", "Bubbles"};
+                    int which = -1;
+                    for (int i=0;i<names.length;i++) if (names[i].toLowerCase(java.util.Locale.ROOT).equals(mode)) which=i;
+                    if (which<0) throw new IllegalArgumentException("unknown launcher preset");
+                    android.content.pm.PackageManager pm = activity.getPackageManager();
+                    android.content.ComponentName[] components = new android.content.ComponentName[names.length];
+                    int[] old = new int[names.length];
+                    for (int i=0;i<names.length;i++) {
+                        components[i]=new android.content.ComponentName(activity.getPackageName(), "app.aquamarine.messenger.AquaLauncher"+names[i]);
+                        pm.getActivityInfo(components[i], android.content.pm.PackageManager.MATCH_DISABLED_COMPONENTS);
+                        old[i]=pm.getComponentEnabledSetting(components[i]);
+                    }
+                    // Enable requested alias before disabling the old one. MainActivity is
+                    // never disabled, and the explicit package-manager state is persistent.
+                    final int enabled=android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_ENABLED;
+                    final int disabled=android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DISABLED;
+                    final int flags=android.content.pm.PackageManager.DONT_KILL_APP;
+                    try {
+                        if (Build.VERSION.SDK_INT >= 33) {
+                            java.util.ArrayList<android.content.pm.PackageManager.ComponentEnabledSetting> updates = new java.util.ArrayList<>();
+                            for(int i=0;i<names.length;i++) {
+                                boolean active=old[i]==enabled || (old[i]==android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && i==0);
+                                if(active!=(i==which)) updates.add(new android.content.pm.PackageManager.ComponentEnabledSetting(components[i],i==which?enabled:disabled,flags));
+                            }
+                            if(!updates.isEmpty()) pm.setComponentEnabledSettings(updates);
+                        } else {
+                            boolean active=old[which]==enabled || (old[which]==android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && which==0);
+                            if(!active) pm.setComponentEnabledSetting(components[which],enabled,flags);
+                            for(int i=0;i<names.length;i++) if(i!=which && (old[i]==enabled || (old[i]==android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && i==0))) pm.setComponentEnabledSetting(components[i],disabled,flags);
+                        }
+                        for(int i=0;i<names.length;i++) {
+                            int state=pm.getComponentEnabledSetting(components[i]);
+                            boolean on=state==enabled || (state==android.content.pm.PackageManager.COMPONENT_ENABLED_STATE_DEFAULT && i==0);
+                            if(on!=(i==which)) throw new IllegalStateException("launcher state not applied");
+                        }
+                    } catch (Exception error) {
+                        for(int i=0;i<names.length;i++) try {if(pm.getComponentEnabledSetting(components[i])!=old[i])pm.setComponentEnabledSetting(components[i],old[i],flags);} catch(Exception ignored) {}
+                        throw error;
+                    }
+                    status="launcher-updated";
+                }
+                java.util.Map<String,Object> out = new java.util.HashMap<>(); out.put("status",status); invoke.resolveObject(out);
+            } catch (Exception e) { invoke.reject(e.getMessage(),"LAUNCHER_ICON_FAILED"); }
+        });
+    }
+
     private List<StorageVolume> volumes() {
         StorageManager storage = activity.getSystemService(StorageManager.class);
         return storage == null ? new ArrayList<>() : storage.getStorageVolumes();

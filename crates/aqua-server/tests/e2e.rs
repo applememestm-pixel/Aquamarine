@@ -1805,3 +1805,92 @@ async fn oversized_websocket_message_closes_the_connection() {
     }).await;
     assert_eq!(ended, Ok(true));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rtc2_ice_requires_registered_identity() {
+    let addr = spawn_server().await;
+    let base = format!("http://{addr}");
+    let http = test_http();
+    let url = format!("{base}/v1/rtc2/ice");
+    assert_eq!(http.get(&url).send().await.unwrap().status().as_u16(), 401);
+    let mut a = Client::new("rtc2iceqa");
+    a.login(&http, &base).await;
+    assert_eq!(http.get(&url).bearer_auth(&a.token).send().await.unwrap().status().as_u16(), 403);
+    let r = http.post(format!("{base}/v1/users/signup")).bearer_auth(&a.token)
+        .json(&serde_json::json!({"username":"rtc2iceqa","password":"qa-only-secret","display_name":"Synthetic QA"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    let r = http.get(&url).bearer_auth(&a.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers().get("cache-control").unwrap(), "no-store");
+    assert!(r.json::<serde_json::Value>().await.unwrap().is_object());
+    // Existing legacy route keeps its existing response shape.
+    assert_eq!(http.get(format!("{base}/v1/ice")).send().await.unwrap().status().as_u16(), 200);
+}
+
+/// Real loopback server: strictly separate create and rotate, concurrent
+/// same-owner creates, owner ACL, old token revocation and constructor ACL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_bot_manager_owner_lifecycle() {
+    let addr = spawn_server().await;
+    let base = format!("http://{addr}");
+    let http = test_http();
+    async fn registered(http:&reqwest::Client,base:&str,name:&str)->Client {
+        let mut c=Client::new(name); c.login(http,base).await;
+        let email=format!("{name}@x.com");
+        let code:serde_json::Value=http.post(format!("{base}/v1/auth/email/request")).json(&serde_json::json!({"email":email})).send().await.unwrap().json().await.unwrap();
+        let t:serde_json::Value=http.post(format!("{base}/v1/auth/email/verify")).json(&serde_json::json!({"email":email,"code":code["dev_code"]})).send().await.unwrap().json().await.unwrap();
+        let r=http.post(format!("{base}/v1/users/register")).bearer_auth(&c.token).json(&serde_json::json!({"ticket":t["ticket"],"username":name,"password":"correct horse battery"})).send().await.unwrap();
+        assert!(r.status().is_success()); c
+    }
+    let a=registered(&http,&base,"qabotalice").await;
+    let b=registered(&http,&base,"qabotbob").await;
+    let url=format!("{base}/v1/bot/register-strict-v1");
+    let request=|owner:&Client, name:&str, op:&str, display:&str| http.post(&url).bearer_auth(&owner.token).json(&serde_json::json!({"username":name,"display_name":display,"operation":op}));
+    let unauth=http.post(&url).json(&serde_json::json!({"username":"qabottest","operation":"create"})).send().await.unwrap(); assert_eq!(unauth.status().as_u16(),401);
+    let missing=request(&a,"qabottest","rotate","").send().await.unwrap();assert_eq!(missing.status().as_u16(),404);
+    let (one,two)=tokio::join!(request(&a,"qabot.test","create","Actual name").send(),request(&a,"qabot.test","create","Actual name").send());
+    let one=one.unwrap();let two=two.unwrap();
+    assert!((one.status().is_success() && two.status().as_u16()==409)||(two.status().is_success() && one.status().as_u16()==409));
+    let (good,bad)=if one.status().is_success(){(one,two)}else{(two,one)};
+    assert!(!bad.text().await.unwrap().contains("aqbot_"));
+    let first:serde_json::Value=good.json().await.unwrap();
+    let old=first["token"].as_str().unwrap();
+    let me=|token:&str|http.get(format!("{base}/v1/bot/me")).header("Authorization",format!("Bot {token}"));
+    assert!(me(old).send().await.unwrap().status().is_success());
+    assert_eq!(request(&b,"qabot.test","create","Hijacked").send().await.unwrap().status().as_u16(),409);
+    assert_eq!(request(&b,"qabot.test","rotate","Hijacked").send().await.unwrap().status().as_u16(),404);
+    assert!(me(old).send().await.unwrap().status().is_success());
+    let list=|owner:&Client|http.get(format!("{base}/v1/bot/list")).bearer_auth(&owner.token);
+    let owned:serde_json::Value=list(&a).send().await.unwrap().json().await.unwrap();assert_eq!(owned[0]["username"],"qabot.test");assert_eq!(owned[0]["token"],"");
+    let other:serde_json::Value=list(&b).send().await.unwrap().json().await.unwrap();assert_eq!(other.as_array().unwrap().len(),0);
+    let spec_url=format!("{base}/v1/botmaker/owned/qabot.test");
+    let spec=serde_json::json!({"about":"synthetic bot","start":{"text":"hello"},"commands":[{"command":"help","description":"Help","reply":{"text":"help reply"}}]});
+    assert_eq!(http.put(&spec_url).bearer_auth(&b.token).json(&spec).send().await.unwrap().status().as_u16(),404);
+    assert!(http.put(&spec_url).bearer_auth(&a.token).json(&spec).send().await.unwrap().status().is_success());
+    let actual:serde_json::Value=http.get(&spec_url).bearer_auth(&a.token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(actual["about"],"synthetic bot");assert_eq!(actual["commands"][0]["command"],"help");
+    assert_eq!(http.get(&spec_url).bearer_auth(&b.token).send().await.unwrap().status().as_u16(),404);
+    let next:serde_json::Value=request(&a,"qabot.test","rotate","Stale name").send().await.unwrap().json().await.unwrap();
+    let replacement=next["token"].as_str().unwrap();assert_ne!(replacement,old);
+    assert!(!me(old).send().await.unwrap().status().is_success());
+    let bot:serde_json::Value=me(replacement).send().await.unwrap().json().await.unwrap();assert_eq!(bot["display_name"],"Actual name");
+    assert_eq!(request(&a,"qabot.test","create","Stale").send().await.unwrap().status().as_u16(),409);
+    assert!(me(replacement).send().await.unwrap().status().is_success());
+    let del=format!("{base}/v1/bot/qabot.test");
+    assert_eq!(http.delete(&del).bearer_auth(&b.token).send().await.unwrap().status().as_u16(),403);
+    assert!(http.delete(&del).bearer_auth(&a.token).send().await.unwrap().status().is_success());
+    assert!(!me(replacement).send().await.unwrap().status().is_success());
+    assert_eq!(request(&a,"qabot.test","rotate","").send().await.unwrap().status().as_u16(),404);
+    let bob:serde_json::Value=request(&b,"qabot.test","create","Bob replacement").send().await.unwrap().json().await.unwrap();
+    let bob_token=bob["token"].as_str().unwrap();
+    let fresh:serde_json::Value=http.get(&spec_url).bearer_auth(&b.token).send().await.unwrap().json().await.unwrap();
+    assert!(fresh.is_null(),"replacement must not inherit previous constructor");
+    assert_eq!(http.put(&spec_url).bearer_auth(&a.token).json(&spec).send().await.unwrap().status().as_u16(),404);
+    let token_spec=format!("{base}/v1/botmaker/spec");
+    assert_eq!(http.put(&token_spec).header("Authorization",format!("Bot {replacement}")).json(&spec).send().await.unwrap().status().as_u16(),401);
+    assert_eq!(http.delete(&token_spec).header("Authorization",format!("Bot {replacement}")).send().await.unwrap().status().as_u16(),401);
+    assert!(http.put(&spec_url).bearer_auth(&b.token).json(&spec).send().await.unwrap().status().is_success());
+    let own:serde_json::Value=http.get(&token_spec).header("Authorization",format!("Bot {bob_token}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(own["about"],"synthetic bot");
+    assert!(http.delete(&del).bearer_auth(&b.token).send().await.unwrap().status().is_success());
+}

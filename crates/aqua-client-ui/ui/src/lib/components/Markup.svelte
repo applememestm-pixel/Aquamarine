@@ -11,6 +11,7 @@
   import { objectUrl, mediaUrl, fmtDuration } from "../media";
   import { openLink } from "../reader";
   import { openProfile } from "./ProfileModal.svelte";
+  import { articleMediaPositionKey } from "../mediaPositions";
   import { openGallery } from "./Lightbox.svelte";
   import { showToast } from "./Toast.svelte";
   import { tr } from "../i18n";
@@ -46,8 +47,10 @@
     resolveEmoji?: (key: string) => { url: string; mime: string } | undefined;
     /** Small bubbles: tighter spacing, no thumbnails under carousels. */
     compact?: boolean;
+    resumePrefix?: string | false;
+    restricted?: boolean;
   }
-  let { src = "", blocks, mode = "message", images = [], media = [], localMedia = {}, resolveEmoji, compact = false }: Props = $props();
+  let { src = "", blocks, mode = "message", images = [], media = [], localMedia = {}, resolveEmoji, compact = false, resumePrefix=false, restricted=false }: Props = $props();
 
   /** data: URLs → blob: URLs once (re-parsing them on every render lags). */
   let imgs = $derived(images.map((u) => objectUrl(u)));
@@ -64,7 +67,7 @@
         poster: m.poster ? objectUrl(m.poster) : undefined,
         src: local,
         resolve: local ? undefined : () => mediaUrl(m),
-        label,
+        label, mediaId:m.cid, resumeKey:local||restricted?false:articleMediaPositionKey(resumePrefix,m.cid),
       }];
     });
   }
@@ -92,7 +95,7 @@
   function openPhotos(items: CarouselItem[], i: number) {
     const photos = items.filter((x) => x.kind === "image" && x.src);
     const at = photos.indexOf(items[i]);
-    if (photos.length) openGallery(photos.map((x) => ({ url: x.src!, kind: "image" as const })), Math.max(0, at));
+    if (photos.length) openGallery(photos.map((x) => ({ url: x.src!, kind: "image" as const })), Math.max(0, at),undefined,undefined,restricted);
   }
 </script>
 
@@ -128,7 +131,7 @@
     {:else if b.t === "gallery"}
       {@const items = slideItems(b.items)}
       <figure class="mk-fig">
-        <Carousel {items} aspect={compact ? 16 / 10 : 4 / 3} thumbs={!compact && items.length > 1} onopen={(i) => openPhotos(items, i)} />
+        <Carousel {items} {restricted} aspect={compact ? 16 / 10 : 4 / 3} thumbs={!compact && items.length > 1} onopen={(i) => openPhotos(items, i)} />
         {#if b.caption}<figcaption>{@render inl(b.caption)}</figcaption>{/if}
       </figure>
     {:else if b.t === "video" || b.t === "embed"}

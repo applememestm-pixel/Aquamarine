@@ -1,10 +1,12 @@
 <script module lang="ts">
   import { writable } from "svelte/store";
   /** Tap a sticker in a chat → its whole pack (Telegram-style sheet). */
-  export const packSheet = writable<{ ref: string; from?: string; path?: string | null } | null>(null);
+  export const packSheet = writable<{ ref: string; from?: string; path?: string | null; publicLink?: string } | null>(null);
   export function openPackSheet(ref: string, from?: string, path?: string | null) {
+    if (/^tg:u_[a-f0-9]{32}$/.test(ref)) { void import('../publicStickerLink').then(m=>m.openPublicStickerRef(ref.slice(3))); return; }
     packSheet.set({ ref, from, path });
   }
+  export function openPublicPackSheet(link: string) {packSheet.set({ref:'public-link',publicLink:link});}
   // Hold a sticker: it shows big until the finger lets go; sliding the
   // finger over the others shows each of them big in turn (Telegram).
   type BigItem = { key?: string; src: Promise<string> | string; mime?: string | null; emoji?: string };
@@ -31,20 +33,29 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { t, tr } from "../i18n";
   import { api, assetUrl } from "../tauri";
-  import { activeId, loadActiveMessages } from "../stores";
+  import { activeId, loadActiveMessages, info } from "../stores";
   import { showToast } from "./Toast.svelte";
   import { stickerLibraryTick } from "../panels/stickerEditor";
   import { openPackManager } from "./PackManager.svelte";
   import { openSettings } from "../panels/settings";
   import AnimatedMedia from "./AnimatedMedia.svelte";
+  import { locked } from '../lock';
+  import { publicStickerScope } from '../publicStickerLink';
+  import { copyText } from '../clipboard';
+  import { askConfirm } from './Confirm.svelte';
   import { notePack, noteSticker } from "../stickerSync";
 
   interface Item { key: string; src: Promise<string> | string; mime: string; emoji: string; path?: string }
   type Preview = Awaited<ReturnType<typeof api.packPreview>>;
 
   let preview = $state<Preview | null>(null);
+  let publicPreview = $state<Awaited<ReturnType<typeof api.inspectOwnedPackLink>> | null>(null);
+  let publicEpoch=0;
+  const publicAccount=$derived(JSON.stringify([$info?.username,$info?.data_dir,$info?.server_url,$info?.connected,$locked]));
+  let publicOwner=$state('');
   let error = $state<string | null>(null);
   let busy = $state(false);
   let items = $state<Item[]>([]);
@@ -52,10 +63,26 @@
 
   $effect(() => {
     const s = $packSheet;
-    preview = null; error = null; items = [];
+    preview = null; error = null; items = []; publicPreview=null; busy=false;
+    const epoch=++publicEpoch;
     if (!s) return;
+    if (s.publicLink) {publicOwner=untrack(()=>publicAccount);void loadPublic(s.publicLink,epoch);return;}
     void load(s.ref);
   });
+
+  $effect(()=>{const account=publicAccount;if ($packSheet?.publicLink && publicOwner && account!==publicOwner) close();});
+  async function loadPublic(link:string,epoch:number) {
+    const scope=publicStickerScope(); if(!scope){error=tr('Not connected to a server');return;}
+    try{const p=await api.inspectOwnedPackLink(link,scope);if(epoch!==publicEpoch||$packSheet?.publicLink!==link||publicOwner!==publicAccount)return;
+      if(p.share_url!==link||p.name!==link.split("/").at(-1)||!/^u_[a-f0-9]{32}$/.test(p.name)||!Number.isInteger(p.rev)||p.rev<1||!Number.isInteger(p.count)||p.count<1)throw new Error(tr('Public sticker pack unavailable.'));
+      publicPreview=p;
+    }catch(e){if(epoch===publicEpoch&&$packSheet?.publicLink===link&&publicOwner===publicAccount)error=tr('Public sticker pack unavailable.');}
+  }
+  async function copyPublicLink(){const p=publicPreview,epoch=publicEpoch;if(!p||!publicStickerScope()||publicOwner!==publicAccount)return;const ok=await copyText(p.share_url);if(epoch===publicEpoch&&publicOwner===publicAccount)showToast(tr(ok?'Public pack link copied':'Could not copy the link'));}
+  async function installPublic(){const p=publicPreview,scope=publicStickerScope(),epoch=publicEpoch;if(!p||!scope||busy||publicOwner!==publicAccount)return;busy=true;
+    try{const yes=await askConfirm({title:tr('Install public sticker pack?'),text:p.title,ok:tr('Install pack')});if(!yes||epoch!==publicEpoch||publicOwner!==publicAccount||!publicStickerScope())return;
+      await api.importOwnedPackLink(p.share_url,scope);if(epoch!==publicEpoch||publicOwner!==publicAccount)return;stickerLibraryTick.update(n=>n+1);showToast(tr('Public pack installed on this device.'));close();
+    }catch(e){if(epoch===publicEpoch&&publicOwner===publicAccount)error=String(e);}finally{if(epoch===publicEpoch)busy=false;}}
 
   function slide(e: PointerEvent) {
     if (!big || !held) return;
@@ -147,8 +174,9 @@
     <div class="ps" role="dialog" aria-modal="true" aria-label={$t("Sticker pack")}>
       <header class="ps-head">
         <div class="ps-title">
-          <b>{preview?.title ?? "…"}</b>
-          {#if preview}
+          <b>{publicPreview?.title ?? preview?.title ?? "…"}</b>
+          {#if publicPreview}<span class="ps-sub">{publicPreview.type === "custom_emoji" ? $t("Emoji pack") : $t("Sticker pack")} · {publicPreview.count}</span>
+          {:else if preview}
             <span class="ps-sub">
               {preview.kind === "emoji" ? $t("Emoji pack") : $t("Sticker pack")}
               {#if total} · {total}{/if}
@@ -161,6 +189,8 @@
 
       {#if error}
         <div class="ps-note">{tgBlocked(error) ? $t("Your server can't reach Telegram, so the whole pack doesn't load. This sticker can still be saved. (Server admin: Aquamarine Server → Stickers → Telegram network → proxy.)") : error}</div>
+      {:else if $packSheet.publicLink}
+        <div class="ps-note">{publicPreview ? $t("Public sticker pack. Install it to use its stickers.") : $t("Loading…")}</div>
       {:else if !preview}
         <div class="ps-grid">
           {#each Array(12) as _, i (i)}<div class="ps-cell skel"></div>{/each}
@@ -196,7 +226,10 @@
       {/if}
 
       <footer class="ps-foot">
-        {#if preview?.installed}
+        {#if $packSheet.publicLink && publicPreview}
+          <button class="ps-btn ghost" disabled={busy} onclick={copyPublicLink}>{$t("Copy link")}</button>
+          <button class="ps-btn primary" disabled={busy} onclick={installPublic}>{$t("Install pack")}</button>
+        {:else if preview?.installed}
           <span class="ps-ok">✓ {$t("In your stickers")}</span>
           <button class="ps-btn ghost" onclick={() => { const tl = preview?.local?.title; close(); if (tl && !preview?.ref.startsWith("tg:")) openPackManager(tl); else openSettings("stickers"); }}>{$t("Manage packs")}</button>
         {:else if preview?.server}

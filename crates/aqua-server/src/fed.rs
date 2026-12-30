@@ -471,6 +471,9 @@ pub fn admin_update(state: &AppState, f: impl FnOnce(&mut FedConfig)) -> std::io
     let cur = g.clone();
     let mut c = cur.as_ref().map(|x| x.cfg.clone()).unwrap_or_else(FedConfig::load);
     f(&mut c);
+    if (c.active() || c.registry()) && state.directory.support_any_enabled() {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,"disable local device authorization policies before enabling federation"));
+    }
     if !c.ephemeral {
         c.save()?;
     }

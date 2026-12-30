@@ -24,7 +24,8 @@ import { writable, get, derived } from "svelte/store";
 import { contacts } from "./contacts";
 import { chats } from "./stores";
 import { tr } from "./i18n";
-import { isBlocked } from "./ghost";
+import { isBlocked, blocked } from "./ghost";
+import { explicitContacts, mayDirect } from "./contactPolicy";
 import { wroteTo, noteWrote } from "./wrote";
 
 // My message in a chat (sent from my other device, too: that one's list of
@@ -53,16 +54,16 @@ export const PRIV_ITEMS: { key: PrivKey; label: string; q: string; noNobody?: bo
 ];
 
 const DEFAULTS: Rules = {
-  messages:  { who: "everybody", allow: [], deny: [] },
-  last_seen: { who: "everybody", allow: [], deny: [] },
-  photo:     { who: "everybody", allow: [], deny: [] },
-  bio:       { who: "everybody", allow: [], deny: [] },
-  phone:     { who: "everybody", allow: [], deny: [] },
+  messages:  { who: "contacts", allow: [], deny: [] },
+  last_seen: { who: "contacts", allow: [], deny: [] },
+  photo:     { who: "contacts", allow: [], deny: [] },
+  bio:       { who: "contacts", allow: [], deny: [] },
+  phone:     { who: "contacts", allow: [], deny: [] },
   birthday:  { who: "contacts",  allow: [], deny: [] },
-  activity:  { who: "everybody", allow: [], deny: [] },
-  calls:     { who: "everybody", allow: [], deny: [] },
-  voice:     { who: "everybody", allow: [], deny: [] },
-  invites:   { who: "everybody", allow: [], deny: [] },
+  activity:  { who: "contacts", allow: [], deny: [] },
+  calls:     { who: "contacts", allow: [], deny: [] },
+  voice:     { who: "contacts", allow: [], deny: [] },
+  invites:   { who: "contacts", allow: [], deny: [] },
   forwards:  { who: "everybody", allow: [], deny: [] },
 };
 
@@ -85,12 +86,8 @@ function load(): Rules {
 export const privacy = writable<Rules>(load());
 privacy.subscribe((v) => { try { localStorage.setItem("aqua.privacy.v1", JSON.stringify(v)); } catch { /* ignore */ } });
 
-/** "My contacts" = people in the contact book plus everyone we have a 1:1 chat with. */
-export const contactSet = derived([contacts, chats], ([c, ch]) => {
-  const s = new Set<string>(Object.keys(c));
-  for (const x of ch) if (!x.id.startsWith("grp_") && !x.id.startsWith("__") && x.live) s.add(x.id);
-  return s;
-});
+/** A live incoming chat is not a contact. Only explicitly saved entries. */
+export const contactSet = derived(contacts, explicitContacts);
 
 export function isContact(u: string): boolean {
   return get(contactSet).has(u);
@@ -160,20 +157,12 @@ export function photoAcl(rules: Rules = get(privacy)): { everybody: boolean; all
 /** May `peer` write to me? "My contacts" here is the contact book only —
  *  someone who just wrote has a chat but isn't a contact for this. */
 export function mayWriteMe(peer: string, rules: Rules = get(privacy)): boolean {
-  if (peer.startsWith("grp_") || peer.startsWith("__")) return true;
-  if (get(wroteTo).has(peer)) return true;
-  const r = rules.messages;
-  if (r.deny.includes(peer)) return false;
-  if (r.allow.includes(peer)) return true;
-  if (r.who === "everybody") return true;
-  if (r.who === "contacts") return peer in get(contacts);
-  return false;
+  return mayDirect(peer,rules.messages,get(contactSet),get(wroteTo),get(blocked));
 }
 
 /** 1:1 chats waiting as requests (see the note at the top). */
-export const requestIds = derived([privacy, chats, contacts, wroteTo], ([r, ch]) => {
+export const requestIds = derived([privacy, chats, contacts, wroteTo, blocked], ([r, ch]) => {
   const out = new Set<string>();
-  if (r.messages.who === "everybody" && r.messages.deny.length === 0) return out;
   for (const c of ch) if (!c.channel && !mayWriteMe(c.id, r)) out.add(c.id);
   return out;
 });

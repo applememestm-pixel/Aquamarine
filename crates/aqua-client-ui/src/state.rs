@@ -1162,6 +1162,7 @@ impl AppState {
         self.registered = false;
         self.username = None;
         self.email = None;
+        if let Some(t)=&self.transport{t.revoke_ephemeral();}
         self.transport = None;
         clear_account_file(&self.data_dir);
         let _ = std::fs::remove_file(self.data_dir.join(CONNECTION_FILE));
@@ -1878,7 +1879,7 @@ pub fn special_preview(text: &str) -> Option<String> {
         let artist: String = v.get("artist").and_then(|t| t.as_str()).unwrap_or("").chars().take(40).collect();
         return Some(if artist.is_empty() { format!("🎵 {title}") } else { format!("🎵 {title} — {artist}") });
     }
-    let (icon, body) = [("[event:v1]", "📅"), ("[tasks:v1]", "☑️"), ("[doc:v1]", "📄"), ("[board:v1]", "🗂")]
+    let (icon, body) = [("[event:v1]", "📅"), ("[tasks:v1]", "☑️"), ("[daily:v1]", "✅"), ("[doc:v1]", "📄"), ("[board:v1]", "🗂")]
         .iter()
         .find_map(|(p, i)| text.strip_prefix(p).map(|b| (*i, b)))?;
     let v: serde_json::Value = serde_json::from_str(body).ok()?;

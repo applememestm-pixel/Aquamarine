@@ -11,6 +11,7 @@
    * so the music keeps going while you read, scroll or close the article.
    */
   import type { ArticleMedia } from "../types";
+  import { articleMediaPositionKey } from "../mediaPositions";
   import { mediaUrl, fmtDuration, fmtSize } from "../media";
   import { playQueue, nowPlaying } from "../player";
   import { showToast } from "./Toast.svelte";
@@ -22,8 +23,10 @@
     title?: string;
     cover?: string;
     compact?: boolean;
+    resumePrefix?: string | false;
+    restricted?: boolean;
   }
-  let { tracks, title = "", cover, compact = false }: Props = $props();
+  let { tracks, title = "", cover, compact = false, resumePrefix=false, restricted=false }: Props = $props();
 
   let loading = $state<number | null>(null);
   async function urlOf(m: ArticleMedia): Promise<string> {
@@ -61,7 +64,7 @@
       const got = await Promise.allSettled(tracks.map(urlOf));
       const queue = tracks.map((m, k) => ({ m, k, u: got[k].status === "fulfilled" ? (got[k] as PromiseFulfilledResult<string>).value : "" })).filter((x) => x.u);
       const at = Math.max(0, queue.findIndex((x) => x.k === i));
-      playQueue(queue.map(({ m, u }) => ({ src: u, title: nice(m.name), sub: title || $t("Article"), cover })), at);
+      playQueue(queue.map(({ m, u }) => ({ src: u, title: nice(m.name), sub: title || $t("Article"), cover, resumeKey:articleMediaPositionKey(resumePrefix,m.cid), privatePlayback:restricted })), at);
     } catch (e) {
       showToast(tr("Could not load the track: {e}", { e: e instanceof Error ? e.message : String(e) }), 12000);
     } finally {

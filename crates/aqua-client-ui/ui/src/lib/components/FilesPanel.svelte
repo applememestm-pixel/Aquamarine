@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { messagePositionKey } from "../mediaPositions";
   import { streamSrc } from "../media";
   import { t, tr } from "../i18n";
   import { showToast } from "./Toast.svelte";
@@ -185,13 +186,13 @@
     if (k === "doc") { api.openSavedFile(e.saved_at!).catch((err) => showToast(String(err))); return; }
     if (k === "audio") {
       const list = shown.filter((x) => x.saved_at && kindOf(x) === "audio");
-      playQueue(list.map((x) => ({ src: assetUrl(x.saved_at!), title: x.name, sub: x.peer_name })), Math.max(0, list.findIndex(x => x.peer_id === e.peer_id && x.message_id === e.message_id)));
+      playQueue(list.map((x) => ({ src: assetUrl(x.saved_at!), title: x.name, sub: x.peer_name, resumeKey:messagePositionKey(x.peer_id,x.message_id) })), Math.max(0, list.findIndex(x => x.peer_id === e.peer_id && x.message_id === e.message_id)));
       return;
     }
     const list = shown.filter((x) => x.saved_at && (kindOf(x) === "image" || kindOf(x) === "video"));
     const items: GalleryItem[] = list.map((x) => ({
       url: assetUrl(x.saved_at!), kind: kindOf(x) === "video" ? "video" : "image", name: x.name,
-      path: x.saved_at, size: x.size, from: x.from_me ? $t("You") : x.peer_name, time: x.time,
+      path: x.saved_at, resumeKey:messagePositionKey(x.peer_id,x.message_id), size: x.size, from: x.from_me ? $t("You") : x.peer_name, time: x.time,
     }));
     const index = list.findIndex(x => x.peer_id === e.peer_id && x.message_id === e.message_id);
     if (index >= 0) openGallery(items, index);
@@ -293,7 +294,7 @@
                     <img class="img" src={url} alt={e.name} />
                   </button>
                 {:else if isVideo}
-                  <MediaPlayer src={url} kind="video" name={e.name} onExpand={() => { if (visible(e)) openLightbox({ url, kind: "video", name: e.name }); }} />
+                  <MediaPlayer src={url} kind="video" resumeKey={messagePositionKey(e.peer_id,e.message_id)} name={e.name} onExpand={(play) => { if (visible(e)) openLightbox({ url, kind: "video", name: e.name, resumeKey:messagePositionKey(e.peer_id,e.message_id) },play); }} />
                 {/if}
               {:else}
                 <div class="loading">{$t("Loading preview…")}</div>

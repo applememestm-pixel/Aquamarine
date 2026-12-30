@@ -124,9 +124,14 @@ pub fn spawn() {
 /// `GET /v1/ice` — what the apps add to their ICE servers. `port` + the
 /// credentials for the built-in relay (the app puts its server's host in
 /// front), or full `urls` for another TURN.
-pub async fn ice() -> Json<serde_json::Value> {
+pub async fn ice() -> Json<serde_json::Value> { credentials(LIFE) }
+
+/// Only exposed by the authenticated RTC2 route in lib.rs.
+pub(crate) fn rtc2_credentials() -> Json<serde_json::Value> { credentials(std::time::Duration::from_secs(3600)) }
+
+fn credentials(life: std::time::Duration) -> Json<serde_json::Value> {
     if let Some((urls, secret)) = external() {
-        return match turn::auth::generate_long_term_credentials(&secret, LIFE) {
+        return match turn::auth::generate_long_term_credentials(&secret, life) {
             Ok((u, p)) => Json(serde_json::json!({ "urls": urls, "username": u, "credential": p })),
             Err(_) => Json(serde_json::json!({})),
         };
@@ -134,7 +139,7 @@ pub async fn ice() -> Json<serde_json::Value> {
     let Some((port, secret)) = STARTED.lock().ok().and_then(|g| g.clone()).filter(|(p, _)| *p != 0) else {
         return Json(serde_json::json!({}));
     };
-    match turn::auth::generate_long_term_credentials(&secret, LIFE) {
+    match turn::auth::generate_long_term_credentials(&secret, life) {
         Ok((u, p)) => Json(serde_json::json!({ "port": port, "username": u, "credential": p })),
         Err(_) => Json(serde_json::json!({})),
     }

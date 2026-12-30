@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { tr } from "./i18n";
+import { chatListSnapshots } from "./chatListSnapshots";
 import { noteWrote } from "./wrote";
 import type { MessagesDelta } from "./chatHistory";
 
@@ -127,7 +128,11 @@ export const api = {
   initApp:            (): Promise<InitInfo>                                        => invoke("init_app"),
   completeRegistration: (username: string, email: string | null): Promise<InitInfo> => invoke("complete_registration", { username, email }),
   logOut:             (): Promise<InitInfo>                                        => invoke("log_out"),
-  listChats:          (): Promise<ChatSummary[]>                                   => invoke<ChatSummary[]>("list_chats").then((l) => l.map((c) => ({ ...c, time: shownTime(c.time), ...(c.id === "__replies__" ? { name: tr("Replies") } : {}), ...(c.id === "__saved__" ? { name: tr("Saved Messages"), preview: c.preview === "Note to self — only you see this" ? tr(c.preview) : c.preview } : {}) })).filter((c) => c.id !== "welcome")),
+  listChats: async (): Promise<ChatSummary[]> => {
+    const revision=chatListSnapshots.begin();
+    const rows=await invoke<ChatSummary[]>("list_chats");
+    return chatListSnapshots.tag(rows.map((c) => ({ ...c, time: shownTime(c.time), ...(c.id === "__replies__" ? { name: tr("Replies") } : {}), ...(c.id === "__saved__" ? { name: tr("Saved Messages"), preview: c.preview === "Note to self — only you see this" ? tr(c.preview) : c.preview } : {}) })).filter((c) => c.id !== "welcome"),revision);
+  },
   /** The whole history, or only its last `limit` messages. */
   getMessages:        (peer_id: string, limit?: number): Promise<ChatMessage[]>    => invoke<ChatMessage[]>("get_messages", { peerId: peer_id, limit }).then((l) => l.map(shownMessage)),
   getMessagesDelta:   (peer_id: string, since: number | null): Promise<MessagesDelta> => invoke<MessagesDelta>("get_messages_delta", { peerId: peer_id, since }).then((d) => ({ ...d, changed: d.changed.map(shownMessage) })),
@@ -137,7 +142,7 @@ export const api = {
   relayIce:           (): Promise<RTCIceServer | null> => invoke("relay_ice"),
   marksLive:          (uid: string): Promise<{ star: number | null; check: boolean | null }> => invoke("marks_live", { uid }),
   myStar:             (): Promise<{ uid: string; kind: number; exp: number; sig: string } | null> => invoke("my_star"),
-  sendMessage:        (peer_id: string, text: string): Promise<SendResult>        => { noteWrote(peer_id); return invoke("send_message", { peerId: peer_id, text }); },
+  sendMessage:        (peer_id: string, text: string): Promise<SendResult>        => invoke<SendResult>("send_message", { peerId: peer_id, text }).then(result=>{noteWrote(peer_id);return result;}),
   verifyFingerprint:  (peer_id: string): Promise<FingerprintView>                  => invoke("verify_fingerprint", { peerId: peer_id }),
   sessionFingerprint: (): Promise<string>                                          => invoke("session_fingerprint"),
   connectToServer:    (server_url: string, username: string): Promise<InitInfo>    => invoke("connect_to_server", { serverUrl: server_url, username }),
@@ -170,6 +175,10 @@ export const api = {
   deviceApprove:      (id: string): Promise<void> => invoke("device_approve", { id }),
   deviceDecline:      (id: string): Promise<void> => invoke("device_decline", { id }),
   /** Sign-in protection: two-step codes and "no new devices" (security.rs). */
+  supportFeed: (): Promise<any> => invoke("support_feed"),
+  supportPolicy: (enabled: boolean, recoveryPhrase?: string): Promise<void> => invoke("support_policy", { enabled, recoveryPhrase: recoveryPhrase || null }),
+  supportDecide: (id: string, allow: boolean): Promise<{code?:string,expires:number}> => invoke("support_decide", { id, allow }),
+  supportFinish: (serverUrl: string, id: string, code: string): Promise<string> => invoke("support_finish", { serverUrl, id, code }),
   securityGet:        (serverUrl?: string): Promise<SecurityState> => invoke("security_get", { serverUrl: serverUrl || null }),
   securitySetLock:    (lock: boolean, code?: string): Promise<SecurityState> => invoke("security_set_lock", { lock, code: code || null }),
   /** `code`: with codes already on, a current one moves them to another app. */
@@ -247,6 +256,11 @@ export const api = {
   deleteMediaItem:    (path: string): Promise<void> => invoke("delete_media_item", { path }),
   deleteStickerPack:  (title: string): Promise<void> => invoke("delete_sticker_pack", { title }),
   deleteGif:          (name: string): Promise<void> => invoke("delete_gif", { name }),
+  listOwnedStickerPacks: (account: {username:string;data_dir:string;server_url:string}): Promise<Array<{ name: string; title: string; type: string; rev: number; files: unknown[]; share_url: string }>> => invoke("list_owned_sticker_packs", { account }),
+  publishOwnedStickerPack: (title: string, account: {username:string;data_dir:string;server_url:string}, target?: string, expectedRev?: number): Promise<{ name: string; title: string; rev: number; share_url: string }> => invoke("publish_owned_sticker_pack", { title, account, target: target ?? null, expectedRev: expectedRev ?? null }),
+  unpublishOwnedStickerPack: (name: string, expectedRev: number, account: {username:string;data_dir:string;server_url:string}): Promise<void> => invoke("unpublish_owned_sticker_pack", { name, expectedRev, account }),
+  inspectOwnedPackLink: (link: string, account: {username:string;data_dir:string;server_url:string}): Promise<{name:string;title:string;type:string;rev:number;count:number;share_url:string}> => invoke("inspect_owned_pack_link", { link, account }),
+  importOwnedPackLink: (link: string, account: {username:string;data_dir:string;server_url:string}): Promise<unknown> => invoke("import_owned_pack_link", { link, account }),
   createStickerPack:  (title: string, kind: "sticker" | "emoji"): Promise<string> => invoke("create_sticker_pack", { title, kind }),
   packAddFiles:       (title: string, paths: string[]): Promise<string[]> => invoke("pack_add_files", { title, paths }),
   packSetOrder:       (title: string, files: string[]): Promise<void> => invoke("pack_set_order", { title, files }),
@@ -264,6 +278,11 @@ export const api = {
   // Bots
   startBotChat:       (bot_username: string, first_message: string): Promise<ChatSummary> => invoke("start_bot_chat", { botUsername: bot_username, firstMessage: first_message }),
   createBot:          (username: string, display_name: string): Promise<BotInfo>       => invoke("create_bot", { username, displayName: display_name }),
+  botManagerList: (account: BotAccount): Promise<BotSummary[]> => invoke("bot_manager_list", { account }),
+  botManagerRegister: (account: BotAccount, username: string, displayName: string, operation: "create" | "rotate"): Promise<BotInfo> => invoke("bot_manager_register", { account, username, displayName, operation }),
+  botManagerToken: (account: BotAccount, username: string): Promise<string | null> => invoke("bot_manager_token", { account, username }),
+  botManagerDelete: (account: BotAccount, username: string): Promise<void> => invoke("bot_manager_delete", { account, username }),
+
   listBots:           (): Promise<BotInfo[]>                                           => invoke("list_bots"),
   gamesSearch:        (q: string): Promise<{ id: string; name: string; has_icon: boolean }[]> => invoke("games_search", { q }),
   gameIcon:           (id: string): Promise<string | null>                              => invoke("game_icon", { id }),
@@ -287,7 +306,7 @@ export const api = {
   /** My share of the relay (quota.rs): level, limits, use; null — no quotas there. */
   serverQuota:        (): Promise<ServerQuota | null>                     => invoke("server_quota"),
   /** Bot constructor: the bot's spec on the relay (botmaker.rs). */
-  botSpec:            (username: string, op: "get" | "put" | "delete", spec?: unknown): Promise<unknown> => invoke("bot_spec", { username, op, spec: spec ?? null }),
+  botSpec: (username: string, op: "get" | "put" | "delete", spec?: unknown, account?: BotAccount): Promise<unknown> => invoke("bot_spec", { username, op, spec: spec ?? null, account: account ?? null }),
   startChatWith:      (peer_username: string, first_message: string): Promise<ChatSummary> => invoke("start_chat_with", { peerUsername: peer_username, firstMessage: first_message }),
 
   // Groups / supergroups / channels
@@ -374,7 +393,11 @@ export const api = {
   restartApp:         (): Promise<void> => invoke("restart_app"),
   serverPing:         (url: string, via?: string): Promise<number> => invoke("server_ping", { url, via: via ?? null }),
   accountsList:       (): Promise<AccountSlot[]> => invoke("accounts_list"),
-  accountSwitch:      (slot: string, store: string): Promise<{ slot: string; store: string | null }> => invoke("account_switch", { slot, store }),
+  accountSwitch: async (slot: string, store: string): Promise<{ slot: string; store: string | null }> => {
+    chatListSnapshots.suspend();
+    try { return await invoke("account_switch", { slot, store }); }
+    catch (e) { chatListSnapshots.resume(); throw e; }
+  },
   accountBoot:        (owner: string | null, store: string): Promise<{ slot: string; store: string | null }> => invoke("account_boot", { owner, store }),
   accountForget:      (slot: string): Promise<void> => invoke("account_forget", { slot }),
   appRelaunch:        (): Promise<void> => invoke("app_relaunch"),
@@ -501,3 +524,6 @@ export function bytesToDataUrl(bytes: number[], mime: string): string {
   const b64 = btoa(parts.join(""));
   return `data:${mime};base64,${b64}`;
 }
+
+export interface BotAccount { username: string; data_dir: string; server_url: string }
+export interface BotSummary { username: string; display_name: string; hint: string; token_available: boolean }

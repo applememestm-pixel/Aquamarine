@@ -9,6 +9,7 @@
  * vault alongside the sessions table.
  */
 import { writable, get } from "svelte/store";
+import { localContactMatches } from "./contactSearch";
 
 export interface Contact {
   full_name?: string;
@@ -19,7 +20,8 @@ const KEY = "aqua-contacts";
 
 function load(): Record<string, Contact> {
   try {
-    return JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    const raw=JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   } catch {
     return {};
   }
@@ -35,25 +37,25 @@ contacts.subscribe((v) => {
   }
 });
 
-/** Save (or update) one contact. Empty strings are stripped so an
- *  entry with no useful fields disappears from the book. */
+/** Explicitly save a contact, even if only the username is known. */
 export function saveContact(username: string, info: Contact) {
-  const u = username.trim();
-  if (!u) return;
+  const u = username.trim().replace(/^@+/, "").toLowerCase();
+  if (!/^[a-z0-9_.]{3,32}$/.test(u)) return;
   const clean: Contact = {};
   if (info.full_name?.trim()) clean.full_name = info.full_name.trim();
   if (info.phone?.trim())     clean.phone     = info.phone.trim();
-  contacts.update((all) => {
-    if (Object.keys(clean).length === 0) {
-      const { [u]: _, ...rest } = all;
-      return rest;
-    }
-    return { ...all, [u]: clean };
-  });
+  // An explicitly saved username is a real contact even without metadata.
+  contacts.update((all) => ({ ...all, [u]: clean }));
+}
+
+export function removeContact(username: string) {
+  const u=username.trim().replace(/^@+/,"").toLowerCase();
+  contacts.update(all => { const { [u]: _, ...rest } = all; return rest; });
 }
 
 export function getContact(username: string): Contact | undefined {
-  return get(contacts)[username.trim()];
+  const book=get(contacts), key=username.trim().replace(/^@+/, "").toLowerCase();
+  return Object.hasOwn(book,key)?book[key]:undefined;
 }
 
 /**
@@ -62,7 +64,7 @@ export function getContact(username: string): Contact | undefined {
  * contact.
  */
 export function displayName(username: string, fallback: string): string {
-  const c = get(contacts)[username.trim()];
+  const c = get(contacts)[username.trim().replace(/^@+/, "").toLowerCase()];
   return c?.full_name && c.full_name.length > 0 ? c.full_name : fallback;
 }
 
@@ -71,12 +73,6 @@ export function displayName(username: string, fallback: string): string {
  * fields (full_name, phone, username). Powers the global search bar.
  */
 export function contactMatches(username: string, query: string): boolean {
-  const q = query.trim().replace(/^@+/, "").toLowerCase();
-  if (!q) return true;
-  if (username.toLowerCase().includes(q)) return true;
-  const c = get(contacts)[username.trim()];
-  if (!c) return false;
-  if (c.full_name && c.full_name.toLowerCase().includes(q)) return true;
-  if (c.phone     && c.phone.toLowerCase().includes(q))     return true;
-  return false;
+  const c=getContact(username);
+  return localContactMatches(username,c?.full_name??"",c?.phone??"",query,!!c);
 }

@@ -60,6 +60,8 @@
       "icons/icon.ico"
     ],
     "linux": {
+      "deb": { "desktopTemplate": "aquamarine.desktop.template" },
+      "rpm": { "desktopTemplate": "aquamarine.desktop.template" },
       "appimage": {
         "bundleMediaFramework": true
       }

@@ -22,13 +22,13 @@
   import { accounts, loadAccounts, switchAccount, accountsFull } from "../accounts";
   import { info } from "../stores";
   import { parseQr } from "../qr";
+  import { openLinkedProfile } from "../profileOpen";
   import { prefillServerQr } from "./NetworkSettings.svelte";
   import { showToast } from "./Toast.svelte";
   import { openProfile } from "./ProfileModal.svelte";
   import { profile } from "../profile";
   import { settings as themeSettings, toggleDayNight, shownMode } from "../theme";
   import { scanQr } from "./QrScanner.svelte";
-  import { openNewChat } from "./NewChatSheet.svelte";
   import { openArchivedChats } from "./ChatList.svelte";
   import { acceptMeet } from "./MeetSheet.svelte";
 
@@ -157,20 +157,14 @@
     }
     const result = parseQr(text);
     if (result?.kind === "user") {
-      const activeServer = $info?.server_url?.replace(/\/+$/, "");
-      if (result.server && result.server.replace(/\/+$/, "") !== activeServer) {
-        prefillServerQr({ kind: "server", url: result.server });
-        showToast(tr("Connect to the profile's server and scan its QR code again."));
-      } else {
-        openNewChat("@" + result.username);
-      }
+      await openLinkedProfile(result);
     } else if (result?.kind === "server" || result?.kind === "join") {
       prefillServerQr(result);
     } else {
       showToast(tr(result?.kind === "key" ? "Scan this code from Verify key in the contact's chat." : "Unrecognized Aquamarine QR code"));
     }
   }
-  async function chooseAccount(slot: string) { try { await switchAccount(slot); closeDrawer(false); } catch { /* leave the menu open */ } }
+  async function chooseAccount(slot: string) { try { await switchAccount(slot); closeDrawer(false); } catch (error) { showToast(String(error)); /* leave the menu open */ } }
   const items = $derived(drawerItems.filter((item) => !item.mobileOnly));
   function activate(item: Item) { if (item.tab) activeTab.set(item.tab); }
 </script>

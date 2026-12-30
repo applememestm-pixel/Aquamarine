@@ -172,7 +172,21 @@
   // 4 = recovery key for the backup, 7 = two-step code, 8 = recovery key
   // to get past "no new devices" / a lost code phone.
   // 9 = confirm the sign-in in Telegram.
-  let step = $state<1 | 4 | 7 | 8 | 9>(1);
+  let step = $state<1 | 4 | 7 | 8 | 9 | 10>(1);
+  let supportId = $state("");
+  let supportServer = $state("");
+  let supportCode = $state("");
+  let supportTelegram = $state(false);
+  function supportGate(e: unknown, relay: string, telegram = false): boolean {
+    const m = String(e).match(/(?:server responded 428: )?pending-device:([a-f0-9]{32})$/);
+    if (!m) return false; supportId=m[1]; supportServer=relay; supportTelegram=telegram; supportCode=""; error=null; step=10; return true;
+  }
+  async function completeSupport() {
+    if (busy || !/^[0-9]{8}$/.test(supportCode)) return;
+    busy=true; error=null; const id=supportId, relay=supportServer;
+    try { const u=await api.supportFinish(relay,id,supportCode); if(id!==supportId||relay!==supportServer||step!==10)return; supportId=""; supportCode=""; tgOnlyRestore=supportTelegram; await afterSignIn(u,false,false,relay); }
+    catch(e){error=plainError(String(e));} finally{busy=false;}
+  }
   let tg = $state<{ ticket: string; name: string; server: string; purpose: "signup" | "signin" } | null>(null);
   let tgWaiting = $state(false);
   let tgRequest: { aborted: boolean; server: string } | null = null;
@@ -238,6 +252,7 @@
       await afterSignIn(u, false, false, relay);
     } catch (e) {
       const message = String(e);
+      if (supportGate(e,relay,true)) return;
       if (/two-step verification code required|wrong two-step/i.test(message)) {
         telegramCodeNeeded = true;
         telegramCode = "";
@@ -413,15 +428,17 @@
     busy = true;
     let u = "";
     serverUrl = normalizeServer(serverUrl);
+    let attempted = serverUrl;
     try {
       const code = step === 7 ? totp.trim() : undefined;
       const rec = useRecovery ? phrase.trim() : undefined;
       const confirmation = step === 9 && tg?.purpose === "signin" && tg.server === serverUrl.trim() ? tg : null;
-      const signin = (url: string) => api.signinPlain(url, username.trim(), password, code, rec, confirmation?.ticket);
+      const signin = (url: string) => { attempted=url; return api.signinPlain(url, username.trim(), password, code, rec, confirmation?.ticket); };
       u = confirmation ? await signin(confirmation.server) : await withServer(signin);
       tg = null;
     } catch (e) {
       busy = false;
+      if (supportGate(e,attempted)) return;
       if (gate(e)) return;
       error = plainError(String(e));
       step = 1;
@@ -695,6 +712,14 @@
             <button class="ghost" type="button" onclick={() => { mode = "signup"; go(1); }}>{$t("Create account")}</button>
             <button class="primary" type="submit" disabled={busy || tgWaiting}>{busy ? $t("Signing in…") : $t("Sign in")}</button>
           </div>
+        </form>
+      {:else if step === 10}
+        <form class="form" onsubmit={(e) => { e.preventDefault(); void completeSupport(); }}>
+          <b class="rk-title">{$t("Device authorization")}</b>
+          <p class="note">{$t("Open Aquamarine Support on an already signed-in device. Only approve this request if it is yours. Enter the eight-digit code from that device here.")}</p>
+          <input inputmode="numeric" autocomplete="one-time-code" maxlength="8" bind:value={supportCode} aria-label={$t("Authorization code")} placeholder="00000000" />
+          <button type="button" class="link" disabled={busy} onclick={() => {if(supportTelegram){error=tr("Sign in with your saved account password and recovery key instead.");step=1;}else{phrase="";error=null;locked=false;step=8;}}}>{$t("Use the recovery key")}</button>
+          <div class="actions"><button type="button" class="ghost" disabled={busy} onclick={() => { supportId=""; supportCode=""; step=1; }}>{$t("Back")}</button><button class="primary" disabled={busy || !/^[0-9]{8}$/.test(supportCode)}>{$t("Confirm")}</button></div>
         </form>
       {:else if step === 7}
         <div class="form">

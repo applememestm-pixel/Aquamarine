@@ -67,6 +67,10 @@ pub fn log_out(app: AppHandle, state: State<'_, StdMutex<AppState>>) -> Result<I
 #[tauri::command]
 pub fn list_chats(state: State<'_, StdMutex<AppState>>) -> Result<Vec<ChatSummary>, String> {
     let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(chat_summaries(&s))
+}
+
+fn chat_summaries(s: &AppState) -> Vec<ChatSummary> {
     let me = s.username.clone().unwrap_or_default();
     let mut summaries: Vec<ChatSummary> = s.chat_order
         .iter()
@@ -111,9 +115,11 @@ pub fn list_chats(state: State<'_, StdMutex<AppState>>) -> Result<Vec<ChatSummar
             sum
         }))
         .collect();
-    // Keep the existing order for equal times and new chats at the top.
-    summaries.sort_by_key(|c| std::cmp::Reverse(c.last_at.unwrap_or(i64::MAX)));
-    Ok(summaries)
+    // Known times descend; an empty chat or legacy message with no timestamp
+    // must not outrank a real new message. Keep chat_order on ties, including
+    // undated legacy rows (we cannot reconstruct their exact day).
+    summaries.sort_by_key(|c| std::cmp::Reverse(c.last_at));
+    summaries
 }
 
 /// A chat's history, or only its last `limit` messages.
@@ -461,6 +467,7 @@ pub async fn connect_to_server(
             }
             _ => username,
         };
+        if let Some(t)=&s.transport{t.revoke_ephemeral();}
         if let Some(old) = s.transport.take().filter(|t| t.username() == username) {
             let lost = old.take_unconfirmed();
             if !lost.is_empty() {
@@ -1462,6 +1469,129 @@ pub struct BotInfo {
 /// stores only their hashes and can't show them again.
 fn bot_token_key(username: &str) -> String { format!("bot_token:{username}") }
 
+/// Native bot operation lease: account, vault directory, account/lock epoch
+/// and transport must still match after async network operations.
+#[derive(serde::Deserialize)]
+pub struct BotExpectedAccount {
+    username: String,
+    data_dir: String,
+    server_url: String,
+}
+struct BotScope {
+    transport: Arc<Transport>,
+    username: Option<String>,
+    directory: PathBuf,
+    epoch: u64,
+    lock_epoch: u64,
+    requires_registered: bool,
+}
+impl BotScope {
+    fn acquire(s: &AppState, expected: Option<&BotExpectedAccount>) -> Result<Self, String> {
+        let transport = s.transport.as_ref().filter(|t| t.is_alive()).ok_or("not connected")?.clone();
+        let username = s.username.clone();
+        let requires_registered = expected.is_some();
+        if (requires_registered && (!s.registered || username.as_deref().unwrap_or("").is_empty())) || s.media_download_suspended || crate::applock::is_locked() {
+            return Err("account unavailable".into());
+        }
+        if let Some(e) = expected {
+            if username.as_deref() != Some(e.username.as_str()) || s.data_dir != PathBuf::from(&e.data_dir)
+                || transport.server_url().trim_end_matches('/') != e.server_url.trim_end_matches('/') {
+                return Err("account changed".into());
+            }
+        }
+        Ok(Self { transport, username, directory: s.data_dir.clone(), epoch: s.media_download_epoch, lock_epoch: crate::applock::call_generation(), requires_registered })
+    }
+    fn validate(&self, s: &AppState) -> Result<(), String> {
+        if (self.requires_registered && !s.registered) || s.media_download_suspended || crate::applock::is_locked()
+            || s.username != self.username || s.data_dir != self.directory
+            || s.media_download_epoch != self.epoch || crate::applock::call_generation() != self.lock_epoch
+            || !s.transport.as_ref().is_some_and(|t| t.is_alive() && Arc::ptr_eq(t, &self.transport)) {
+            return Err("account changed".into());
+        }
+        Ok(())
+    }
+}
+fn bot_name_ok(name: &str) -> bool {
+    (3..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.')
+}
+fn bot_vault_token(s: &AppState, username: &str, hint: &str) -> Option<String> {
+    s.vault.get_record(&bot_token_key(username)).ok().flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .filter(|t| t.starts_with("aqbot_") && (hint.is_empty() || t.ends_with(hint)))
+}
+#[derive(serde::Serialize)]
+pub struct BotSummary {
+    username: String,
+    display_name: String,
+    hint: String,
+    token_available: bool,
+}
+/// List owns only: never returns a raw token into the system-chat list.
+#[tauri::command]
+pub async fn bot_manager_list(state: State<'_, StdMutex<AppState>>, account: BotExpectedAccount) -> Result<Vec<BotSummary>, String> {
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s, Some(&account))? };
+    let rows = scope.transport.list_bots().await.map_err(|_| "could not load owned bots")?;
+    let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    scope.validate(&s)?;
+    Ok(rows.into_iter().filter(|(u,_,_,_)| bot_name_ok(u)).map(|(username,token,display_name,hint)| {
+        let token_available = !token.is_empty() || bot_vault_token(&s,&username,&hint).is_some();
+        BotSummary {username,display_name,hint,token_available}
+    }).collect())
+}
+/// User explicitly creates or resets a token. Never call legacy register.
+#[tauri::command]
+pub async fn bot_manager_register(state: State<'_, StdMutex<AppState>>, account: BotExpectedAccount, username: String, display_name: String, operation: String) -> Result<BotInfo, String> {
+    let username = username.trim().to_lowercase();
+    if !bot_name_ok(&username) || !matches!(operation.as_str(),"create"|"rotate") { return Err("invalid bot name or operation".into()); }
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s, Some(&account))? };
+    let display_name: String = display_name.trim().chars().take(64).collect();
+    let (returned,token) = scope.transport.register_bot_strict(&username,&display_name,&operation).await.map_err(|e| -> String {
+        match e {
+            aqua_client_core::transport::TransportError::Server { status: 404|405, body } if body.trim() != "bot not found" => "bot manager needs a relay update".into(),
+            aqua_client_core::transport::TransportError::Server { status: 409, .. } => "username unavailable".into(),
+            aqua_client_core::transport::TransportError::Server { status: 404, .. } => "bot not found".into(),
+            _ => "bot operation failed".into(),
+        }
+    })?;
+    if returned != username || token.len()!=54 || !token.starts_with("aqbot_") || !token[6..].bytes().all(|b| b.is_ascii_hexdigit()) { return Err("invalid token response".into()); }
+    let hint = token[token.len()-4..].to_string();
+    let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    scope.validate(&s)?;
+    s.vault.put_record(&bot_token_key(&username),token.as_bytes()).map_err(|_| "bot updated but token could not be saved; reset it again")?;
+    Ok(BotInfo { username, token, display_name, hint })
+}
+/// Explicit reveal: prove membership in the current owner list and confirm
+/// that the actual token still authenticates this very bot, not just a hint.
+#[tauri::command]
+pub async fn bot_manager_token(state: State<'_, StdMutex<AppState>>, account: BotExpectedAccount, username: String) -> Result<Option<String>, String> {
+    let username = username.trim().to_lowercase();
+    if !bot_name_ok(&username) { return Err("invalid bot name".into()); }
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s, Some(&account))? };
+    let rows = scope.transport.list_bots().await.map_err(|_| "could not load owned bots")?;
+    let (_, legacy, _, hint) = rows.into_iter().find(|r| r.0 == username).ok_or("bot not found")?;
+    let token = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); scope.validate(&s)?;
+        if legacy.starts_with("aqbot_") { Some(legacy) } else { bot_vault_token(&s,&username,&hint) } };
+    let Some(token) = token else { return Ok(None); };
+    let url = format!("{}/v1/bot/me",scope.transport.server_url().trim_end_matches('/'));
+    let r = scope.transport.http().get(url).header("Authorization",format!("Bot {token}")).send().await.map_err(|_| "could not verify token")?;
+    if !r.status().is_success() { return Ok(None); }
+    let v:serde_json::Value = r.json().await.map_err(|_| "could not verify token")?;
+    let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    scope.validate(&s)?;
+    if v.get("username").and_then(|v|v.as_str()) != Some(username.as_str()) { return Ok(None); }
+    Ok(Some(token))
+}
+#[tauri::command]
+pub async fn bot_manager_delete(state: State<'_, StdMutex<AppState>>, account: BotExpectedAccount, username: String) -> Result<(), String> {
+    let username = username.trim().to_lowercase();
+    if !bot_name_ok(&username) { return Err("invalid bot name".into()); }
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s, Some(&account))? };
+    scope.transport.delete_bot(&username).await.map_err(|_| "bot deletion failed")?;
+    let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); scope.validate(&s)?;
+    let _ = s.vault.delete_record(&bot_token_key(&username));
+    Ok(())
+}
+
 /// Register a bot owned by this identity; returns {username, token}.
 #[tauri::command]
 pub async fn create_bot(
@@ -1469,15 +1599,13 @@ pub async fn create_bot(
     username: String,
     display_name: String,
 ) -> Result<BotInfo, String> {
-    let transport = {
-        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.transport.clone().ok_or("not connected")?
-    };
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s,None)? };
     let display_name = display_name.trim().to_string();
-    let (username, token) = transport.register_bot(&username, &display_name)
+    let (username, token) = scope.transport.register_bot(&username, &display_name)
         .await.map_err(|e| e.to_string())?;
     {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        scope.validate(&s)?;
         let _ = s.vault.put_record(&bot_token_key(&username), token.as_bytes());
     }
     let hint = token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
@@ -1487,12 +1615,10 @@ pub async fn create_bot(
 /// List bots owned by this identity (with tokens).
 #[tauri::command]
 pub async fn list_bots(state: State<'_, StdMutex<AppState>>) -> Result<Vec<BotInfo>, String> {
-    let transport = {
-        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.transport.clone().ok_or("not connected")?
-    };
-    let rows = transport.list_bots().await.map_err(|e| e.to_string())?;
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s,None)? };
+    let rows = scope.transport.list_bots().await.map_err(|e| e.to_string())?;
     let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    scope.validate(&s)?;
     Ok(rows
         .into_iter()
         .map(|(username, token, display_name, hint)| {
@@ -1512,12 +1638,10 @@ pub async fn list_bots(state: State<'_, StdMutex<AppState>>) -> Result<Vec<BotIn
 /// Delete one of my bots on the relay.
 #[tauri::command]
 pub async fn delete_bot(state: State<'_, StdMutex<AppState>>, username: String) -> Result<(), String> {
-    let transport = {
-        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        s.transport.clone().ok_or("not connected")?
-    };
-    transport.delete_bot(&username).await.map_err(|e| e.to_string())?;
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s,None)? };
+    scope.transport.delete_bot(&username).await.map_err(|e| e.to_string())?;
     let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    scope.validate(&s)?;
     let _ = s.vault.delete_record(&bot_token_key(&username.trim().to_lowercase()));
     Ok(())
 }
@@ -1542,17 +1666,15 @@ pub async fn bot_spec(
     username: String,
     op: String,
     spec: Option<serde_json::Value>,
+    account: Option<BotExpectedAccount>,
 ) -> Result<serde_json::Value, String> {
     let username = username.trim().to_lowercase();
-    if username.is_empty() || !username.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-        return Err("invalid bot name".into());
-    }
-    let (transport, token) = {
-        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let token = s.vault.get_record(&bot_token_key(&username)).ok().flatten()
-            .and_then(|b| String::from_utf8(b).ok());
-        (s.transport.clone().ok_or("not connected")?, token)
-    };
+    if !bot_name_ok(&username) { return Err("invalid bot name".into()); }
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); BotScope::acquire(&s,account.as_ref())? };
+    let transport = &scope.transport;
+    let rows = transport.list_bots().await.map_err(|_| "could not load owned bots")?;
+    let (_,_,_,hint) = rows.into_iter().find(|r| r.0 == username).ok_or("bot not found")?;
+    let token = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); scope.validate(&s)?; bot_vault_token(&s,&username,&hint) };
     let base = transport.server_url().trim_end_matches('/');
     let request = |url: String| -> Result<reqwest::RequestBuilder, String> {
         match op.as_str() {
@@ -1567,6 +1689,7 @@ pub async fn bot_spec(
         .send().await.map_err(|e| e.to_string())?;
     if r.status().as_u16() == 404 {
         if let Some(token) = token {
+            { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); scope.validate(&s)?; }
             r = request(format!("{base}/v1/botmaker/spec"))?
                 .header("Authorization", format!("Bot {token}"))
                 .send().await.map_err(|e| e.to_string())?;
@@ -1574,6 +1697,7 @@ pub async fn bot_spec(
     }
     let status = r.status();
     let body = r.text().await.unwrap_or_default();
+    { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); scope.validate(&s)?; }
     if status.as_u16() == 404 {
         return Err("this server doesn't have the bot constructor yet — it needs an update".into());
     }
@@ -2020,6 +2144,26 @@ pub async fn import_pack_via_server(
         e => e.to_string(),
     })?;
     save_server_pack(&t, &root, &m).await
+}
+
+/// Read-only bounded public-pack inspection; never expose paths or credentials.
+#[tauri::command]
+pub async fn inspect_owned_pack_link(state: State<'_, StdMutex<AppState>>, link: String, account:crate::stickers::StickerExpectedAccount) -> Result<serde_json::Value, String> {
+    let scope={let s=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);crate::stickers::StickerScope::acquire(&s,&account)?};let t=&scope.transport;
+    let name=t.parse_owned_pack_link(&link).map_err(|e|e.to_string())?;
+    let m=t.owned_public_manifest(&name).await.map_err(|e|e.to_string())?;
+    let(title,kind,rev,files)=crate::stickers::public_manifest_files(&m,&name)?;
+    {let s=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);scope.validate(&s)?;}
+    Ok(serde_json::json!({"name":name,"title":title,"type":kind,"rev":rev,"count":files.len(),"share_url":t.owned_pack_link(&name).map_err(|e|e.to_string())?}))
+}
+
+/// Import a public personal pack by an actual manifest URL on this relay only.
+#[tauri::command]
+pub async fn import_owned_pack_link(state: State<'_, StdMutex<AppState>>, link: String, account:crate::stickers::StickerExpectedAccount) -> Result<aqua_client_core::ImportReport, String> {
+    let scope={let s=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);crate::stickers::StickerScope::acquire(&s,&account)?};let t=&scope.transport;
+    let name=t.parse_owned_pack_link(&link).map_err(|e|e.to_string())?;
+    let m=t.owned_public_manifest(&name).await.map_err(|e|e.to_string())?;
+    crate::stickers::install_owned_public_pack(&state,&scope,&name,&m).await
 }
 
 async fn save_server_pack(
@@ -5565,6 +5709,7 @@ async fn on_incoming_text(app: &AppHandle, addr: &str, text: String) {
 
     // Dispatch based on payload prefix.
     if let Some(signal_body) = text.strip_prefix(CALL_PREFIX) {
+        if crate::rtc2_product::receive(app,addr,signal_body){ return; }
         // Call signals bypass the chat log entirely — the CallModal
         // on the frontend consumes them.
         match serde_json::from_str::<serde_json::Value>(signal_body) {
@@ -5769,27 +5914,22 @@ pub fn note_call(
     duration: u64,
     video: bool,
 ) -> Result<(), String> {
-    let dir = if direction == "in" { "in" } else { "out" };
-    let status = match status.as_str() { "completed" | "missed" | "rejected" | "failed" => status, _ => "missed".into() };
-    let text = format!("[call:v1]{}", serde_json::json!({ "dir": dir, "status": status, "dur": duration.min(86_400 * 3), "video": video }));
-    let msg = ChatMessage {
-        meta: None,
-        id: format!("call-{}", crate::state::uuid_like()),
-        from: "system".into(),
-        time: hhmm_now(),
-        at: crate::state::now_at(),
-        kind: MessageKind::System { text: text.clone() },
-    };
     {
-        let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !s.chats.contains_key(&peer_id) { return Ok(()); }
-        push_own_message(&mut s, &peer_id, msg, &text);
-        if let Some(b) = s.chats.get_mut(&peer_id) {
-            b.summary.preview_by_me = dir == "out";
-        }
+        let mut s=state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        note_call_locked(&mut s,&peer_id,&direction,&status,duration,video);
     }
-    let _ = app.emit("aqua://chats_updated", ());
+    let _=app.emit("aqua://chats_updated",());
     Ok(())
+}
+
+pub(crate) fn note_call_locked(s:&mut AppState,peer_id:&str,direction:&str,status:&str,duration:u64,video:bool){
+    if !s.chats.contains_key(peer_id){return}
+    let dir = if direction == "in" { "in" } else { "out" };
+    let status = match status { "completed" | "missed" | "rejected" | "failed" => status, _ => "missed" };
+    let text = format!("[call:v1]{}", serde_json::json!({ "dir": dir, "status": status, "dur": duration.min(86_400 * 3), "video": video }));
+    let msg=ChatMessage{meta:None,id:format!("call-{}",crate::state::uuid_like()),from:"system".into(),time:hhmm_now(),at:crate::state::now_at(),kind:MessageKind::System{text:text.clone()}};
+    push_own_message(s,peer_id,msg,&text);
+    if let Some(b)=s.chats.get_mut(peer_id){b.summary.preview_by_me=dir=="out";}
 }
 
 fn push_own_message(s: &mut AppState, peer_id: &str, msg: ChatMessage, _text: &str) {
@@ -6817,4 +6957,43 @@ pub fn copy_text_linux(text: String) -> Result<(), String> {
     if text.len() > 1024 * 1024 { return Err("text too large".into()); }
     gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(&text);
     Ok(())
+}
+
+#[cfg(test)]
+mod chat_order_regressions {
+    use super::*;
+    #[test]
+    fn recent_incoming_beats_undated_and_out_of_order_history() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::boot(root.path().to_path_buf()).unwrap();
+        let mut s = state.lock().unwrap();
+        s.username = Some("fixture".into());
+        s.chats.clear(); s.chat_order.clear();
+        let msg = |id: &str, at: Option<i64>, text: &str| ChatMessage {
+            id: id.into(), from: "peer".into(), time: "12:00".into(), at,
+            kind: MessageKind::Text { text: text.into() }, meta: None,
+        };
+        let rows = [
+            ("empty", vec![]),
+            ("legacy", vec![msg("l", None, "legacy")]),
+            ("old", vec![msg("o", Some(100), "old")]),
+            ("arrived", vec![msg("a", Some(200), "latest"), msg("b", Some(90), "replayed")]),
+            ("tie", vec![msg("t", Some(200), "same second")]),
+            ("grp_test", vec![msg("p", Some(150), "post"), msg("c", Some(300), "[cmt:v1]{ }")]),
+        ];
+        for (id,messages) in rows {
+            let mut summary=crate::state::summary_for(id,"",false,false);
+            summary.unread=3;
+            s.chats.insert(id.into(),ChatBook { summary,messages });
+            s.chat_order.push(id.into());
+        }
+        let list=chat_summaries(&s);
+        let ids:Vec<_>=list.iter().map(|c|c.id.as_str()).collect();
+        assert_eq!(ids,["arrived","tie","grp_test","old","empty","legacy"]);
+        assert_eq!(list[0].preview,"latest");assert_eq!(list[0].unread,3);
+        // A visible deletion may legitimately expose an older preview.
+        s.chats.get_mut("arrived").unwrap().messages[0].meta=Some(crate::state::MsgMeta { deleted:true,..Default::default() });
+        let ids:Vec<_>=chat_summaries(&s).into_iter().map(|c|c.id).collect();
+        assert_eq!(ids,["tie","grp_test","old","arrived","empty","legacy"]);
+    }
 }

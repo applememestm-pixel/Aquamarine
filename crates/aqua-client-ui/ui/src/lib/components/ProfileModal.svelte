@@ -33,7 +33,7 @@
   import { cubicIn } from "svelte/easing";
   import { compositedMotionMs } from "../motion";
   import { profile, updateProfile, type Profile } from "../profile";
-  import { contacts, saveContact, getContact } from "../contacts";
+  import { contacts, saveContact, getContact, removeContact } from "../contacts";
   import { info, chats, selectChat } from "../stores";
   import { mutedChats, setMuted } from "../chatPrefs";
   import { startOutgoingCall } from "./CallModal.svelte";
@@ -72,6 +72,7 @@
   import { averageColor, mixHex, mixPct, patternRingUrl, PATTERN_EMOJI, cardLook, shellColor, CARD_SWATCHES, CARD_INTENSITY, CARD_LENGTH } from "../cardStyle";
   import EmojiPick from "./EmojiPick.svelte";
   import { userQr } from "../qr";
+  import { profileShareUrl } from "../profileLink";
   import { copyText } from "../clipboard";
   import { gameIds, gameIcons, gameCovers, resolveGame, rememberGame, iconFor, coverFor } from "../games";
   import { SERVICES, serviceOf, type Service } from "../services";
@@ -533,8 +534,55 @@
   let patternEmoji = $derived((editing && isMe && draft) ? (draft.pattern ?? "") : (view?.pattern ?? ""));
   let patternBg = $derived(patternEmoji ? patternRingUrl(patternEmoji) : "");
   let showQr = $state(false);
+  let profileLinkText = $state("");
+  $effect(() => {
+    if (!showQr || isMe || !view?.username) { profileLinkText = ""; return; }
+    const name = view.username, relay = $info?.server_url ?? "", id = uid;
+    let current = true;
+    profileLinkText = userQr(name); // old app-only QR, no private relay address
+    void profileShareUrl(name, relay, id).then(link => { if (current && link) profileLinkText = link; });
+    return () => { current = false; };
+  });
+  async function shareProfileLink() {
+    moreOpen = false;
+    const name = view?.username ?? "", relay = $info?.server_url ?? "", id = uid;
+    const link = await profileShareUrl(name, relay, id);
+    if (!link) { showToast(tr("A shareable profile link is unavailable on this account")); return; }
+    if (view?.username !== name || uid !== id || ($info?.server_url ?? "") !== relay) return;
+    const ok = await copyText(link);
+    showToast(tr(ok ? "Copied" : "Copy blocked"));
+  }
   /** Someone's profile: the ⋮ menu (block, privacy, edit contact). */
   let moreOpen = $state(false);
+  let botMediaOpen = $state(false);
+  let botCommands = $state<{command: string; description: string}[]>([]);
+  let allCommands = $state(false);
+  const botActions = $derived($profileChatActions.filter((a) => ["search", "theme", "attachbot", "win"].includes(a.id)));
+  $effect(() => {
+    void $profileState;
+    moreOpen = false;
+    botMediaOpen = false;
+    allCommands = false;
+    showQr = false;
+  });
+  $effect(() => {
+    const u = $profileState, account = $info;
+    const card = u ? $peerCards[u] : undefined;
+    botCommands = [];
+    if (!u || u === "__me__" || !account?.registered || !account.connected || !card?.is_bot) return;
+    let current = true;
+    void api.botCommands(u).then((rows) => {
+      if (!current || $profileState !== u || $info !== account || !Array.isArray(rows)) return;
+      const seen = new Set<string>();
+      botCommands = rows.filter((c) => typeof c?.command === "string" && /^[a-z0-9_]{1,32}$/i.test(c.command) &&
+        typeof c.description === "string" && !seen.has(c.command) && !!seen.add(c.command)).slice(0, 100);
+    }).catch(() => {});
+    return () => { current = false; };
+  });
+  async function copyBotField(value: string) {
+    const ok = await copyText(value);
+    showToast(tr(ok ? "Copied" : "Copy blocked"));
+  }
   // "online" / "last seen at 17:19" / "last seen recently" — Telegram's line.
   const tgPres = $derived(!isMe ? $peerPresence[activeUsername] : undefined);
   const tgOnline = $derived(!!tgPres && peerStatus(tgPres, $presenceNow) !== "offline");
@@ -632,6 +680,8 @@
     const srv = cards[uname];
     const x = srv?.extra ?? {};
     const pr = pres[uname];
+    const chat = getStore(chats).find((ch) => ch.id === uname);
+    const isBot = srv?.is_bot ?? (!!chat?.live && !chat.has_lock && !uname.startsWith("grp_"));
     return {
       // Prefer the server-published card, then the local contact book.
       display_name: c?.full_name || (srv?.display_name && srv.display_name !== "You" ? srv.display_name : "")
@@ -649,7 +699,7 @@
       avatar_url: srv?.avatar ?? "",
       status: pr?.status || str(x.status),
       pronouns: str(x.pronouns),
-      is_bot: !!srv?.is_bot,
+      is_bot: isBot,
       banner_url: srv?.banner ?? "",
       online: peerStatus(pr),
       activity: peerStatus(pr) === "offline" ? [] : (pr?.activity ?? []),
@@ -760,13 +810,13 @@
   // Edit contact (saves to contact book).
   let contactDraft = $state<{ full_name: string; phone: string } | null>(null);
   function startContactEdit() {
-    if (isMe) return;
+    if (isMe || view?.is_bot) return;
     const c = getContact(activeUsername);
-    contactDraft = { full_name: c?.full_name ?? "", phone: c?.phone ?? "" };
+    contactDraft = { full_name: c?.full_name ?? view?.display_name ?? "", phone: c?.phone ?? "" };
     editing = true;
   }
   function saveContactEdit() {
-    if (!contactDraft) return;
+    if (!contactDraft || view?.is_bot) return;
     saveContact(activeUsername, contactDraft);
     editing = false;
     contactDraft = null;
@@ -785,6 +835,7 @@
       // closes itself first, so the target says it, not the store.
       const tgt = e.target as HTMLElement | null;
       if (tgt && tgt !== document.body && tgt.closest?.('[role="dialog"]') && !tgt.closest(".sheet")) return;
+      if (moreOpen) { moreOpen = false; e.preventDefault(); return; }
       closeProfile();
     };
     window.addEventListener("keydown", h);
@@ -803,24 +854,26 @@
     onclick={onBackdrop}
     onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === "Escape" || e.key === "Enter")) closeProfile(); }}
   >
-    <div class="sheet" data-phone-full class:tgp={(!isMe || IS_MOBILE) && !editing && !privPage} class:wide={!editing && !privPage} class:ed={editing && isMe && !!draft} class:light={look.light} style:--card={cardColor} style:--card-bg={look.background} style:--card-base={look.base} style:--card-top={look.top} style:--card-line={look.border} role="dialog" aria-modal="true" tabindex="-1">
+    <div class="sheet" data-phone-full class:tgp={(!isMe || IS_MOBILE) && !editing && !privPage} class:wide={!editing && !privPage} class:ed={editing && isMe && !!draft} class:bot-profile={view.is_bot} class:light={!view.is_bot && look.light} style:--card={cardColor} style:--card-bg={look.background} style:--card-base={look.base} style:--card-top={look.top} style:--card-line={look.border} role="dialog" aria-modal="true" tabindex="-1">
       <!-- Close stays put; banner + body scroll together, so the avatar is
            never clipped under the banner when the form is long. -->
       <button data-x class="close" onclick={closeProfile} title={$t("Close (Esc)")}>×</button>
       <!-- Phones: the profile is a whole screen and × is hidden there — an
            explicit "back" like Telegram's, so it can always be left. -->
-      <button class="p-back" onclick={() => { if (privPage) privPage = false; else if (editing) editing = false; else closeProfile(); }} aria-label={$t("Back")}>{@html icons.back}</button>
+      <button class="p-back" onclick={() => { if (moreOpen) moreOpen = false; else if (privPage) privPage = false; else if (editing) editing = false; else closeProfile(); }} aria-label={$t("Back")}>{@html icons.back}</button>
       {#if !isMe && !editing && !privPage}
-        <button class="p-more" onclick={() => (moreOpen = !moreOpen)} aria-label={$t("More")} title={$t("More")}>
+        <button class="p-more" onclick={() => (moreOpen = !moreOpen)} aria-label={$t("More")} aria-expanded={moreOpen} title={$t("More")}>
           <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
         </button>
         {#if moreOpen}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div class="p-more-scrim" onclick={() => (moreOpen = false)}></div>
           <div class="p-more-menu" role="menu">
-            <button onclick={() => { moreOpen = false; startContactEdit(); }}>{$t("Edit contact")}</button>
-            <button onclick={() => { moreOpen = false; privPage = true; }}>{$t("Privacy for this person")}{#if privCount > 0} · {privCount}{/if}</button>
-            <button onclick={async () => { moreOpen = false; const ok = await copyText(userQr(view?.username ?? "", $info?.server_url ?? "")); showToast(tr(ok ? "Copied" : "Copy blocked")); }}>{$t("Share contact")}</button>
+            {#if !view.is_bot}
+              <button onclick={() => { moreOpen = false; startContactEdit(); }}>{$t($contacts[activeUsername]?"Edit contact":"Add contact")}</button>
+              <button onclick={() => { moreOpen = false; privPage = true; }}>{$t("Privacy for this person")}{#if privCount > 0} · {privCount}{/if}</button>
+            {/if}
+            <button onclick={shareProfileLink}>{$t(view.is_bot ? "Share" : "Share contact")}</button>
             <button class="danger" onclick={() => { moreOpen = false; setBlocked(activeUsername, !$blocked.has(activeUsername)); }}>{$blocked.has(activeUsername) ? $t("Unblock") : $t("Block")}</button>
           </div>
         {/if}
@@ -828,7 +881,7 @@
       <div class="scroll" role="group" ontouchstart={photoPullStart} ontouchend={photoPullEnd} ontouchcancel={() => (pullStart = null)}>
       <!-- Tap the banner (not its buttons): every banner full screen. -->
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      <div class="banner" class:zoom={!editing && !!shownBanner} style:background={bannerBg}
+      <div class="banner" class:zoom={!editing && !!shownBanner} style:background={view.is_bot && !shownBanner ? "linear-gradient(125deg, var(--bg-input), color-mix(in srgb, var(--accent) 20%, var(--bg-shell)))" : bannerBg}
         onclick={(e) => { if (!editing && shownBanner && !(e.target as HTMLElement).closest("button")) openBanners(); }}>
         {#if shownBanner && isVideoUrl(shownBanner)}
           <!-- Animated banner: silent short loop. -->
@@ -855,7 +908,7 @@
 
       <div class="body">
         <div class="avatar-wrap">
-          <div class="avatar" style={`background: linear-gradient(135deg, ${bannerA}, ${bannerB});`}>
+          <div class="avatar" style:background={view.is_bot && !shownAvatar ? "linear-gradient(135deg, var(--accent-soft), var(--bg-input))" : `linear-gradient(135deg, ${bannerA}, ${bannerB})`}>
             {#if shownAvatar}
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
               <img bind:this={avatarImage} src={$avatarDisplay(shownAvatar) || undefined} alt={view.display_name} class:zoomable={!editing}
@@ -864,7 +917,7 @@
               {view.display_name.charAt(0).toUpperCase()}
             {/if}
           </div>
-          {#if view.online && !isMe}<span class="presence {view.online}" title={view.online}></span>{/if}
+          {#if view.online && !isMe && !view.is_bot}<span class="presence {view.online}" title={view.online}></span>{/if}
           {#if isMe}
             <button class="av-edit" onclick={() => pickImage("avatar")} title={$t("Change avatar")} aria-label={$t("Change avatar")} disabled={!!uploading}>
               {#if uploading === "avatar"}…{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>{/if}</button>
@@ -1110,6 +1163,7 @@
           <div class="buttons">
             <button class="btn-ghost" onclick={cancelEdit}>{$t("Cancel")}</button>
             <button class="btn-primary" onclick={saveContactEdit}>{$t("Save")}</button>
+            {#if $contacts[activeUsername]}<button class="btn-ghost danger" onclick={()=>{removeContact(activeUsername);editing=false;contactDraft=null;}}>{$t("Remove contact")}</button>{/if}
           </div>
         {:else if privPage && !isMe}
           <button class="pv-back" onclick={() => (privPage = false)}>‹ {view.display_name}</button>
@@ -1138,6 +1192,61 @@
               </div>
             </div>
           {/each}
+        {:else if view.is_bot}
+          <div class="bot-content">
+            <h2 class="name tg-name">{view.display_name}{#if $peerCards[activeUsername]?.verified}<OfficialMark size={22} />{/if}</h2>
+            <div class="bot-kind"><span class="bot-tag">{$t("bot")}</span></div>
+            <div class="tg-acts">
+              <button class="tg-act bot-message" onclick={() => { const u = activeUsername; closeProfile(); void selectChat(u); }}>
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3C6.5 3 2 6.9 2 11.6c0 2.5 1.3 4.8 3.4 6.4L4.6 21l3.6-1.9c1.2.4 2.5.6 3.8.6 5.5 0 10-3.9 10-8.6S17.5 3 12 3z"/></svg>
+                <span>{$t("Message")}</span>
+              </button>
+              <button class="tg-act" onclick={() => setMuted(activeUsername)}>
+                {#if $mutedChats.has(activeUsername)}
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.2 2.2 0 0 0 2.2-2.2H9.8A2.2 2.2 0 0 0 12 22zM18 16v-5c0-3-1.6-5.6-4.5-6.3V4a1.5 1.5 0 0 0-3 0v.7C7.6 5.4 6 8 6 11v5l-2 2v1h16v-1zM3.3 2.3 2 3.6l18.4 18.4 1.3-1.3z"/></svg>
+                {:else}
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.2 2.2 0 0 0 2.2-2.2H9.8A2.2 2.2 0 0 0 12 22zm6-6v-5c0-3-1.6-5.6-4.5-6.3V4a1.5 1.5 0 0 0-3 0v.7C7.6 5.4 6 8 6 11v5l-2 2v1h16v-1z"/></svg>
+                {/if}
+                <span>{$t($mutedChats.has(activeUsername) ? "Unmute" : "Mute")}</span>
+              </button>
+              <button class="tg-act" onclick={shareProfileLink}>
+                {@html icons.copy}<span>{$t("Share")}</span>
+              </button>
+            </div>
+            <div class="bot-columns">
+            <div class="bot-primary">
+            <div class="tg-card bot-info">
+              <button class="tg-row bot-copy" onclick={() => copyBotField("@" + view.username)}>
+                <span class="tg-v">@{view.username}</span><span class="tg-l">{$t("Username")}</span><span class="copy-icon" aria-hidden="true">{@html icons.copy}</span>
+              </button>
+              {#if view.about}<div class="tg-row"><span class="tg-v pre">{view.about}</span><span class="tg-l">{$t("Description")}</span></div>{/if}
+              {#each plainLinks as l, i (i)}
+                <button class="tg-row" onclick={() => api.openExternal(l.url).catch(() => {})} title={l.url}>
+                  <span class="tg-v link">{l.label || hostOf(l.url)}</span><span class="tg-l">{$t("Link")}</span>
+                </button>
+              {/each}
+              {#if uid}<button class="tg-row bot-copy" onclick={() => copyBotField(uid)}><span class="tg-v mono">{uid}</span><span class="tg-l">{$t("Account ID")}</span><span class="copy-icon" aria-hidden="true">{@html icons.copy}</span></button>{/if}
+            </div>
+            <div class="bot-security" role="note"><span aria-hidden="true">{@html icons.info}</span><p>{$t("Bot chat: not end-to-end encrypted — the server and the bot's owner can read it. Send /stop to make the bot stop writing.")}</p></div>
+            </div>
+            <div class="bot-secondary">
+            {#if botCommands.length}
+              <div class="tg-card bot-command-card">
+                <h3 class="tg-section-label">{$t("Commands")}</h3>
+                {#each botCommands.slice(0, allCommands ? 100 : 6) as c (c.command)}
+                  <div class="bot-command"><span class="tg-v mono">/{c.command}</span><span class="tg-l">{c.description}</span></div>
+                {/each}
+                {#if botCommands.length > 6}<button class="tg-row" onclick={() => allCommands = !allCommands}>{$t(allCommands ? "Hide" : "Show more")}</button>{/if}
+              </div>
+            {/if}
+            <ChatDetailActions actions={botActions} onchoose={(a) => { closeProfile(); a.run(); }} />
+            <button class="bot-media-toggle" aria-expanded={botMediaOpen} onclick={() => botMediaOpen = !botMediaOpen}>
+              <span>{$t("Shared media")}</span><span aria-hidden="true">{botMediaOpen ? "⌄" : "›"}</span>
+            </button>
+            {#if botMediaOpen}<div class="pf-media bot-media-pane">{#key activeUsername}<SharedMedia peerId={activeUsername} title={view.display_name} />{/key}</div>{/if}
+            </div>
+            </div>
+          </div>
         {:else}
         <div class="pf-grid">
         <div class="pf-left">
@@ -1159,9 +1268,9 @@
           {/if}
           {#if showQr}
             {#if isMe}
-              <MyQrSheet username={view.username} server={$info?.server_url ?? ""} name={view.display_name} onClose={() => (showQr = false)} />
+              <MyQrSheet username={view.username} uid={uid} server={$info?.server_url ?? ""} name={view.display_name} onClose={() => (showQr = false)} />
             {:else}
-              <QrSheet text={userQr(view.username, "")} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
+              <QrSheet text={profileLinkText || userQr(view.username)} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
                 hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
             {/if}
           {/if}
@@ -1253,7 +1362,7 @@
               <button class="btn-ghost" onclick={() => (privPage = true)}>
                 {$t("Privacy for this person")}{#if privCount > 0} <span class="pv-badge">{privCount}</span>{/if}
               </button>
-              <button class="btn-primary" onclick={startContactEdit}>{$t("Edit contact")}</button>
+              <button class="btn-primary" onclick={startContactEdit}>{$t($contacts[activeUsername]?"Edit contact":"Add contact")}</button>
             {/if}
           </div>
                   {:else}
@@ -1341,7 +1450,7 @@
           <StoryTiles user={activeUsername} onopen={closeProfile} />
 
           {#if showQr}
-            <QrSheet text={userQr(view.username, "")} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
+            <QrSheet text={profileLinkText || userQr(view.username)} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
               hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
           {/if}
           {/if}
@@ -1927,6 +2036,52 @@
   }
   .avatar-wrap:hover .av-remove, .av-remove:focus-visible { opacity: 1; }
 
+  .sheet.bot-profile {
+    background: var(--bg-shell) !important; border-color: var(--border) !important; color: var(--fg);
+    --card-base: var(--bg-shell); --card-top: var(--bg-shell);
+  }
+  .sheet.bot-profile .banner { height: 108px; }
+  .sheet.bot-profile .body { margin-top: -46px; padding: 0 18px 18px; }
+  .sheet.bot-profile .avatar-wrap { width: 88px; margin: 0 auto 8px; }
+  .sheet.bot-profile .avatar { width: 88px; height: 88px; font-size: 34px; color: var(--fg); border-color: var(--bg-shell); }
+  .bot-content { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .bot-columns, .bot-primary, .bot-secondary { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  @media (min-width: 761px) {
+    .sheet.bot-profile.wide { width: min(760px,96vw) !important; }
+    .bot-columns { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: start; gap: 14px; }
+    .bot-content .tg-acts { max-width: 510px; width: 100%; align-self: center; }
+  }
+  .bot-content .tg-name { margin: 0; display: block; overflow-wrap: anywhere; line-height: 1.25; }
+  .bot-kind { text-align: center; }
+  .bot-kind .bot-tag { color: var(--fg); background: var(--accent-soft); font-size: 11px; text-transform: uppercase; }
+  .bot-content .tg-acts { grid-template-columns: repeat(3,minmax(0,1fr)); margin: 3px 0 6px; gap: 8px; }
+  .bot-content .tg-act { min-height: 54px; background: var(--bg-input); border: 1px solid var(--border); min-width: 0; }
+  .bot-content .tg-act span { overflow-wrap: anywhere; }
+  .bot-content .tg-act :global(svg) { width: 22px; height: 22px; color: var(--accent); }
+  .bot-content .bot-message { background: var(--accent-soft); border-color: color-mix(in srgb,var(--accent) 34%,var(--border)); }
+  .bot-content .tg-card { margin: 0; background: var(--bg-surface); border: 1px solid var(--border); min-width: 0; }
+  .bot-copy { position: relative; padding-inline-end: 44px; }
+  .copy-icon { position: absolute; inset-inline-end: 16px; top: 50%; transform: translateY(-50%); color: var(--fg-muted); }
+  .copy-icon :global(svg) { width: 16px; height: 16px; }
+  .bot-info .tg-row + .tg-row { border-top: 1px solid var(--border); }
+  .bot-security { display: flex; gap: 9px; padding: 10px 12px; color: var(--fg-muted); border-radius: calc(12px * var(--rk,1)); border: 1px solid var(--border); font-size: 12px; line-height: 1.45; }
+  .bot-security span { flex: 0 0 18px; color: var(--fg-muted); }
+  .bot-security span :global(svg) { width: 18px; height: 18px; }
+  .bot-security p { margin: 0; overflow-wrap: anywhere; }
+  .bot-command { display: grid; gap: 2px; padding: 8px 16px; min-width: 0; overflow-wrap: anywhere; }
+  .bot-command + .bot-command { border-top: 1px solid var(--border); }
+  .bot-command .tg-v { color: var(--accent); font-size: 14px; }
+  .bot-media-toggle { width: 100%; min-height: 44px; display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font: 600 13px var(--font-ui,inherit);
+    color: var(--fg); background: var(--bg-surface); border: 1px solid var(--border); border-radius: calc(12px * var(--rk,1)); cursor: pointer; }
+  .bot-media-toggle:hover { background: var(--bg-hover); }
+  .sheet.bot-profile .p-more-menu { min-width: min(220px, calc(100% - 24px)); max-width: calc(100% - 24px); background: var(--bg-surface); }
+  .sheet.bot-profile .pf-media.bot-media-pane { margin: 0; min-height: 180px; max-height: 45vh; border: 1px solid var(--border); border-radius: calc(12px * var(--rk,1)); }
+  .bot-content :global(.detail-tools) { margin: 0; }
+  @media (max-width: 720px) {
+    .sheet.bot-profile .banner { height: calc(94px + var(--sat,env(safe-area-inset-top,0px))); }
+    .sheet.bot-profile .body { padding-inline: 12px; }
+    .bot-content .tg-act { min-height: 52px; }
+  }
   .bot-tag {
     font-size: 9.5px; font-weight: 800; letter-spacing: 0.06em;
     background: var(--accent); color: #06070C;
