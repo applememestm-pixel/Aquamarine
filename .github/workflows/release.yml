@@ -46,8 +46,8 @@ env:
   # without it installs no updates, so a release without it is stopped
   # below. Repo → Settings → Variables → UPDATE_PUBKEY.
   AQUA_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
-  # v2.0.0 stays a draft until essential builds and signed sums pass.
-  ATOMIC_RELEASE: ${{ github.ref_name == 'v2.0.0' && 'true' || 'false' }}
+  # 2.0.0 and 2.1.0 stay drafts until essential builds and signed sums pass.
+  ATOMIC_RELEASE: ${{ (github.ref_name == 'v2.0.0' || github.ref_name == 'v2.1.0') && 'true' || 'false' }}
   # Which release the files go to.
   REL_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'nightly' }}
   NIGHTLY: ${{ startsWith(github.ref, 'refs/tags/v') && 'false' || 'true' }}
@@ -85,7 +85,7 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: crates/aqua-client-ui/ui/package-lock.json
-      - name: v2.0.0 frontend release gate
+      - name: Atomic frontend release gate
         if: env.ATOMIC_RELEASE == 'true'
         working-directory: crates/aqua-client-ui/ui
         run: |
@@ -99,7 +99,7 @@ jobs:
         with:
           workspaces: . -> target
           shared-key: checks
-      - name: v2.0.0 release contract checks
+      - name: Atomic release contract checks
         if: env.ATOMIC_RELEASE == 'true'
         run: |
           python3 tools/check-invokes.py
@@ -111,7 +111,7 @@ jobs:
         if: env.ATOMIC_RELEASE == 'true'
         with:
           tool: cargo-audit
-      - name: v2.0.0 dependency security gate
+      - name: Atomic dependency security gate
         if: env.ATOMIC_RELEASE == 'true'
         run: |
           cargo audit
@@ -119,7 +119,7 @@ jobs:
           cargo audit --file crates/aqua-client-ui/Cargo.lock --ignore RUSTSEC-2024-0429
           cargo audit --file crates/aqua-server-app/Cargo.lock --ignore RUSTSEC-2024-0429
           npm --prefix crates/aqua-client-ui/ui audit --omit=dev --audit-level=high
-      - name: v2.0.0 core and relay release gate
+      - name: Atomic core and relay release gate
         if: env.ATOMIC_RELEASE == 'true'
         run: cargo test --locked --workspace
       - name: UPDATE_PUBKEY is the public half of UPDATE_SIGNING_KEY
@@ -157,11 +157,12 @@ jobs:
           f="docs/releases/$TAG.md"
           [ -f "$f" ] || { echo "no $f - leaving the release text alone"; exit 0; }
           title="Aquamarine ${TAG#v}"
+          if [ "$TAG" = "v2.1.0" ]; then title="$title — хотфикс проверки подписи Android"; fi
           kind=(--latest)
           if [ "$PRE" = "true" ]; then title="$title (pre-release)"; kind=(--prerelease --latest=false); fi
           if [ "$ATOMIC_RELEASE" = "true" ]; then
             if gh release view "$TAG" >/dev/null 2>&1 && [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
-              echo "::error::Refusing to overwrite already-published v2.0.0"
+              echo "::error::Refusing to overwrite already-published $TAG"
               exit 1
             fi
             kind=(--draft --latest=false)
@@ -234,7 +235,7 @@ jobs:
           npm ci
           npm run build
 
-      - name: v2.0.0 native application regression gate
+      - name: Atomic native application regression gate
         if: env.ATOMIC_RELEASE == 'true' && runner.os == 'Linux'
         working-directory: crates/aqua-client-ui
         run: cargo test --locked --release --target ${{ matrix.rust-target }} --lib
@@ -518,9 +519,37 @@ jobs:
           expected_signer=9eab8a9ff8c9a78f3cc585ca456500f7fa4deea3479791405c4bd6d2b001a9a1
           cert_report=$("$bt/apksigner" verify --verbose --print-certs dist/AquamarineServer.apk)
           printf '%s\n' "$cert_report"
-          signer=$(printf '%s\n' "$cert_report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          if [ "$signer" != "$expected_signer" ] || ! grep -qx 'Number of signers: 1' <<< "$cert_report" || ! grep -q '^Verified using v2 scheme .*: true$' <<< "$cert_report" || ! grep -q '^Verified using v3 scheme .*: true$' <<< "$cert_report"; then
-            echo "::error::APK signer differs from the published Android release key"
+          # Build-tools apksigner may label the sole signer by index or by
+          # the verified v3.0 scheme. Require exactly one canonical cert and
+          # exactly one successful v2/v3 verification and signer-count line.
+          if ! signer=$(LC_ALL=C awk -v expected="$expected_signer" '
+            /Number of signers:/ {
+              count++
+              if ($0 != "Number of signers: 1") bad = 1
+            }
+            /Verified using v2 scheme / {
+              v2++
+              if ($0 != "Verified using v2 scheme (APK Signature Scheme v2): true") bad = 1
+            }
+            /Verified using v3 scheme / {
+              v3++
+              if ($0 != "Verified using v3 scheme (APK Signature Scheme v3): true") bad = 1
+            }
+            /certificate SHA-256 digest/ {
+              certs++
+              if ($0 ~ /^Signer #1 certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^Signer #1 certificate SHA-256 digest: /, "")
+              else if ($0 ~ /^V3[.]0 Signer: certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^V3[.]0 Signer: certificate SHA-256 digest: /, "")
+              else { bad = 1; next }
+              digest = tolower($0)
+              if (length(digest) != 64 || digest != expected) bad = 1
+            }
+            END {
+              if (bad || count != 1 || v2 != 1 || v3 != 1 || certs != 1) exit 1
+              print digest
+            }' <<< "$cert_report"); then
+            echo "::error::APK signer or signature verification differs from the published Android release key"
             exit 1
           fi
           "$bt/zipalign" -c -P 16 4 dist/AquamarineServer.apk
@@ -694,9 +723,37 @@ jobs:
           expected_signer=9eab8a9ff8c9a78f3cc585ca456500f7fa4deea3479791405c4bd6d2b001a9a1
           cert_report=$("$bt/apksigner" verify --verbose --print-certs dist/Aquamarine.apk)
           printf '%s\n' "$cert_report"
-          signer=$(printf '%s\n' "$cert_report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          if [ "$signer" != "$expected_signer" ] || ! grep -qx 'Number of signers: 1' <<< "$cert_report" || ! grep -q '^Verified using v2 scheme .*: true$' <<< "$cert_report" || ! grep -q '^Verified using v3 scheme .*: true$' <<< "$cert_report"; then
-            echo "::error::APK signer differs from the published Android release key"
+          # Build-tools apksigner may label the sole signer by index or by
+          # the verified v3.0 scheme. Require exactly one canonical cert and
+          # exactly one successful v2/v3 verification and signer-count line.
+          if ! signer=$(LC_ALL=C awk -v expected="$expected_signer" '
+            /Number of signers:/ {
+              count++
+              if ($0 != "Number of signers: 1") bad = 1
+            }
+            /Verified using v2 scheme / {
+              v2++
+              if ($0 != "Verified using v2 scheme (APK Signature Scheme v2): true") bad = 1
+            }
+            /Verified using v3 scheme / {
+              v3++
+              if ($0 != "Verified using v3 scheme (APK Signature Scheme v3): true") bad = 1
+            }
+            /certificate SHA-256 digest/ {
+              certs++
+              if ($0 ~ /^Signer #1 certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^Signer #1 certificate SHA-256 digest: /, "")
+              else if ($0 ~ /^V3[.]0 Signer: certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^V3[.]0 Signer: certificate SHA-256 digest: /, "")
+              else { bad = 1; next }
+              digest = tolower($0)
+              if (length(digest) != 64 || digest != expected) bad = 1
+            }
+            END {
+              if (bad || count != 1 || v2 != 1 || v3 != 1 || certs != 1) exit 1
+              print digest
+            }' <<< "$cert_report"); then
+            echo "::error::APK signer or signature verification differs from the published Android release key"
             exit 1
           fi
           "$bt/zipalign" -c -P 16 4 dist/Aquamarine.apk
@@ -1098,7 +1155,7 @@ jobs:
               [ "$name" = "BUILDS.json" ] && continue
               [ -n "$name" ] && gh release delete-asset nightly "$name" --repo "$GITHUB_REPOSITORY" --yes || true
             done
-      - name: Require all essential v2.0.0 build jobs
+      - name: Require all essential atomic build jobs
         if: env.ATOMIC_RELEASE == 'true'
         env:
           DESKTOP: ${{ needs.desktop.result }}
@@ -1110,7 +1167,7 @@ jobs:
           RELAY_IMAGE: ${{ needs.relay-image.result }}
         run: |
           for result in "$DESKTOP" "$ANDROID" "$SERVER" "$SERVER_APP" "$SERVER_ANDROID" "$SITE" "$RELAY_IMAGE"; do
-            [ "$result" = success ] || { echo "::error::An essential build failed; v2.0.0 remains draft"; exit 1; }
+            [ "$result" = success ] || { echo "::error::An essential build failed; the release remains draft"; exit 1; }
           done
       - name: Hash the release files
         env:
