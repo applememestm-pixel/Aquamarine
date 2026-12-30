@@ -788,6 +788,14 @@ mod tests {
         assert_eq!(checked.bytes, b"new server");
     }
 
+    /// Stable output fixture in this test executable itself. The child
+    /// invokes only this test, so it cannot recursively launch the parent.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_exec_child_fixture() {
+        println!("aqua sealed executable fixture: ok");
+    }
+
     /// Linux: the checked bytes run from a memfd sealed against any change
     /// (no file, no /proc), and a change to it is refused.
     #[cfg(target_os = "linux")]
@@ -796,16 +804,26 @@ mod tests {
         use std::io::Write;
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
-        let bytes = std::fs::read("/bin/echo").unwrap();
+        // Do not depend on /bin/echo: modern Ubuntu uses a multicall binary
+        // whose dispatch can depend on the executable path. Run known bytes
+        // from our own test executable, not a mutable OS utility.
+        let executable = std::env::current_exe().unwrap();
+        let bytes = std::fs::read(&executable).unwrap();
         let fd = super::sealed(&bytes).expect("a sealed memfd");
         let mut f = std::fs::File::from(fd.try_clone().unwrap());
         assert!(f.write_all(b"x").is_err(), "sealed against writing");
         assert!(f.set_len(1).is_err(), "and against shrinking");
-        let x = super::Exec::new(std::path::Path::new("echo"), &["ran from the sealed memfd".into()]).unwrap();
+        let x = super::Exec::new(&executable, &[
+            "--exact".into(),
+            "selfupdate::tests::sealed_exec_child_fixture".into(),
+            "--nocapture".into(),
+        ]).unwrap();
         let raw = fd.as_raw_fd();
         // SAFETY: after fork only `run` (a syscall, no allocation) is called.
         let out = unsafe { std::process::Command::new("/bin/false").pre_exec(move || Err(x.run(raw))).output() }.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "ran from the sealed memfd\n");
+        assert!(out.status.success(), "sealed child exited {}: {}", out.status, String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).lines().any(|line| line.contains("aqua sealed executable fixture: ok")),
+            "sealed child did not run expected code: stdout={:?}, stderr={:?}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 
     #[test]
