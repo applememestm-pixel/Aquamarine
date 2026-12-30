@@ -157,7 +157,7 @@ jobs:
           f="docs/releases/$TAG.md"
           [ -f "$f" ] || { echo "no $f - leaving the release text alone"; exit 0; }
           title="Aquamarine ${TAG#v}"
-          if [ "$TAG" = "v2.1.0" ]; then title="$title — хотфикс проверки подписи Android"; fi
+          if [ "$TAG" = "v2.0.0" ]; then title="$title — хотфикс проверки подписи Android"; fi
           kind=(--latest)
           if [ "$PRE" = "true" ]; then title="$title (pre-release)"; kind=(--prerelease --latest=false); fi
           if [ "$ATOMIC_RELEASE" = "true" ]; then
