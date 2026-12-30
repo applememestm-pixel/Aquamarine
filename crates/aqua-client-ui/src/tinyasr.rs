@@ -37,7 +37,7 @@ mod linux {
             let t=e.get("type").and_then(|v|v.as_str()).unwrap_or("");
             if !matches!(t,"ready"|"partial"|"commit"|"replace"|"refining"|"second_pass"|"final"|"error"){continue}
             let text=e.get("text").and_then(|v|v.as_str()).unwrap_or("");if text.len()>256*1024{result=Err("Oversized transcript".into());break}
-            let payload=serde_json::json!({"id":id,"event":{"type":t,"text":text,"language":e.get("language"),"elapsed_ms":e.get("elapsed_ms")}});
+            let payload=serde_json::json!({"id":id,"event":{"type":t,"text":text,"language":e.get("language"),"elapsed_ms":e.get("elapsed_ms"),"incomplete":e.get("incomplete").and_then(|v|v.as_bool()).unwrap_or(false)}});
             if window.emit_to(window.label(),"aqua://tinyasr-event",payload).is_err(){result=Err("Transcript view closed".into());break}
             if t=="final"{saw_final=true;break} if t=="error"{result=Err(text.to_owned());break}
         }

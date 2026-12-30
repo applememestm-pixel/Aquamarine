@@ -49,3 +49,8 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+# RUSTSEC-2024-0429: exact upstream GLib 0.18.5 source with the upstream
+# VariantStrIter mutability fix; GTK3 cannot use glib 0.20 yet.
+[patch.crates-io]
+glib = { path = "../../vendor/glib-0.18.5" }

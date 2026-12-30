@@ -50,6 +50,10 @@ jobs:
     defaults:
       run:
         shell: pwsh
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 

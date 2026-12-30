@@ -107,6 +107,18 @@ jobs:
           python3 tools/check_android.py
           python3 tools/updates_feed_test.py
           bash tools/site-verify-test.sh
+      - uses: taiki-e/install-action@v2
+        if: env.ATOMIC_RELEASE == 'true'
+        with:
+          tool: cargo-audit
+      - name: v2.0.0 dependency security gate
+        if: env.ATOMIC_RELEASE == 'true'
+        run: |
+          cargo audit
+          python3 tools/verify_glib_backport.py
+          cargo audit --file crates/aqua-client-ui/Cargo.lock --ignore RUSTSEC-2024-0429
+          cargo audit --file crates/aqua-server-app/Cargo.lock --ignore RUSTSEC-2024-0429
+          npm --prefix crates/aqua-client-ui/ui audit --omit=dev --audit-level=high
       - name: v2.0.0 core and relay release gate
         if: env.ATOMIC_RELEASE == 'true'
         run: cargo test --locked --workspace
@@ -187,6 +199,10 @@ jobs:
             name: linux-x64
             rust-target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 
@@ -218,10 +234,10 @@ jobs:
           npm ci
           npm run build
 
-      - name: v2.0.0 native account isolation gate
+      - name: v2.0.0 native application regression gate
         if: env.ATOMIC_RELEASE == 'true' && runner.os == 'Linux'
         working-directory: crates/aqua-client-ui
-        run: cargo test --locked --release --target ${{ matrix.rust-target }} --lib accounts::tests
+        run: cargo test --locked --release --target ${{ matrix.rust-target }} --lib
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version '^2' --locked
@@ -550,6 +566,10 @@ jobs:
     name: mobile (android)
     needs: notes
     runs-on: ubuntu-22.04
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 
@@ -726,6 +746,10 @@ jobs:
     needs: notes
     runs-on: macos-latest
     continue-on-error: true
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 

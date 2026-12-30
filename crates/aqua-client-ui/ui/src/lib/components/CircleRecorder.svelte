@@ -100,10 +100,11 @@
           showToast(tr("No local transcript available. Check the on-device model in Settings."));
         }
       }
-    } catch {
+    } catch (error) {
       if (owns()) {
         resetTranscript();
-        showToast(tr("No local transcript available. Check the on-device model in Settings."));
+        const incomplete=tr("Incomplete transcript — not attached. Recognize again.");
+        showToast(error instanceof Error && error.message===incomplete ? incomplete : tr("No local transcript available. Check the on-device model in Settings."));
       }
     } finally { if (owns()) {transcriptBusy = false; transcriptPartial=null;transcriptAbort=null;} }
   }

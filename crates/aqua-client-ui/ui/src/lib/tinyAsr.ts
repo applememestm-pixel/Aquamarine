@@ -2,10 +2,10 @@
 import { IS_ANDROID, IS_DESKTOP } from "./platform";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-export const TINYASR_REV = "39021c5/api10/beam4";
+export const TINYASR_REV = "39021c5/api10/beam4/commits-v1";
 export type SpeechLanguage = "auto"|"ru"|"en"|"uk";
-export type SpeechProgress = { text:string; stage:"partial"|"refining" };
-type Event = {type:string;text:string;language?:string;elapsed_ms?:number};
+export type SpeechProgress = { text:string; stage:"partial"|"refining"|"incomplete" };
+type Event = {type:string;text:string;language?:string;elapsed_ms?:number;incomplete?:boolean};
 type Ack = {kind:"ack";rid:string;ok:boolean;ready?:boolean;accepted?:boolean;error?:string};
 type Bridge = {postMessage:(msg:string)=>void;onmessage:((message:{data:string})=>void)|null};
 type JobEvent = {id:string;event:Event};
@@ -30,9 +30,18 @@ export async function tinyRecognize(pcm:Uint8Array,language:SpeechLanguage,onPro
  if(signal?.aborted)throw new Error("cancelled");
  const id=crypto.randomUUID();let resultResolve!:(v:string)=>void,resultReject!:(e:Error)=>void;
  const result=new Promise<string>((r,j)=>{resultResolve=r;resultReject=j});void result.catch(()=>{});
- let done=false,unlisten:(()=>void)|undefined;
+ let done=false,committed="",unlisten:(()=>void)|undefined;
  const handle=(e:Event)=>{if(done||signal?.aborted||!e||typeof e.text!=="string")return;
-   if(e.type==="final"){done=true;resultResolve(e.text)}else if(e.type==="error"){done=true;resultReject(new Error(e.text))}else if(["partial","commit","replace","second_pass","refining"].includes(e.type))onProgress?.({text:e.text,stage:e.type==="refining"||e.type==="second_pass"?"refining":"partial"});};
+   // Only cumulative committed/replaced words count as stable. A partial is
+   // an uncommitted hypothesis and must never become a saved transcript.
+   if(e.type==="commit"||e.type==="replace")committed=e.text.trim();
+   if(e.type==="final"){
+     done=true;
+     if(e.incomplete===true||(!e.text.trim()&&committed)){
+       if(!onProgress){resultReject(new Error("TinyASR incomplete transcript"));return;}
+       onProgress({text:committed,stage:"incomplete"});resultResolve(committed);
+     }else resultResolve(e.text);
+   }else if(e.type==="error"){done=true;resultReject(new Error(e.text))}else if(["partial","commit","replace","second_pass","refining"].includes(e.type))onProgress?.({text:e.text,stage:e.type==="refining"||e.type==="second_pass"?"refining":"partial"});};
  const cancel=()=>{if(done)return;done=true;resultReject(new Error("cancelled"));if(IS_ANDROID)void ask({op:"cancel",id}).catch(()=>{});else void invoke("tinyasr_cancel",{id}).catch(()=>{});};
  signal?.addEventListener("abort",cancel,{once:true});const timeout=setTimeout(cancel,300000);
  try{

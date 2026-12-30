@@ -126,7 +126,9 @@ export async function transcribeCircleLocal(blob: Blob, stillOwned: () => boolea
   const pcm=await decode16k(await blob.arrayBuffer(),60.5);
   if(!stillOwned()||signal?.aborted)return null;
   const language=sttLanguage??"auto";
-  const text=model==="tinyasr"?await tinyRecognize(pcm,language,p=>{if(stillOwned())onProgress?.(p)},signal):await api.sttTranscribe(pcm,null,"gigaam");
+  let incomplete=false;
+  const text=model==="tinyasr"?await tinyRecognize(pcm,language,p=>{if(stillOwned()){incomplete ||= p.stage==="incomplete";onProgress?.(p)}},signal):await api.sttTranscribe(pcm,null,"gigaam");
+  if(stillOwned()&&!signal?.aborted&&incomplete)throw new Error(tr("Incomplete transcript — not attached. Recognize again."));
   return stillOwned()&&!signal?.aborted ? Array.from(text.trim()).slice(0,4096).join("")||null : null;
 }
 /** On-device decoding. Only the final second-pass text is persisted. */
@@ -143,6 +145,12 @@ export async function transcribe(src:string|Blob,id:string|null,onProgress?:(p:S
   if(!(await ensureModel(model))||!own())return null;
   const pcm=await decode16k(await input(),600);if(!own())return null;
   const language=get(settings).sttLanguage??"auto";
-  const result=(model==="tinyasr"?await tinyRecognize(pcm,language,p=>{if(own())onProgress?.(p)},signal):await api.sttTranscribe(pcm,null,"gigaam")).trim();
-  if(!own())return null;if(key)remember(key,result);return result;
+  let incomplete=false;
+  const result=(model==="tinyasr"?await tinyRecognize(pcm,language,p=>{if(own()){incomplete ||= p.stage==="incomplete";onProgress?.(p)}},signal):await api.sttTranscribe(pcm,null,"gigaam")).trim();
+  if(!own())return null;
+  if(incomplete){
+    if(!onProgress)throw new Error(tr("Incomplete transcript — not saved. Recognize again."));
+    return result; // caller shows an explicit incomplete label; never cache
+  }
+  if(key)remember(key,result);return result;
 }

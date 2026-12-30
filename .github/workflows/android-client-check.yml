@@ -5,6 +5,8 @@ on:
     branches: [main]
     paths:
       - "android/**"
+      - "crates/aqua-client-ui/tauri*.json"
+      - "crates/aqua-client-ui/.taurignore"
       - "crates/aqua-client-ui/src/**"
       - "crates/aqua-client-ui/ui/src/**"
       - ".github/workflows/android-client-check.yml"
@@ -19,6 +21,10 @@ jobs:
   apk:
     runs-on: ubuntu-22.04
     timeout-minutes: 40
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4

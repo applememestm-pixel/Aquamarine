@@ -643,3 +643,23 @@ pub mod linux_webview {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod glib_backport_tests {
+    use gtk::glib::Variant;
+
+    #[test]
+    fn variant_string_iter_handles_all_affected_operations() {
+        let v = Variant::array_from_iter::<String>(
+            ["zero", "one", "two", "three", "four", "five"]
+                .into_iter().map(Variant::from),
+        );
+        let mut it = v.array_iter_str().unwrap();
+        assert_eq!(it.next(), Some("zero"));
+        assert_eq!(it.nth(1), Some("two"));
+        assert_eq!(it.next_back(), Some("five"));
+        assert_eq!(it.nth_back(1), Some("three"));
+        assert_eq!(it.next(), None);
+        assert_eq!(v.array_iter_str().unwrap().last(), Some("five"));
+    }
+}

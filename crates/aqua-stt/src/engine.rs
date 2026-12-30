@@ -49,13 +49,19 @@ impl Recognizer {
                 .map_err(err("session"))?
                 .with_intra_threads(threads.max(1))
                 .map_err(err("session"))?;
-            // Keep the basic graph rewrites for the quantized CTC model.
-            // CPU-specific fusions changed its transcript on CI's Xeon.
-            // Use ONNX Runtime's overflow-safe integer kernels where needed.
-            let mut builder = if cfg!(target_arch = "x86_64") && name == "stt-model.onnx" {
+            // The pinned int8 model must produce the same transcript across
+            // x86 CPUs. In CI the quantized path with basic graph rewrites
+            // and x64quantprecision alone returned a different transcript
+            // (Xeon with AVX512/VNNI/AMX; same verified assets passed on AVX2).
+            // Use the original ONNX operators for both the preprocessor and
+            // model, and prevent hardware-specific prepacking. Keep ORT's
+            // overflow-safe x64 quantized option. The CI reference stays exact.
+            let mut builder = if cfg!(target_arch = "x86_64") {
                 builder
-                    .with_optimization_level(GraphOptimizationLevel::Level1)
+                    .with_optimization_level(GraphOptimizationLevel::Disable)
                     .map_err(err("model graph"))?
+                    .with_config_entry("session.disable_prepacking", "1")
+                    .map_err(err("model prepacking"))?
                     .with_config_entry("session.x64quantprecision", "1")
                     .map_err(err("model precision"))?
             } else {

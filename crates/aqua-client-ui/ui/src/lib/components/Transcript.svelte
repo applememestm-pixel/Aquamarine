@@ -16,6 +16,7 @@
   let busy = $state(false);
   let partial = $state<string|null>(null);
   let refining = $state(false);
+  let incomplete = $state(false);
   let controller:AbortController|null=null;
   function cancel(){controller?.abort();controller=null;busy=false;partial=null;refining=false;}
   onDestroy(cancel);
@@ -24,14 +25,14 @@
   $effect(() => {
     void $settings.sttModel; void $settings.sttLanguage;
     cancel();
-    text = shared ?? cachedTranscript(id);
+    text = shared ?? cachedTranscript(id); incomplete = false;
     open = false;
   });
 
   async function server() {
     if (!src || shared || busy || !(await consentToProcessing())) return;
     if (!src || shared || busy) return;
-    const run=new AbortController();controller=run;busy=true;
+    const run=new AbortController();controller=run;busy=true;incomplete=false;
     try {
       const response = await fetch(src,{signal:run.signal});
       if (!response.ok) throw new Error(String(response.status));
@@ -46,9 +47,9 @@
     if(busy){cancel();return;}
     if(!force&&text!=null){open=!open;return;}
     if(!src)return;
-    const run=new AbortController();controller=run;busy=true;partial=null;refining=false;open=true;if(force)text=null;
+    const run=new AbortController();controller=run;busy=true;incomplete=false;partial=null;refining=false;open=true;if(force)text=null;
     try{
-      const r=await transcribe(src,id,p=>{if(controller===run&&!run.signal.aborted){partial=p.text;refining=p.stage==="refining";open=true}},run.signal,force);
+      const r=await transcribe(src,id,p=>{if(controller===run&&!run.signal.aborted){partial=p.text;refining=p.stage==="refining";incomplete=p.stage==="incomplete";open=true}},run.signal,force);
       if(controller===run&&!run.signal.aborted&&r!=null){text=r;open=true;}
     }catch(e){if(controller===run&&!run.signal.aborted)showToast(tr("Couldn't turn it into text: {e}",{e:String((e as Error)?.message??e)}),4000);}
     finally{if(controller===run){controller=null;busy=false;partial=null;refining=false;}}
@@ -75,7 +76,7 @@
   {#if open && busy && partial!=null}
     <div class="tr-text provisional" aria-live="polite"><small>{refining?$t("Refining transcript…"):$t("Preliminary transcript…")}</small>{partial}</div>
   {:else if open && text!=null}
-    <div class="tr-text" class:empty={!text}>{text || $t("No speech recognized.")}</div>
+    <div class="tr-text" class:empty={!text} class:incomplete>{#if incomplete}<small>{$t("Incomplete transcript — not saved. Recognize again.")}</small>{/if}{text || $t("No speech recognized.")}</div>
     {#if src}<button class="tr-btn retry" onclick={()=>void go(true)}>{$t("Recognize again")}</button>{/if}
   {/if}
   {#if busy}<button class="tr-btn" onclick={cancel}>{$t("Cancel")}</button>{/if}
@@ -119,4 +120,5 @@
   .rail .tr-text,.rail .tr-server { grid-column:1/-1; margin-top:6px; }
   .rail .tr-server { justify-self:var(--circle-text-align,start); }
 
+  .tr-text.incomplete small { display:block; margin-bottom:4px; font-weight:600; color:var(--fg-muted); }
 </style>

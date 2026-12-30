@@ -101,6 +101,8 @@ export const RU: Record<string, string> = {
   "Install the separate TinyASR local speech provider signed by Aquamarine.": "Установите отдельный локальный распознаватель TinyASR, подписанный Aquamarine.",
   "Local speech provider installed": "Локальный распознаватель установлен",
   "Local speech provider not installed": "Локальный распознаватель не установлен",
+  "Incomplete transcript — not saved. Recognize again.": "Неполная расшифровка — не сохранена. Распознайте повторно.",
+  "Incomplete transcript — not attached. Recognize again.": "Неполная расшифровка — не прикреплена. Распознайте повторно.",
   "TinyASR shows preliminary text during recognition, and then corrects it locally. No speech is sent to a server.": "TinyASR сразу показывает черновик текста, затем уточняет его на устройстве. Голос не отправляется на сервер.",
   "Preliminary transcript…": "Предварительный текст…",
   "Refining transcript…": "Уточнение текста…",
