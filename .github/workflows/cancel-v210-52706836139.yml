@@ -9,7 +9,7 @@ permissions:
 jobs:
   stop-exact-run:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 7
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -19,8 +19,14 @@ jobs:
           repo="$GITHUB_REPOSITORY"
           [ "$repo" = 'applememestm-pixel/Aquamarine' ]
           run=52706836139
-          row=$(gh api "repos/$repo/actions/runs/$run")
-          jq -e '.id == 52706836139 and .name == "release" and .head_sha == "4218ae91af222652adcb4a87e6c3e1cabfdf024b" and .head_branch == "v2.1.0"' <<< "$row" >/dev/null
-          if [ "$(jq -r '.status' <<< "$row")" = completed ]; then echo 'Run already completed; nothing changed.'; exit 0; fi
-          gh api --method POST "repos/$repo/actions/runs/$run/cancel"
-          echo 'Requested cancellation of the exact superseded release run.'
+          # The previous default-branch retry workflow may revive a cancelled job.
+          for i in $(seq 1 22); do
+            row=$(gh api "repos/$repo/actions/runs/$run")
+            jq -e '.id == 52706836139 and .name == "release" and .head_sha == "4218ae91af222652adcb4a87e6c3e1cabfdf024b" and .head_branch == "v2.1.0"' <<< "$row" >/dev/null
+            status=$(jq -r .status <<< "$row")
+            attempt=$(jq -r .run_attempt <<< "$row")
+            echo "Exact superseded run status=$status attempt=$attempt"
+            if [ "$status" != completed ]; then gh api --method POST "repos/$repo/actions/runs/$run/cancel" || true;
+            elif [ "$attempt" -ge 3 ]; then exit 0; fi
+            sleep 15
+          done
