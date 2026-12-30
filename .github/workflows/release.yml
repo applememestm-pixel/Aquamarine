@@ -518,9 +518,37 @@ jobs:
           expected_signer=9eab8a9ff8c9a78f3cc585ca456500f7fa4deea3479791405c4bd6d2b001a9a1
           cert_report=$("$bt/apksigner" verify --verbose --print-certs dist/AquamarineServer.apk)
           printf '%s\n' "$cert_report"
-          signer=$(printf '%s\n' "$cert_report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          if [ "$signer" != "$expected_signer" ] || ! grep -qx 'Number of signers: 1' <<< "$cert_report" || ! grep -q '^Verified using v2 scheme .*: true$' <<< "$cert_report" || ! grep -q '^Verified using v3 scheme .*: true$' <<< "$cert_report"; then
-            echo "::error::APK signer differs from the published Android release key"
+          # Build-tools apksigner may label the sole signer by index or by
+          # the verified v3.0 scheme. Require exactly one canonical cert and
+          # exactly one successful v2/v3 verification and signer-count line.
+          if ! signer=$(LC_ALL=C awk -v expected="$expected_signer" '
+            /Number of signers:/ {
+              count++
+              if ($0 != "Number of signers: 1") bad = 1
+            }
+            /Verified using v2 scheme / {
+              v2++
+              if ($0 != "Verified using v2 scheme (APK Signature Scheme v2): true") bad = 1
+            }
+            /Verified using v3 scheme / {
+              v3++
+              if ($0 != "Verified using v3 scheme (APK Signature Scheme v3): true") bad = 1
+            }
+            /certificate SHA-256 digest/ {
+              certs++
+              if ($0 ~ /^Signer #1 certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^Signer #1 certificate SHA-256 digest: /, "")
+              else if ($0 ~ /^V3[.]0 Signer: certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^V3[.]0 Signer: certificate SHA-256 digest: /, "")
+              else { bad = 1; next }
+              digest = tolower($0)
+              if (length(digest) != 64 || digest != expected) bad = 1
+            }
+            END {
+              if (bad || count != 1 || v2 != 1 || v3 != 1 || certs != 1) exit 1
+              print digest
+            }' <<< "$cert_report"); then
+            echo "::error::APK signer or signature verification differs from the published Android release key"
             exit 1
           fi
           "$bt/zipalign" -c -P 16 4 dist/AquamarineServer.apk
@@ -694,9 +722,37 @@ jobs:
           expected_signer=9eab8a9ff8c9a78f3cc585ca456500f7fa4deea3479791405c4bd6d2b001a9a1
           cert_report=$("$bt/apksigner" verify --verbose --print-certs dist/Aquamarine.apk)
           printf '%s\n' "$cert_report"
-          signer=$(printf '%s\n' "$cert_report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          if [ "$signer" != "$expected_signer" ] || ! grep -qx 'Number of signers: 1' <<< "$cert_report" || ! grep -q '^Verified using v2 scheme .*: true$' <<< "$cert_report" || ! grep -q '^Verified using v3 scheme .*: true$' <<< "$cert_report"; then
-            echo "::error::APK signer differs from the published Android release key"
+          # Build-tools apksigner may label the sole signer by index or by
+          # the verified v3.0 scheme. Require exactly one canonical cert and
+          # exactly one successful v2/v3 verification and signer-count line.
+          if ! signer=$(LC_ALL=C awk -v expected="$expected_signer" '
+            /Number of signers:/ {
+              count++
+              if ($0 != "Number of signers: 1") bad = 1
+            }
+            /Verified using v2 scheme / {
+              v2++
+              if ($0 != "Verified using v2 scheme (APK Signature Scheme v2): true") bad = 1
+            }
+            /Verified using v3 scheme / {
+              v3++
+              if ($0 != "Verified using v3 scheme (APK Signature Scheme v3): true") bad = 1
+            }
+            /certificate SHA-256 digest/ {
+              certs++
+              if ($0 ~ /^Signer #1 certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^Signer #1 certificate SHA-256 digest: /, "")
+              else if ($0 ~ /^V3[.]0 Signer: certificate SHA-256 digest: [[:xdigit:]]+$/)
+                sub(/^V3[.]0 Signer: certificate SHA-256 digest: /, "")
+              else { bad = 1; next }
+              digest = tolower($0)
+              if (length(digest) != 64 || digest != expected) bad = 1
+            }
+            END {
+              if (bad || count != 1 || v2 != 1 || v3 != 1 || certs != 1) exit 1
+              print digest
+            }' <<< "$cert_report"); then
+            echo "::error::APK signer or signature verification differs from the published Android release key"
             exit 1
           fi
           "$bt/zipalign" -c -P 16 4 dist/Aquamarine.apk
