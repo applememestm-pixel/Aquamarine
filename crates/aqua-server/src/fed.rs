@@ -220,7 +220,31 @@ pub const ADMIT_TTL_SECS: u64 = 7 * 24 * 3600;
 /// Most relays waiting for admission.
 const MAX_PENDING_NODES: usize = 64;
 
+// Only unit tests can override the seconds clock, and only on their own
+// thread. Production always reads SystemTime; concurrent tests never share
+// a synthetic time. HMAC/signature timestamps continue to use now_ms().
+#[cfg(test)]
+std::thread_local! {
+    static TEST_NOW_SECS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_test_now_secs<T>(now: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<u64>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_NOW_SECS.with(|clock| clock.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_NOW_SECS.with(|clock| clock.replace(Some(now))));
+    f()
+}
+
 fn now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW_SECS.with(|clock| clock.get()) {
+        return now;
+    }
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -2962,23 +2986,31 @@ mod cursor_tests {
 
     #[test]
     fn legacy_window_expires_by_itself() {
-        let a = fed("http://a");
-        let b = with_pins(&fed("http://b"), vec![pin_of(&a, "http://a")], vec!["http://a".into()]);
-        assert!(b.enforced());
-        let mut c = b.cfg.clone();
-        c.legacy_until = super::now_secs() + 1;
-        let open = super::Fed::new(c).unwrap();
-        assert!(!open.enforced(), "the admin's window");
-        let mut s = axum::http::HeaderMap::new();
-        s.insert("x-aqua-fed", a.header("GET", "/v1/fed/users?since=0", b"").parse().unwrap());
-        assert!(open.verify(&s, "GET", "/v1/fed/users?since=0", b""));
-        assert_eq!(open.cfg.auth_mode, "enforced", "still on record");
-        std::thread::sleep(std::time::Duration::from_millis(2100));
-        assert!(open.enforced(), "closed by itself, with no restart");
-        let mut s = axum::http::HeaderMap::new();
-        s.insert("x-aqua-fed", a.header("GET", "/v1/fed/users?since=0", b"").parse().unwrap());
-        assert!(!open.verify(&s, "GET", "/v1/fed/users?since=0", b""));
-        assert_eq!(super::Fed::new(open.cfg.clone()).unwrap().cfg.legacy_until, 0, "and cleared from the config");
+        // A one-second real window can expire between now_secs() and
+        // Fed::new(), especially when the test runner is contended. Drive
+        // the actual policy through the exact boundary instead of sleeping.
+        let start = super::now_secs();
+        super::with_test_now_secs(start, || {
+            let a = fed("http://a");
+            let b = with_pins(&fed("http://b"), vec![pin_of(&a, "http://a")], vec!["http://a".into()]);
+            assert!(b.enforced());
+            let mut c = b.cfg.clone();
+            let deadline = start + 1;
+            c.legacy_until = deadline;
+            let open = super::Fed::new(c).unwrap();
+            assert!(!open.enforced(), "the admin's window");
+            let mut s = axum::http::HeaderMap::new();
+            s.insert("x-aqua-fed", a.header("GET", "/v1/fed/users?since=0", b"").parse().unwrap());
+            assert!(open.verify(&s, "GET", "/v1/fed/users?since=0", b""));
+            assert_eq!(open.cfg.auth_mode, "enforced", "still on record");
+            super::with_test_now_secs(deadline, || {
+                assert!(open.enforced(), "closed at the deadline, with no restart");
+                let mut s = axum::http::HeaderMap::new();
+                s.insert("x-aqua-fed", a.header("GET", "/v1/fed/users?since=0", b"").parse().unwrap());
+                assert!(!open.verify(&s, "GET", "/v1/fed/users?since=0", b""));
+                assert_eq!(super::Fed::new(open.cfg.clone()).unwrap().cfg.legacy_until, 0, "and cleared from the config");
+            });
+        });
     }
 
     /// A solo relay pinned for the name registry reads names only.
