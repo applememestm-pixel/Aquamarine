@@ -1829,6 +1829,47 @@ pub fn has_motion_clip(app: AppHandle, path: String) -> bool {
     read_picked_bytes(&app, &path).map(|b| motion_photo_clip(&b).is_some()).unwrap_or(false)
 }
 
+/// Bind an async edited-media send to its originating account, transport and
+/// lock generation. The epoch changes even when the user switches away and back.
+#[derive(Clone)]
+pub(crate) struct EditedMediaScope {
+    username: Option<String>,
+    directory: PathBuf,
+    epoch: u64,
+    lock_epoch: u64,
+    transport: Option<Arc<Transport>>,
+}
+impl EditedMediaScope {
+    fn acquire(s: &AppState) -> Result<Self, String> {
+        if !s.registered || s.media_download_suspended || crate::applock::is_locked() {
+            return Err("edited video account unavailable".into());
+        }
+        Ok(Self {
+            username: s.username.clone(), directory: s.data_dir.clone(),
+            epoch: s.media_download_epoch, lock_epoch: crate::applock::call_generation(),
+            transport: s.transport.clone(),
+        })
+    }
+    fn validate(&self, s: &AppState) -> Result<(), String> {
+        let same_transport = match (&s.transport, &self.transport) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !s.registered || s.media_download_suspended || crate::applock::is_locked()
+            || s.username != self.username || s.data_dir != self.directory
+            || s.media_download_epoch != self.epoch
+            || crate::applock::call_generation() != self.lock_epoch || !same_transport {
+            return Err("edited video account changed".into());
+        }
+        Ok(())
+    }
+}
+pub(crate) fn validate_edited_scope(scope: Option<&EditedMediaScope>, s: &AppState) -> Result<(), String> {
+    if let Some(scope) = scope { scope.validate(s)?; }
+    Ok(())
+}
+
 /// Export the selected part of a local video, then send it through the
 /// regular encrypted attachment pipeline. Keep the result for the sender's preview.
 #[tauri::command]
@@ -1850,7 +1891,8 @@ pub async fn send_edited_video(
         return Err("invalid video edit".into());
     }
 
-    let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
+    let scope = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); EditedMediaScope::acquire(&s)? };
+    let data_dir = scope.directory.clone();
     let source = materialize_picked(&app, &data_dir, &file_path)?;
     let source_path = PathBuf::from(&source);
     if !mime_from_extension(&source_path).is_some_and(|mime| mime.starts_with("video/")) {
@@ -1895,7 +1937,10 @@ pub async fn send_edited_video(
     }
 
     let category = mute.then(|| "gif".to_owned());
-    let result = attach_file_fwd(state, app, peer_id, destination, category, Some("video/mp4".into()), None, caption, None).await;
+    // Abort before handing the exported bytes to a different account.
+    { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); scope.validate(&s)?; }
+    let result = attach_file_fwd_with_progress(state, app, peer_id, destination, category, Some("video/mp4".into()),
+        None, caption, None, None, None, Arc::new(std::sync::atomic::AtomicBool::new(false)), Some(&scope)).await;
     if result.is_ok() { let _ = dir.keep(); }
     result
 }
@@ -2353,7 +2398,7 @@ pub async fn finish_circle_video_upload(
     circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.clone(), cancelled.clone());
     let result = attach_file_fwd_with_progress(
         state.clone(), app, peer_id, path.to_string_lossy().into_owned(), Some("circle".into()), Some(mime),
-        None, None, None, transcript, Some(id.clone()), cancelled,
+        None, None, None, transcript, Some(id.clone()), cancelled, None,
     ).await;
     circle_upload_cancellations().lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
     if result.is_ok() { let _ = cancel_circle_video_upload(state, id).await; }
@@ -2600,7 +2645,7 @@ async fn attach_file_fwd(
     caption: Option<String>,
     view_seconds: Option<u8>,
 ) -> Result<AttachResult, String> {
-    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None, None, Arc::new(std::sync::atomic::AtomicBool::new(false))).await
+    attach_file_fwd_with_progress(state, app, peer_id, file_path, category, mime_override, fwd, caption, view_seconds, None, None, Arc::new(std::sync::atomic::AtomicBool::new(false)), None).await
 }
 
 async fn attach_file_fwd_with_progress(
@@ -2616,11 +2661,13 @@ async fn attach_file_fwd_with_progress(
     transcript: Option<String>,
     progress_id: Option<String>,
     cancelled: Arc<std::sync::atomic::AtomicBool>,
+    edited_scope: Option<&EditedMediaScope>,
 ) -> Result<AttachResult, String> {
     // A bot's chat is unencrypted text only: a file goes end-to-end
     // encrypted, and a bot has no keys — it failed with "fetch_bundle: 404".
     {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
         let bot = !peer_id.starts_with("grp_") && !peer_id.starts_with("dm~") && !peer_id.starts_with("__")
             && s.chats.get(&peer_id).is_some_and(|c| c.summary.live && !c.summary.has_lock);
         if bot {
@@ -2631,7 +2678,7 @@ async fn attach_file_fwd_with_progress(
     let caption = caption.map(|c| c.trim().chars().take(4096).collect::<String>()).filter(|c| !c.is_empty());
     // 1. Read the file from disk (phone picks arrive as content:// URIs).
     let file_path = if is_uri_pick(&file_path) {
-        let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
+        let data_dir = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; s.data_dir.clone() };
         materialize_picked(&app, &data_dir, &file_path)?
     } else {
         file_path
@@ -2652,6 +2699,7 @@ async fn attach_file_fwd_with_progress(
     if size > resumable_threshold || category.as_deref() == Some("circle") {
         let (transport, data_dir) = {
             let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
             (s.transport.clone(), s.data_dir.clone())
         };
         if let Some(transport) = transport {
@@ -2676,7 +2724,9 @@ async fn attach_file_fwd_with_progress(
     }
     if let Some((transport, data_dir)) = resumable {
         let _upload = crate::large_files::UPLOAD.lock().await;
-        let pending = crate::large_files::prepare(&app, path.clone(), filename, mime, category).await?;
+        { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; }
+        let pending = crate::large_files::prepare(&app, path.clone(), filename, mime, category, edited_scope.cloned()).await?;
+        { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; }
         let mut envelope = pending.envelope.clone();
         if envelope.category.as_deref() == Some("sticker") { envelope.pack = sticker_pack_ref(&path); }
         envelope.caption = caption;
@@ -2690,6 +2740,7 @@ async fn attach_file_fwd_with_progress(
             }
             !cancelled.load(std::sync::atomic::Ordering::Acquire)
         }).await?;
+        { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; }
         let saved_path = if peer_id == crate::state::SAVED_MESSAGES_ID {
             let dir = data_dir.join("saved-media").join(&envelope.cid);
             let dest = dir.join(sanitize_name(&envelope.filename));
@@ -2699,8 +2750,8 @@ async fn attach_file_fwd_with_progress(
                 Some(dest.to_string_lossy().into_owned())
             } else { Some(file_path.clone()) }
         } else { None };
-        let result = publish_file_offer(&state, &app, peer_id, file_path, envelope, fwd, saved_path).await;
-        if result.is_ok() { pending.finish(&state); }
+        let result = publish_file_offer(&state, &app, peer_id, file_path, envelope, fwd, saved_path, edited_scope).await;
+        if result.is_ok() { pending.finish(&state, edited_scope); }
         return result;
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("read {file_path}: {e}"))?;
@@ -2720,7 +2771,7 @@ async fn attach_file_fwd_with_progress(
         // from an arbitrary folder (e.g. Music) would otherwise be
         // outside scope.
         let saved_path = {
-            let data_dir = { state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).data_dir.clone() };
+            let data_dir = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; s.data_dir.clone() };
             let media_dir = data_dir.join("saved-media");
             if crate::media::path_is_within(&media_dir, &path) {
                 file_path.clone()
@@ -2771,6 +2822,7 @@ async fn attach_file_fwd_with_progress(
         let message_id = msg.id.clone();
         {
             let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
             let preview = crate::state::one_line_preview(&msg.kind);
             push_own_message(&mut s, &peer_id, msg, &preview);
         }
@@ -2791,7 +2843,7 @@ async fn attach_file_fwd_with_progress(
     // Played while downloading, an MP4 needs its index first ("faststart");
     // phone videos keep it at the end. Moved without re-encoding, if ffmpeg
     // is there; else the file goes as it is.
-    let bytes = if streamed && matches!(mime.as_deref(), Some("video/mp4") | Some("video/quicktime")) {
+    let bytes = if edited_scope.is_none() && streamed && matches!(mime.as_deref(), Some("video/mp4") | Some("video/quicktime")) {
         faststart(&state, &path).await.unwrap_or(bytes)
     } else {
         bytes
@@ -2818,6 +2870,7 @@ async fn attach_file_fwd_with_progress(
     //    back (mesh.rs). Before, a file couldn't be sent without a relay.
     let transport = {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
         s.transport.clone()
     };
     let nearby = ciphertext.len() <= crate::mesh::BLOB_MAX && nearby_enabled;
@@ -2830,6 +2883,7 @@ async fn attach_file_fwd_with_progress(
         Some(_) => Err("the relay is away".to_string()),
         None => Err("not connected".to_string()),
     };
+    { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; }
     if let Err(e) = up {
         // Saved Messages without the relay: kept here only, as before.
         if let Some((p, c)) = saved_local.take() {
@@ -2841,7 +2895,7 @@ async fn attach_file_fwd_with_progress(
         }
     }
 
-    publish_file_offer(&state, &app, peer_id, file_path, envelope, fwd, saved_local.map(|(path, _)| path)).await
+    publish_file_offer(&state, &app, peer_id, file_path, envelope, fwd, saved_local.map(|(path, _)| path), edited_scope).await
 }
 
 async fn publish_file_offer(
@@ -2852,8 +2906,13 @@ async fn publish_file_offer(
     envelope: FileEnvelope,
     fwd: Option<String>,
     saved_path: Option<String>,
+    edited_scope: Option<&EditedMediaScope>,
 ) -> Result<AttachResult, String> {
-    if envelope.category.as_deref() == Some("circle") && state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).media_download_suspended { return Err("circle account changed".into()); }
+    {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
+        if envelope.category.as_deref() == Some("circle") && s.media_download_suspended { return Err("circle account changed".into()); }
+    }
     let cid = envelope.cid.clone();
     let size = envelope.size;
     let source = (envelope.category.as_deref() != Some("once")).then_some(file_path);
@@ -2873,6 +2932,7 @@ async fn publish_file_offer(
         let message_id = msg.id.clone();
         {
             let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
             push_own_message(&mut s, &peer_id, msg, &offer_text);
         }
         let _ = app.emit("aqua://chats_updated", ());
@@ -2889,6 +2949,7 @@ async fn publish_file_offer(
         let r = group_send(app.clone(), state.clone(), peer_id.clone(), offer_text.clone(), None, None).await?;
         {
             let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
             if let Some(book) = s.chats.get_mut(&peer_id) {
                 if let Some(m) = book.messages.iter_mut().find(|m| m.id == r.id) {
                     if let MessageKind::File { saved_at, .. } = &mut m.kind {
@@ -2901,8 +2962,7 @@ async fn publish_file_offer(
         return Ok(AttachResult { message_id: r.id, cid, size });
     }
 
-    let is_live = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-        .chats.get(&peer_id).map(|c| c.summary.live).unwrap_or(false);
+    let is_live = { let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner); validate_edited_scope(edited_scope, &s)?; s.chats.get(&peer_id).map(|c| c.summary.live).unwrap_or(false) };
     if !is_live {
         return Err("no live session with peer".into());
     }
@@ -2918,6 +2978,7 @@ async fn publish_file_offer(
     let message_id = msg.id.clone();
     {
         let mut s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        validate_edited_scope(edited_scope, &s)?;
         push_own_message(&mut s, &peer_id, msg, &offer_text);
     }
     let _ = app.emit("aqua://chats_updated", ());
@@ -6995,5 +7056,30 @@ mod chat_order_regressions {
         s.chats.get_mut("arrived").unwrap().messages[0].meta=Some(crate::state::MsgMeta { deleted:true,..Default::default() });
         let ids:Vec<_>=chat_summaries(&s).into_iter().map(|c|c.id).collect();
         assert_eq!(ids,["tie","grp_test","old","arrived","empty","legacy"]);
+    }
+}
+
+#[cfg(test)]
+mod edited_media_scope_tests {
+    use super::*;
+    #[test]
+    fn same_account_allowed_switched_or_logged_out_account_denied() {
+        let root = tempfile::tempdir().unwrap();
+        let state = AppState::boot(root.path().to_path_buf()).unwrap();
+        let mut s = state.lock().unwrap();
+        s.registered = true;
+        s.username = Some("fixture_a".into());
+        let scope = EditedMediaScope::acquire(&s).unwrap();
+        assert!(scope.validate(&s).is_ok());
+        s.media_download_suspended = true;
+        assert!(scope.validate(&s).is_err());
+        s.media_download_suspended = false;
+        s.log_out();
+        assert!(scope.validate(&s).is_err());
+        s.registered = true;
+        s.username = Some("fixture_b".into());
+        assert!(scope.validate(&s).is_err());
+        s.username = Some("fixture_a".into());
+        assert!(scope.validate(&s).is_err(), "even same account after relogin has a stale epoch");
     }
 }

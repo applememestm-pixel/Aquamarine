@@ -52,7 +52,12 @@
       opener?.focus();
     } else onClose();
   }
-  $effect(() => onBack(() => { void dismiss(); }));
+  $effect(() => {
+    // backOnce consumes its registration. Each full-screen/card transition
+    // must own a fresh entry, otherwise the next Back closes Settings instead.
+    const expanded = full;
+    return onBack(() => { if (full === expanded) void dismiss(); });
+  });
   function key(e: KeyboardEvent) {
     if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); void dismiss(); }
   }

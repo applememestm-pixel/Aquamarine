@@ -36,10 +36,11 @@ impl Pending {
             .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn finish(self, state: &Mutex<AppState>) {
+    pub(crate) fn finish(self, state: &Mutex<AppState>, scope: Option<&crate::commands::EditedMediaScope>) {
         let s = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if crate::commands::validate_edited_scope(scope, &s).is_err() { return; }
         let _ = s.vault.delete_record(&self.record);
         let _ = fs::remove_file(&self.path);
     }
@@ -51,6 +52,7 @@ pub(crate) async fn prepare(
     filename: String,
     mime: Option<String>,
     category: Option<String>,
+    scope: Option<crate::commands::EditedMediaScope>,
 ) -> Result<Pending, String> {
     use tauri::Manager;
     let app = app.clone();
@@ -77,6 +79,7 @@ pub(crate) async fn prepare(
             let s = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::commands::validate_edited_scope(scope.as_ref(), &s)?;
             s.data_dir.join("large-upload")
         };
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
@@ -85,6 +88,7 @@ pub(crate) async fn prepare(
             let s = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::commands::validate_edited_scope(scope.as_ref(), &s)?;
             for entry in entries.flatten() {
                 let entry_path = entry.path();
                 if entry_path == path
@@ -107,6 +111,7 @@ pub(crate) async fn prepare(
             let s = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            crate::commands::validate_edited_scope(scope.as_ref(), &s)?;
             if let Ok(Some(value)) = s.vault.get_record(&record) {
                 if let Ok(wire) = std::str::from_utf8(&value) {
                     if let Ok(envelope) = FileEnvelope::from_message_text(wire) {
@@ -138,13 +143,14 @@ pub(crate) async fn prepare(
         {
             return Err("file changed during encryption".into());
         }
+        let s = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::commands::validate_edited_scope(scope.as_ref(), &s)?;
         if path.exists() {
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
         fs::rename(&temporary.0, &path).map_err(|e| e.to_string())?;
-        let s = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         s.vault
             .put_record(&record, envelope.to_message_text().as_bytes())
             .map_err(|e| e.to_string())?;
