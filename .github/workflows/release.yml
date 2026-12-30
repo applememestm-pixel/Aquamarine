@@ -99,6 +99,14 @@ jobs:
         with:
           workspaces: . -> target
           shared-key: checks
+      - name: v2.0.0 release contract checks
+        if: env.ATOMIC_RELEASE == 'true'
+        run: |
+          python3 tools/check-invokes.py
+          python3 tools/settings_index.py --check
+          python3 tools/check_android.py
+          python3 tools/updates_feed_test.py
+          bash tools/site-verify-test.sh
       - name: v2.0.0 core and relay release gate
         if: env.ATOMIC_RELEASE == 'true'
         run: cargo test --locked --workspace
@@ -209,6 +217,11 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: v2.0.0 native account isolation gate
+        if: env.ATOMIC_RELEASE == 'true' && runner.os == 'Linux'
+        working-directory: crates/aqua-client-ui
+        run: cargo test --locked --release --target ${{ matrix.rust-target }} --lib accounts::tests
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version '^2' --locked
