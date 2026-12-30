@@ -1,0 +1,26 @@
+name: Stop superseded Aquamarine 2.1.0 build
+on:
+  push:
+    branches: [codex/stop-v2.1.0-run-52706836139]
+    paths: [.github/workflows/cancel-v210-52706836139.yml]
+permissions:
+  actions: write
+  contents: read
+jobs:
+  stop-exact-run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify and cancel only the superseded release build
+        run: |
+          set -euo pipefail
+          repo="$GITHUB_REPOSITORY"
+          [ "$repo" = 'applememestm-pixel/Aquamarine' ]
+          run=52706836139
+          row=$(gh api "repos/$repo/actions/runs/$run")
+          jq -e '.id == 52706836139 and .name == "release" and .head_sha == "4218ae91af222652adcb4a87e6c3e1cabfdf024b" and .head_branch == "v2.1.0"' <<< "$row" >/dev/null
+          if [ "$(jq -r '.status' <<< "$row")" = completed ]; then echo 'Run already completed; nothing changed.'; exit 0; fi
+          gh api --method POST "repos/$repo/actions/runs/$run/cancel"
+          echo 'Requested cancellation of the exact superseded release run.'
