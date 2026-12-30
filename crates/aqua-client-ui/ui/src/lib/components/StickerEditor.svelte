@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { animatedSticker } from "../animatedSticker";
   import Select from "./Select.svelte";
   import ColorInput from "./ColorInput.svelte";
   /**
@@ -450,7 +451,10 @@
   }
 
   // ---- save ------------------------------------------------------------------
-  async function save() {
+  async function save(keepAnimation = false) {
+    if (processing) return;
+    const editing = get(stickerEditorState);
+    if (!editing) return;
     const pack = packName.trim();
     if (!pack || !stickerName.trim()) { showToast(tr("Pack and name required")); return; }
     if (!hasImage && !texts.some((x) => x.text.trim())) {
@@ -461,15 +465,22 @@
     }
     processing = true;
     try {
+      let bytes:number[], ext:string;
+      if (keepAnimation) {
+        bytes = Array.from(await animatedSticker(editing.imageBytes));
+        ext = "webp";
+      } else {
       const out = document.createElement("canvas"); out.width = out.height = S;
       compose(out.getContext("2d")!, false);
       let blob: Blob = await new Promise((res, rej) => out.toBlob((b) => (b ? res(b) : rej(new Error("toBlob"))), "image/webp", 0.92));
       // Some WebViews can't encode WebP and hand back PNG.
-      const ext = blob.type === "image/webp" ? "webp" : "png";
+      ext = blob.type === "image/webp" ? "webp" : "png";
       if (blob.size > 512 * 1024 && ext === "webp") {
         blob = await new Promise((res, rej) => out.toBlob((b) => (b ? res(b) : rej(new Error("toBlob"))), "image/webp", 0.8));
       }
-      const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+      bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
+      }
+      if (get(stickerEditorState) !== editing) return;
       await api.saveSticker(pack, `${emojis.join("")}_${stickerName.trim()}.${ext}`, bytes);
       stickerLibraryTick.update((n) => n + 1);
       if ($stickerQueue) {
@@ -652,7 +663,12 @@
           <button class="btn-ghost" onclick={async () => { if (!(await nextInQueue(false))) closeStickerEditor(); }} disabled={processing}>{$t("Skip")}</button>
         {/if}
         <button class="btn-ghost" onclick={closeStickerEditor} disabled={processing}>{$t($stickerQueue ? "Finish" : "Cancel")}</button>
-        <button class="btn-primary" onclick={save} disabled={processing}>{$t(processing ? "Saving…" : "Save sticker")}</button>
+        {#if $stickerEditorState.mime === "image/gif"}
+          <button class="btn-ghost" onclick={() => save(false)} disabled={processing}>{$t("Save edited still")}</button>
+          <button class="btn-primary" onclick={() => save(true)} disabled={processing}>{$t(processing ? "Saving…" : "Save original animation")}</button>
+        {:else}
+          <button class="btn-primary" onclick={() => save(false)} disabled={processing}>{$t(processing ? "Saving…" : "Save sticker")}</button>
+        {/if}
       </div>
     </div>
   </div>

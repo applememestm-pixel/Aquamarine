@@ -1,11 +1,20 @@
 <script lang="ts">
+  import { messagePositionKey } from "../mediaPositions";
   import { streamSrc } from "../media";
+  import { calm } from "../motion";
   import { t, tr, lang } from "../i18n";
   import { api, assetUrl } from "../tauri";
   import { openGallery, type GalleryItem } from "./Lightbox.svelte";
   import { playQueue } from "../player";
   import { showToast } from "./Toast.svelte";
   import type { ChatMessage } from "../types";
+  import { info } from "../stores";
+  import { contacts } from "../contacts";
+  import { groupMap } from "../groups";
+  import { noShare } from "../noShare";
+  import { chatLocks } from "../chatLocks";
+  import { sensitiveBlur, nsfwOf } from "../nsfw";
+  import { regularIndexedMedia, authoredByAccount, indexNeedsImageVerdict, indexedMediaVisible } from "../mediaIndexPolicy";
 
   /** One chat's photos, videos, files, music, voice, GIFs and links — in the
    *  side panel and in a person's profile. Telegram's shared media: tabs
@@ -25,30 +34,54 @@
     time: string;
     at: number | null;
     mine: boolean;
+    author: string;
   }
   let items = $state<Item[]>([]);
   let links = $state<{ url: string; time: string; at: number | null; text: string }[]>([]);
   let loading = $state(false);
   let scannedFor = "";
+  let scanId = 0;
+  let scopeReady = $state(false);
+  const accountKey = () => $info?.registered && $info.username ? JSON.stringify([$info.server_url, $info.username, $info.data_dir]) : "";
+  function scopeAllowed(id: string): boolean {
+    const group = $groupMap[id];
+    return !$noShare.has(id) && !$chatLocks[id] && (!id.startsWith("grp_") || (!!group && !group.settings.protected_content && !group.settings.ttl));
+  }
+  function visible(e: Item): boolean {
+    const needs = indexNeedsImageVerdict(e, e.mine, peerId === "__saved__", !!$contacts[e.author], $sensitiveBlur);
+    return indexedMediaVisible(e.category, scopeReady && scopeAllowed(peerId) && accountKey() !== "" && scannedFor === `${accountKey()}:${peerId}`, needs, !needs ? "clean" : e.saved_at ? $nsfwOf(e.saved_at) : "pending");
+  }
 
   $effect(() => {
     const id = peerId;
-    if (id && id !== scannedFor) { scannedFor = id; void scan(id); }
+    const key = `${accountKey()}:${id}`;
+    const allowed = !!id && !!accountKey() && scopeAllowed(id);
+    if (!allowed) { scannedFor = ""; scanId++; scopeReady = false; loading = false; items = []; links = []; return; }
+    if (key !== scannedFor) { scannedFor = key; void scan(id); }
   });
 
   const URL_RE = /(https?:\/\/[^\s]+)/g;
 
   async function scan(peerId: string) {
+    const run = ++scanId;
+    const owner = accountKey();
+    const username = $info?.username ?? "";
     loading = true;
+    scopeReady = false;
+    items = []; links = [];
     const its: Item[] = [];
     const lnks: typeof links = [];
     try {
+      if (await api.getChatTtl(peerId) !== 0) { loading = false; return; }
+      if (run !== scanId || owner !== accountKey() || !scopeAllowed(peerId)) return;
       const msgs: ChatMessage[] = await api.getMessages(peerId);
+      if (run !== scanId || owner !== accountKey() || !scopeAllowed(peerId)) return;
       for (const m of msgs) {
         if (m.meta?.deleted) continue;
         if (m.kind.type === "file") {
           const c = m.kind.content;
-          its.push({ message_id: m.id, name: c.name, size: c.size, mime: c.mime, category: c.category, saved_at: c.saved_at, time: m.time, at: m.at ?? null, mine: m.from !== peerId });
+          if (!regularIndexedMedia(c.category)) continue;
+          its.push({ message_id: m.id, name: c.name, size: c.size, mime: c.mime, category: c.category, saved_at: c.saved_at, time: m.time, at: m.at ?? null, mine: authoredByAccount(m.from, username), author: peerId.startsWith("grp_") ? m.from : peerId });
         } else if (m.kind.type === "text") {
           const text = m.kind.content.text;
           const found = text.match(URL_RE);
@@ -56,7 +89,9 @@
         }
       }
     } catch (e) { console.warn("shared-media scan", e); }
+    if (run !== scanId || owner !== accountKey() || !scopeAllowed(peerId)) return;
     its.reverse(); lnks.reverse(); // newest first
+    scopeReady = true;
     items = its; links = lnks;
     loading = false;
   }
@@ -69,12 +104,13 @@
   const isVoice = (e: Item) => e.category === "voice" || e.category === "circle";
   const isAudio = (e: Item) => (e.mime ?? "").startsWith("audio/") || /\.(mp3|wav|ogg|flac|m4a|opus|aac)$/.test(low(e));
 
+  let permittedItems = $derived(items.filter(visible));
   const visual = (e: Item) => e.category !== "sticker" && !isVoice(e);
-  let mediaItems = $derived(items.filter((e) => visual(e) && !isGif(e) && (isImage(e) || isVideo(e))));
-  let gifItems = $derived(items.filter((e) => visual(e) && isGif(e)));
-  let voiceItems = $derived(items.filter(isVoice));
-  let musicItems = $derived(items.filter((e) => !isVoice(e) && isAudio(e)));
-  let fileItems = $derived(items.filter((e) => e.category !== "sticker" && !isImage(e) && !isVideo(e) && !isAudio(e) && !isVoice(e)));
+  let mediaItems = $derived(permittedItems.filter((e) => visual(e) && !isGif(e) && (isImage(e) || isVideo(e))));
+  let gifItems = $derived(permittedItems.filter((e) => visual(e) && isGif(e)));
+  let voiceItems = $derived(permittedItems.filter(isVoice));
+  let musicItems = $derived(permittedItems.filter((e) => !isVoice(e) && isAudio(e)));
+  let fileItems = $derived(permittedItems.filter((e) => e.category !== "sticker" && !isImage(e) && !isVideo(e) && !isAudio(e) && !isVoice(e)));
 
   const TABS: [Tab, string][] = [["media", "Media"], ["files", "Files"], ["links", "Links"], ["music", "Music"], ["voice", "Voice"], ["gifs", "GIFs"]];
   const count = (k: Tab) => k === "media" ? mediaItems.length : k === "files" ? fileItems.length : k === "links" ? links.length : k === "music" ? musicItems.length : k === "voice" ? voiceItems.length : gifItems.length;
@@ -97,7 +133,7 @@
     const apply = () => { cols = n; try { localStorage.setItem(COLS_KEY, String(n)); } catch { /* none */ } };
     const d = document as Document & { startViewTransition?: (f: () => void) => unknown };
     // The cells glide to their new places where the WebView can.
-    if (d.startViewTransition && !matchMedia("(prefers-reduced-motion: reduce)").matches) d.startViewTransition(apply); else apply();
+    if (d.startViewTransition && !calm()) d.startViewTransition(apply); else apply();
   }
   const dist = (e: TouchEvent) => Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
   function gridTouchStart(e: TouchEvent) { if (e.touches.length === 2) { pinchFrom = dist(e); pinchScale = 1; } }
@@ -128,21 +164,25 @@
   // ---- opening ----
   let busy = $state("");
   async function ensure(e: Item): Promise<string | null> {
+    const key = accountKey(); const id = peerId;
+    if (!visible(e) || await api.getChatTtl(id).catch(() => -1) !== 0 || key !== accountKey() || id !== peerId || !visible(e)) return null;
     if (e.saved_at) return e.saved_at;
     busy = e.message_id;
     try {
-      const r = await api.downloadFile(peerId, e.message_id);
+      const r = await api.downloadFile(id, e.message_id);
+      if (key !== accountKey() || id !== peerId || !scopeAllowed(id)) return null;
       e.saved_at = r.saved_path;
       items = [...items];
-      return e.saved_at;
+      return visible(e) ? e.saved_at : null;
     } catch (err) { showToast(tr("Could not download: {e}", { e: String(err) })); return null; }
     finally { busy = ""; }
   }
   async function openVisual(list: Item[], e: Item) {
     if (!(await ensure(e))) return;
-    const ready = list.filter((x) => x.saved_at);
-    const gi: GalleryItem[] = ready.map((x) => ({ url: assetUrl(x.saved_at!), kind: isVideo(x) ? "video" : "image", name: x.name, path: x.saved_at, size: x.size, from: x.mine ? tr("You") : title, time: x.time }));
-    openGallery(gi, Math.max(0, ready.indexOf(e)));
+    const ready = list.filter((x) => x.saved_at && visible(x));
+    const gi: GalleryItem[] = ready.map((x) => ({ url: assetUrl(x.saved_at!), kind: isVideo(x) ? "video" : "image", name: x.name, path: x.saved_at, resumeKey:messagePositionKey(peerId,x.message_id), size: x.size, from: x.mine ? tr("You") : title, time: x.time }));
+    const index = ready.indexOf(e);
+    if (index >= 0) openGallery(gi, index);
   }
   async function openFile(e: Item) {
     const p = await ensure(e);
@@ -150,8 +190,8 @@
   }
   async function playList(list: Item[], e: Item) {
     if (!(await ensure(e))) return;
-    const ready = list.filter((x) => x.saved_at);
-    playQueue(ready.map((x) => ({ src: assetUrl(x.saved_at!), title: isVoice(x) ? tr("Voice message") : x.name.replace(/\.[^.]+$/, ""), sub: x.mine ? tr("You") : title })), Math.max(0, ready.indexOf(e)));
+    const ready = list.filter((x) => x.saved_at && visible(x));
+    playQueue(ready.map((x) => ({ src: assetUrl(x.saved_at!), title: isVoice(x) ? tr("Voice message") : x.name.replace(/\.[^.]+$/, ""), sub: x.mine ? tr("You") : title, resumeKey:messagePositionKey(peerId,x.message_id) })), Math.max(0, ready.indexOf(e)));
   }
 
   // ---- looks ----
@@ -191,7 +231,7 @@
 </script>
 
 {#snippet grid(list: Item[])}
-  <div class="sm-gridwrap" use:pinch ontouchstart={gridTouchStart} ontouchend={gridTouchEnd} ontouchcancel={gridTouchEnd}>
+  <div class="sm-gridwrap" role="group" use:pinch ontouchstart={gridTouchStart} ontouchend={gridTouchEnd} ontouchcancel={gridTouchEnd}>
     {#each byMonth(list) as g (g.m)}
       {#if g.m && list.length > cols * 2}<div class="sm-month">{g.m}</div>{/if}
       <div class="sm-grid" style:--cols={cols} style:transform={pinchScale !== 1 ? `scale(${pinchScale})` : undefined}>

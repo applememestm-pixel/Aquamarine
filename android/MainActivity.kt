@@ -25,6 +25,7 @@ import android.os.SystemClock
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.ActivityResultLauncher
@@ -36,6 +37,7 @@ import androidx.core.view.WindowInsetsCompat
 // Copied over the Tauri-generated file by android/patch-project.ps1 and CI.
 class MainActivity : TauriActivity() {
   private var web: WebView? = null
+  private var tinyAsr: AquaTinyAsr? = null
   // The system bars / cutout and the WebView's own size, in device pixels,
   // as JSON for the page (ui/src/lib/insets.ts). The page works out the
   // padding itself from these: env(safe-area-inset-*) came out wrong at an
@@ -137,21 +139,91 @@ class MainActivity : TauriActivity() {
 
   private external fun nativeSetNotificationForeground(front: Boolean)
 
+  private var edgeHint = 0
+  private var edgeTakenAt = 0L
+  private var detachPredictive: (() -> Unit)? = null
+  private lateinit var backHandler: OnBackPressedCallback
+
+  // Older and OEM gesture navigation may only send a final key event.
+  // Record an intercepted edge touch without consuming any input.
+  // Hardware volume remains an Android/system action. Only notify the active
+  // WebView on a deliberate first key-down; never consume the volume key.
+  override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+    val circleVolumeKey = event.action == android.view.KeyEvent.ACTION_DOWN &&
+        event.repeatCount == 0 && hasWindowFocus() &&
+        (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+         event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN)
+    val handled = super.dispatchKeyEvent(event)
+    if (circleVolumeKey) {
+      val view = web
+      view?.post {
+        if (web === view && hasWindowFocus() && !isFinishing && !isDestroyed) {
+          view.evaluateJavascript("window.__aquaCircleVolumeKey?.()", null)
+        }
+      }
+    }
+    return handled
+  }
+
+  override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+    val density = resources.displayMetrics.density
+    when (event.actionMasked) {
+      android.view.MotionEvent.ACTION_DOWN -> {
+        edgeTakenAt = 0
+        edgeHint = when {
+          event.x < 36 * density -> 1
+          event.x > window.decorView.width - 36 * density -> -1
+          else -> 0
+        }
+      }
+      android.view.MotionEvent.ACTION_CANCEL -> edgeTakenAt = android.os.SystemClock.uptimeMillis()
+      android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_POINTER_DOWN -> edgeHint = 0
+    }
+    return super.dispatchTouchEvent(event)
+  }
+
+  @androidx.annotation.RequiresApi(34)
+  private fun connectPredictiveBack() {
+    // Use the window's edge and progress even on WebViews that never see DOWN.
+    val callback = object : android.window.OnBackAnimationCallback {
+      override fun onBackStarted(event: android.window.BackEvent) =
+        backHandler.handleOnBackStarted(BackEventCompat(event))
+      override fun onBackProgressed(event: android.window.BackEvent) =
+        backHandler.handleOnBackProgressed(BackEventCompat(event))
+      override fun onBackCancelled() = backHandler.handleOnBackCancelled()
+      override fun onBackInvoked() = backHandler.handleOnBackPressed()
+    }
+    onBackInvokedDispatcher.registerOnBackInvokedCallback(
+      android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+    detachPredictive = { onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback) }
+  }
+
   override fun onResume() {
     super.onResume()
+    if (android.os.Build.VERSION.SDK_INT >= 34 && detachPredictive == null) connectPredictiveBack()
     AquaFcm.foreground = true
     nativeSetNotificationForeground(true)
   }
 
   override fun onPause() {
+    detachPredictive?.invoke()
+    detachPredictive = null
+    edgeHint = 0
     AquaFcm.foreground = false
     nativeSetNotificationForeground(false)
     super.onPause()
   }
 
+  override fun onDestroy() {
+    tinyAsr?.dispose()
+    tinyAsr = null
+    super.onDestroy()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
+    AquaProfileLinks.receive(intent)
     requestLocalNetworkAccess()
     // The answer to the screen-capture prompt: the capture runs in a
     // foreground service of type mediaProjection (required since Android 10,
@@ -175,15 +247,48 @@ class MainActivity : TauriActivity() {
     // (ui/src/lib/back.ts, window.__aquaBack): close what's open on top, the
     // chat, another tab… With nothing left, the app goes to the background
     // like Home — it keeps running (notifications, music) instead of exiting.
-    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+    backHandler = object : OnBackPressedCallback(true) {
+      private var direction: Int? = null
+
+      override fun handleOnBackStarted(backEvent: BackEventCompat) {
+        direction = when (backEvent.swipeEdge) {
+          BackEventCompat.EDGE_LEFT -> 1
+          BackEventCompat.EDGE_RIGHT -> -1
+          else -> null
+        }
+      }
+
+      override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+        val side = direction ?: return
+        web?.evaluateJavascript("window.__aquaBackProgress?.($side,${backEvent.progress.coerceIn(0f, 1f)})", null)
+      }
+
+      override fun handleOnBackCancelled() {
+        edgeHint = 0
+        direction = null
+        web?.evaluateJavascript("window.__aquaBackCancel?.()", null)
+      }
+
       override fun handleOnBackPressed() {
+        val hint = edgeHint.takeIf { it != 0 && edgeTakenAt > 0 &&
+          android.os.SystemClock.uptimeMillis() - edgeTakenAt < 900 }
+        val side = direction ?: hint ?: "undefined"
+        edgeHint = 0
+        direction = null
         val w = web
         if (w == null) { moveTaskToBack(true); return }
-        w.evaluateJavascript("(function(){try{return !!(window.__aquaBack&&window.__aquaBack())}catch(e){return false}})()") { r ->
+        w.evaluateJavascript("(function(){try{return !!(window.__aquaBack&&window.__aquaBack($side))}catch(e){return false}})()") { r ->
           if (r != "true") moveTaskToBack(true)
         }
       }
-    })
+    }
+    onBackPressedDispatcher.addCallback(this, backHandler)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    AquaProfileLinks.receive(intent)
+    setIntent(intent)
   }
 
   // Let the page's viewport tag set the zoom: Settings → Appearance →
@@ -192,6 +297,9 @@ class MainActivity : TauriActivity() {
   // changes.
   override fun onWebViewCreate(webView: WebView) {
     web = webView
+    AquaProfileLinks.install(webView)
+    tinyAsr?.dispose()
+    tinyAsr = AquaTinyAsr(this,webView).also { it.install() }
     webView.addJavascriptInterface(InsetsBridge(), "AquaInsets")
     webView.addJavascriptInterface(ScreenBridge(), "AquaScreen")
     ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->

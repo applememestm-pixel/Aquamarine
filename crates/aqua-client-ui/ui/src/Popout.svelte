@@ -13,6 +13,7 @@
   import { listen } from "@tauri-apps/api/event";
   import TitleBar from "./lib/components/TitleBar.svelte";
   import ChatWindow from "./lib/components/ChatWindow.svelte";
+  import FloatingCircle from "./lib/components/FloatingCircle.svelte";
   import Toast from "./lib/components/Toast.svelte";
   import Confirm from "./lib/components/Confirm.svelte";
   import SendDialog from "./lib/components/SendDialog.svelte";
@@ -30,7 +31,7 @@
   import PollComposer from "./lib/components/PollComposer.svelte";
   import { articleState } from "./lib/panels/articleComposer";
   import ArticleReader from "./lib/components/ArticleReader.svelte";
-  import { editorState } from "./lib/panels/photoEditor";
+  import { editorState, videoEditorState } from "./lib/panels/photoEditor";
   import { loadReactionPack } from "./lib/reactionPack";
 
   let { chat }: { chat: string } = $props();
@@ -80,10 +81,12 @@
   </div>
 </div>
 
+<FloatingCircle />
 <InputPrompt />
 <MediaPicker />
 <ProfileModal />
 <Lazy when={!!$editorState} load={() => import("./lib/components/PhotoEditor.svelte")} />
+<Lazy when={!!$videoEditorState} load={() => import("./lib/components/VideoEditor.svelte")} />
 <Lazy when={!!$articleState} load={() => import("./lib/components/ArticleComposer.svelte")} />
 <ArticleReader />
 <Lightbox />

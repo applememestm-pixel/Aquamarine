@@ -1,19 +1,19 @@
 <script lang="ts">
   import AnimatedMedia from "./AnimatedMedia.svelte";
-  import { brokenReaction, emojiPacks, parseReaction, reactionPack, reactionUrl } from "../reactionPack";
+  import { emojiStyle, emojiFonts, brokenReaction, emojiPacks, parseReaction, reactionPack, reactionUrl } from "../reactionPack";
 
   let { token, play = "never" }: { token: string; play?: "never" | "hover" | "auto" } = $props();
   const emoji = $derived(parseReaction(token).emoji);
   const art = $derived.by(() => {
     void $emojiPacks;
-    return reactionUrl(token, $reactionPack.items);
+    return reactionUrl(token, $reactionPack.items, $emojiStyle);
   });
 </script>
 
 {#if art}
   <span class="art"><AnimatedMedia emoji src={art.url} mime={art.mime} alt={emoji} {play} lazy onbroken={brokenReaction} /></span>
 {:else}
-  <span>{emoji}</span>
+  <span style:font-family={emojiFonts[$emojiStyle]}>{emoji}</span>
 {/if}
 
 <style>

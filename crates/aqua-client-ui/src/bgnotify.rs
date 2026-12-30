@@ -236,6 +236,7 @@ pub fn hide_on_lock(app: &AppHandle) {
 }
 
 pub(crate) fn allowed(p: &Prefs, peer: &str) -> bool {
+    if p.denied.iter().any(|id| id == peer) || p.blocked.iter().any(|id| id == peer) { return false; }
     peer.starts_with("grp_")
         || peer.starts_with("dm~")
         || p.allowed.iter().any(|id| id == peer)
@@ -264,7 +265,7 @@ pub(crate) fn message_preview(
     (title, body, false)
 }
 
-fn show_message(app: &AppHandle, p: &Prefs, peer: &str, title: Option<String>, preview: &str) {
+fn show_message(app: &AppHandle, p: &Prefs, peer: &str, title: Option<String>, preview: &str, mention: bool, scope: Option<&(String,String)>) {
     if !p.enabled || peer.starts_with("__") || !allowed(p, peer) {
         return;
     }
@@ -273,6 +274,7 @@ fn show_message(app: &AppHandle, p: &Prefs, peer: &str, title: Option<String>, p
         let s = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if scope.is_some_and(|(user,dir)| s.username.as_deref()!=Some(user.as_str()) || s.data_dir.to_string_lossy()!=dir.as_str()) {return;}
         let (Some(account), Some(book)) = (&s.username, s.chats.get(peer)) else {
             return;
         };
@@ -321,7 +323,17 @@ fn show_message(app: &AppHandle, p: &Prefs, peer: &str, title: Option<String>, p
                 .extra("aqua_account", account);
         }
         #[cfg(target_os = "android")]
-        let note = note.icon("ic_stat_aquamarine");
+        let note = {
+            let note = note.icon("ic_stat_aquamarine");
+            if mention {
+                // Default notification channel semantics, not the plugin's
+                // alarm-usage default. Android retains user's channel settings.
+                let channel = tauri_plugin_notification::Channel::builder("aqua-mentions", "Mentions").build();
+                if app.notification().create_channel(channel).is_err() { return; }
+                let _ = app.notification().remove_active(vec![id]);
+                note.channel_id("aqua-mentions")
+            } else { note }
+        };
         if let Err(e) = note.show() {
             tracing::debug!("show message notification: {e}");
         }
@@ -346,9 +358,9 @@ pub async fn notify_permission(app: AppHandle, ask: bool) -> Result<bool, String
 }
 
 #[tauri::command]
-pub async fn notify_message(app: AppHandle, peer: String, title: String, preview: String) {
+pub async fn notify_message(app: AppHandle, peer: String, title: String, preview: String, mention: Option<bool>, scope: Option<(String,String)>) {
     if let Some(p) = prefs() {
-        show_message(&app, &p, &peer, Some(title), &preview);
+        show_message(&app, &p, &peer, Some(title), &preview, mention.unwrap_or(false), scope.as_ref());
     }
 }
 
@@ -400,14 +412,21 @@ pub async fn notify_call(app: AppHandle, peer: String, ringing: bool) {
     }
 }
 
-pub fn incoming(app: &AppHandle, chat: &str, preview: &str) {
+pub fn incoming(app: &AppHandle, chat: &str, preview: &str, author: &str, text: &str, scope: &(String,String)) {
     if !cfg!(mobile) || in_front() || chat.starts_with("__") {
         return;
     }
     let Some(p) = prefs() else { return };
     widget(app, &p);
-    if !p.muted.iter().any(|id| id == chat) {
-        show_message(app, &p, chat, None, preview);
+    let mentioned = {
+        let state = app.state::<Mutex<AppState>>();
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if s.username.as_deref()!=Some(scope.0.as_str()) || s.data_dir.to_string_lossy()!=scope.1.as_str() {return;}
+        s.username.as_deref().filter(|me| *me != author)
+            .is_some_and(|me| crate::commands::mention_key(me, author, text).is_some())
+    };
+    if mentioned || !p.muted.iter().any(|id| id == chat) {
+        show_message(app, &p, chat, None, preview, mentioned, Some(scope));
     }
 }
 
@@ -478,7 +497,7 @@ fn perform_action(
         let state = app.state::<Mutex<AppState>>();
         match (action.as_str(), input) {
             (READ, _) => {
-                if crate::commands::mark_chat_read(app.clone(), state, peer.clone()).is_ok() {
+                if crate::commands::mark_chat_read(app.clone(), state, peer.clone(), Some(true)).is_ok() {
                     let _ = app.emit("aqua://notification-read", peer);
                 }
             }
@@ -490,7 +509,7 @@ fn perform_action(
                     .await
                 {
                     Ok(_) => {
-                        let _ = crate::commands::mark_chat_read(app.clone(), app.state(), peer);
+                        let _ = crate::commands::mark_chat_read(app.clone(), app.state(), peer, Some(true));
                     }
                     Err(_) if can_act(&app, &account, &peer) => open_chat(&app, &peer, Some(text)),
                     Err(_) => {}
@@ -523,7 +542,7 @@ fn widget(app: &AppHandle, p: &Prefs) {
         };
         s.chat_order
             .iter()
-            .filter(|id| !id.starts_with("__") && !p.muted.contains(id) && !p.archived.contains(id))
+            .filter(|id| !id.starts_with("__") && allowed(p,id) && !p.muted.contains(id) && !p.archived.contains(id))
             .filter_map(|id| s.chats.get(id).map(|b| (id, b)))
             .filter(|(_, b)| b.summary.unread > 0)
             .map(|(id, b)| {

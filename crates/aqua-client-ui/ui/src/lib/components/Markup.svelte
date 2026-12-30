@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { askConfirm } from "./Confirm.svelte";
+  import { emojiStyle, emojiRuns } from "../reactionPack";
+  import EmojiArt from "./EmojiArt.svelte";
   /**
    * Renders formatted text (lib/markup.ts) — chat messages, articles and
    * Telegraph pages. Plain Svelte elements only (no {@html}).
@@ -8,6 +11,7 @@
   import { objectUrl, mediaUrl, fmtDuration } from "../media";
   import { openLink } from "../reader";
   import { openProfile } from "./ProfileModal.svelte";
+  import { articleMediaPositionKey } from "../mediaPositions";
   import { openGallery } from "./Lightbox.svelte";
   import { showToast } from "./Toast.svelte";
   import { tr } from "../i18n";
@@ -20,7 +24,7 @@
     if (!g) return openProfile(name);
     const [{ groupMap, requestJoinGroup }, { selectChat }, { get }] = await Promise.all([import("../groups"), import("../stores"), import("svelte/store")]);
     if (get(groupMap)[g.gid]) { await selectChat(g.gid); return; }
-    if (!confirm(tr("Ask to join {t} (@{n})?", { t: g.title || g.username, n: g.username }))) return;
+    if (!(await askConfirm({title: tr("Ask to join {t} (@{n})?", { t: g.title || g.username, n: g.username })}))) return;
     try { await requestJoinGroup(g.gid, g.admin, g.title, ""); showToast(tr("Request sent to @{a}", { a: g.admin })); }
     catch (e) { showToast(String(e)); }
   }
@@ -43,8 +47,10 @@
     resolveEmoji?: (key: string) => { url: string; mime: string } | undefined;
     /** Small bubbles: tighter spacing, no thumbnails under carousels. */
     compact?: boolean;
+    resumePrefix?: string | false;
+    restricted?: boolean;
   }
-  let { src = "", blocks, mode = "message", images = [], media = [], localMedia = {}, resolveEmoji, compact = false }: Props = $props();
+  let { src = "", blocks, mode = "message", images = [], media = [], localMedia = {}, resolveEmoji, compact = false, resumePrefix=false, restricted=false }: Props = $props();
 
   /** data: URLs → blob: URLs once (re-parsing them on every render lags). */
   let imgs = $derived(images.map((u) => objectUrl(u)));
@@ -61,7 +67,7 @@
         poster: m.poster ? objectUrl(m.poster) : undefined,
         src: local,
         resolve: local ? undefined : () => mediaUrl(m),
-        label,
+        label, mediaId:m.cid, resumeKey:local||restricted?false:articleMediaPositionKey(resumePrefix,m.cid),
       }];
     });
   }
@@ -89,13 +95,13 @@
   function openPhotos(items: CarouselItem[], i: number) {
     const photos = items.filter((x) => x.kind === "image" && x.src);
     const at = photos.indexOf(items[i]);
-    if (photos.length) openGallery(photos.map((x) => ({ url: x.src!, kind: "image" as const })), Math.max(0, at));
+    if (photos.length) openGallery(photos.map((x) => ({ url: x.src!, kind: "image" as const })), Math.max(0, at),undefined,undefined,restricted);
   }
 </script>
 
 {#snippet inl(nodes: Inline[])}
   {#each nodes as n, k (k)}
-    {#if n.t === "text"}{n.v}{:else if n.t === "br"}<br />{:else if n.t === "emoji"}
+    {#if n.t === "text"}{#if $emojiStyle === "system"}{n.v}{:else}{#each emojiRuns(n.v) as run}{#if run.emoji}<span class="mk-emoji"><EmojiArt token={run.text} /></span>{:else}{run.text}{/if}{/each}{/if}{:else if n.t === "br"}<br />{:else if n.t === "emoji"}
       {@const m = resolveEmoji?.(n.key)}
       {#if m}<span class="mk-emoji" title={emojiFallback(n.key)}><AnimatedMedia src={m.url} mime={m.mime} alt={emojiFallback(n.key)} play="auto" /></span>{:else}{emojiFallback(n.key)}{/if}
     {:else if n.t === "code"}<code class="mk-code">{n.v}</code>{:else if n.t === "b"}<strong>{@render inl(n.c)}</strong>{:else if n.t === "i"}<em>{@render inl(n.c)}</em>{:else if n.t === "u"}<u>{@render inl(n.c)}</u>{:else if n.t === "s"}<s>{@render inl(n.c)}</s>{:else if n.t === "spoiler"}<!-- svelte-ignore a11y_click_events_have_key_events --><span class="mk-spoiler" role="button" tabindex="0" title={tr("Spoiler — click to show")} onclick={reveal}>{@render inl(n.c)}</span>{:else if n.t === "link"}<a class="mk-link" href={n.href} title={n.href} onclick={(e) => click(e, n.href)}>{@render inl(n.c)}</a>{:else if n.t === "mention"}<button class="mk-mention" onclick={(e) => { e.stopPropagation(); void openMention(n.v); }}>@{n.v}</button>{:else if n.t === "hashtag"}<span class="mk-tag">#{n.v}</span>{:else if n.t === "botcmd"}<button class="mk-cmd" onclick={(e) => { e.stopPropagation(); window.dispatchEvent(new CustomEvent("aqua:botcmd", { detail: n.v })); }}>/{n.v}</button>{:else if n.t === "date"}<span class="mk-date" title={new Date(n.at * 1000).toString()}>📅 {fmtDate(n.at)}</span>{/if}
@@ -125,7 +131,7 @@
     {:else if b.t === "gallery"}
       {@const items = slideItems(b.items)}
       <figure class="mk-fig">
-        <Carousel {items} aspect={compact ? 16 / 10 : 4 / 3} thumbs={!compact && items.length > 1} onopen={(i) => openPhotos(items, i)} />
+        <Carousel {items} {restricted} aspect={compact ? 16 / 10 : 4 / 3} thumbs={!compact && items.length > 1} onopen={(i) => openPhotos(items, i)} />
         {#if b.caption}<figcaption>{@render inl(b.caption)}</figcaption>{/if}
       </figure>
     {:else if b.t === "video" || b.t === "embed"}

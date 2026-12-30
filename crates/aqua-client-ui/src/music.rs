@@ -430,7 +430,12 @@ pub async fn plugin_fetch(
         return Err("http(s) only".into());
     }
     let m = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).map_err(|e| e.to_string())?;
-    let mut req = plain_client().request(m, u).timeout(std::time::Duration::from_secs(20));
+    // The plugin has consent for the original host only. Do not follow
+    // redirects implicitly; a new destination needs its own permission.
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let client = aqua_client_core::transport::app_proxy(builder)
+        .map_err(|e| e.to_string())?.build().map_err(|e| e.to_string())?;
+    let mut req = client.request(m, u).timeout(std::time::Duration::from_secs(20));
     for (k, v) in headers.unwrap_or_default().into_iter().take(32) {
         let lk = k.to_ascii_lowercase();
         if matches!(lk.as_str(), "host" | "cookie" | "content-length") { continue; }

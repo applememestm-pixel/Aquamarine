@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import { regularIndexedMedia, authoredByAccount, indexNeedsImageVerdict, indexedMediaVisible } from "../src/lib/mediaIndexPolicy.js";
+assert(!regularIndexedMedia("once"));
+assert(!regularIndexedMedia("ONCE-SEEN"));
+assert(!regularIndexedMedia("image", true));
+assert(regularIndexedMedia("video"));
+assert(authoredByAccount("me", "alice"));
+assert(authoredByAccount("alice", "alice"));
+assert(!authoredByAccount("bob", "alice")); // in a group, peer id is never the sender
+const photo = { mime: "image/png", name: "test.png", category: "image" };
+assert(indexNeedsImageVerdict(photo, false, false, false, "strangers"));
+assert(!indexNeedsImageVerdict(photo, true, false, false, "all"));
+assert(!indexNeedsImageVerdict(photo, false, false, true, "strangers"));
+assert(indexNeedsImageVerdict(photo, false, false, true, "all"));
+assert(!indexedMediaVisible("image", false, false, "clean"));
+assert(!indexedMediaVisible("once", true, false, "clean"));
+assert(!indexedMediaVisible("image", true, true, "pending"));
+assert(!indexedMediaVisible("image", true, true, "explicit"));
+assert(indexedMediaVisible("image", true, true, "clean"));
+console.log("media index policy: view-once/deleted/protected and group authorship passed");

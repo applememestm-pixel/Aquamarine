@@ -1,4 +1,5 @@
 <script module lang="ts">
+  import { icons } from "../icons";
   import { editorState, editAndSend, closeEditor } from "../panels/photoEditor";
   import type { EditRequest } from "../panels/photoEditor";
   export { editorState, editAndSend, closeEditor };
@@ -6,7 +7,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { api, bytesToDataUrl } from "../tauri";
+  import { api } from "../tauri";
   import { showToast } from "./Toast.svelte";
   import { loadActiveMessages } from "../stores";
   import { t, tr } from "../i18n";
@@ -102,11 +103,12 @@
       "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8", "M21 3v5h-5",
       "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16", "M8 16H3v5",
     ],
+    back: ["M15 18l-6-6 6-6"],
     close: ["M18 6 6 18", "m6 6 12 12"],
     eraser: ["m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21", "M22 21H7", "m5 11 9 9"],
     trash: ["M3 6h18", "M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6", "M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"],
     check: ["M20 6 9 17l-5-5"],
-    send: ["m22 2-7 20-4-9-9-4Z", "M22 2 11 13"],
+    timer: ["M10 2h4", "M12 10v4l2 2", "M18 6l2 2", "M21 14a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z"],
   };
 
   // ───────────────────────── state ─────────────────────────
@@ -148,6 +150,10 @@
   let sliderOpen: string | null = null;
 
   let processing = $state(false);
+  let caption = $state("");
+  let viewSeconds = $state<number | null>(null);
+  let timerOpen = $state(false);
+  let moreTools = $state(false);
   let stageW = $state(0);
   let stageH = $state(0);
   let frameEl = $state<HTMLDivElement | null>(null);
@@ -513,7 +519,7 @@
   let loadToken = 0;
   $effect(() => {
     const s = $editorState;
-    untrack(() => {
+    return untrack(() => {
       if (s === prevReq) return;
       prevReq = s;
       loadToken++;
@@ -522,6 +528,10 @@
       if (!s) return;
       applyDefaults();
       past = []; future = [];
+      caption = s.caption ?? "";
+      viewSeconds = null;
+      timerOpen = false;
+      moreTools = false;
       tool = null; draft = null; processing = false; hover = null;
       const token = loadToken;
       const im = new Image();
@@ -530,13 +540,20 @@
         srcW = im.naturalWidth;
         srcH = im.naturalHeight;
         src = im;
+        setTool("crop");
       };
       im.onerror = () => {
         if (token !== loadToken) return;
         showToast(tr("Couldn't open this image"));
         closeEditor(false);
       };
-      im.src = bytesToDataUrl(s.bytes, s.mime);
+      const url = URL.createObjectURL(new Blob([Uint8Array.from(s.bytes)], { type: s.mime }));
+      im.src = url;
+      return () => {
+        im.onload = null;
+        im.onerror = null;
+        URL.revokeObjectURL(url);
+      };
     });
   });
 
@@ -587,7 +604,11 @@
     }
     tool = next;
   }
-  function toggleTool(next: Tool) { setTool(tool === next ? null : next); }
+  function toggleTool(next: Tool) {
+    const target = tool === next ? null : next;
+    if (tool === "crop" && draft) applyCrop();
+    setTool(target);
+  }
 
   function rotateBy(dir: 1 | -1) {
     if (!src) return;
@@ -1027,6 +1048,12 @@
     if (tool === "crop" && draft) applyCrop();
     processing = true;
     try {
+      if (!dirty && !s.deliver && viewSeconds === null && s.path) {
+        await api.attachFile(s.peerId, s.path, caption.trim() || undefined);
+        closeEditor(true);
+        void loadActiveMessages();
+        return;
+      }
       await new Promise((r) => requestAnimationFrame(() => r(null))); // let "Processing…" paint
       const isPng = s.mime === "image/png" || (!s.mime && /\.png$/i.test(s.name));
       const mime = isPng ? "image/png" : "image/jpeg";
@@ -1042,7 +1069,7 @@
         closeEditor(true);
         return;
       }
-      await api.sendEditedImage(s.peerId, `${base}-edited.${ext}`, mime, bytes);
+      await api.attachBytes(s.peerId, `${base}-edited.${ext}`, mime, bytes, caption.trim() || undefined, viewSeconds);
       await loadActiveMessages();
       closeEditor(true);
     } catch (e) {
@@ -1084,6 +1111,9 @@
   <div class="pe-backdrop" class:over={!!$editorState?.deliver}>
     <div class="pe" role="dialog" aria-modal="true" aria-label={$t("Edit photo")}>
       <header class="pe-head">
+        <button class="ib close" onclick={cancel} disabled={processing} title={$t("Back")} aria-label={$t("Back")}>
+          {@render icon("back")}
+        </button>
         <div class="title">{$t("Edit photo")}</div>
         <div class="hist">
           <button class="ib" onclick={undo} disabled={!past.length || processing} title={`${$t("Undo")} (Ctrl+Z)`} aria-label={$t("Undo")}>
@@ -1097,9 +1127,6 @@
             {@render icon("reset", 16)}<span>{$t("Reset")}</span>
           </button>
         </div>
-        <button class="ib close" onclick={cancel} disabled={processing} title={`${$t("Close")} (Esc)`} aria-label={$t("Close")}>
-          {@render icon("close")}
-        </button>
       </header>
 
       <div class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH}>
@@ -1194,7 +1221,7 @@
       </div>
 
       {#if tool}
-        <div class="panel">
+        <div class="panel" class:cropbar={tool === "crop"}>
           {#if tool === "crop"}
             <div class="chips" role="radiogroup" aria-label={$t("Aspect ratio")}>
               {#each ASPECTS as a}
@@ -1203,8 +1230,7 @@
                 </button>
               {/each}
             </div>
-            <div class="grow"></div>
-            <button class="btn-ghost sm" onclick={() => setTool(null)}>{$t("Cancel")}</button>
+            <button class="btn-ghost sm" onclick={() => setTool(null)} aria-label={$t("Cancel")}>×</button>
             <button class="btn-primary sm" onclick={applyCrop}>{@render icon("check", 15)}{$t("Apply")}</button>
           {:else if tool === "draw"}
             <div class="seg">
@@ -1281,13 +1307,16 @@
       {/if}
 
       <footer class="pe-bar">
-        <div class="tools">
+        {#if !$editorState?.deliver}
+          <input class="pe-caption" aria-label={$t("Add a caption…")} placeholder={$t("Add a caption…")} bind:value={caption} disabled={processing} />
+        {/if}
+        <div class="tools" class:expanded={moreTools}>
           {#each [["crop", "Crop"], ["draw", "Draw"], ["text", "Text"], ["adjust", "Adjust"], ["filters", "Filters"]] as [id, label]}
-            <button class="tb" class:on={tool === id} onclick={() => toggleTool(id as Tool)} disabled={!src || processing} aria-pressed={tool === id}>
+            <button class="tb" class:secondary-tool={id === "draw" || id === "text" || id === "filters"} title={$t(label)} aria-label={$t(label)} class:on={tool === id} onclick={() => toggleTool(id as Tool)} disabled={!src || processing} aria-pressed={tool === id}>
               {@render icon(id)}<span>{$t(label)}</span>
             </button>
           {/each}
-          <span class="sticker-wrap">
+          <span class="sticker-wrap secondary-tool">
             <button class="tb" class:on={stickerOpen} title={$t("Stickers")} aria-label={$t("Stickers")} onclick={() => (stickerOpen = !stickerOpen)} disabled={!src || processing} aria-pressed={stickerOpen}>
               <i class="st-emo" aria-hidden="true">😀</i><span>{$t("Stickers")}</span>
             </button>
@@ -1300,23 +1329,44 @@
             {/if}
           </span>
           <span class="vsep"></span>
-          <button class="tb icon" onclick={() => rotateBy(-1)} disabled={!src || processing} title={$t("Rotate left")} aria-label={$t("Rotate left")}>
+          <button class="tb icon secondary-tool" onclick={() => rotateBy(-1)} disabled={!src || processing} title={$t("Rotate left")} aria-label={$t("Rotate left")}>
             {@render icon("rotl")}
           </button>
           <button class="tb icon" onclick={() => rotateBy(1)} disabled={!src || processing} title={$t("Rotate right")} aria-label={$t("Rotate right")}>
             {@render icon("rotr")}
           </button>
-          <button class="tb icon" class:on={flip} onclick={flipH} disabled={!src || processing} title={$t("Flip horizontal")} aria-label={$t("Flip horizontal")}>
+          <button class="tb icon secondary-tool" class:on={flip} onclick={flipH} disabled={!src || processing} title={$t("Flip horizontal")} aria-label={$t("Flip horizontal")}>
             {@render icon("flip")}
           </button>
+          <button type="button" class="tb more-tools" aria-label={$t("More")} aria-expanded={moreTools}
+            onclick={() => (moreTools = !moreTools)}>···</button>
         </div>
         <div class="actions">
-          <button class="btn-ghost" onclick={cancel} disabled={processing}>{$t("Cancel")}</button>
+          {#if !$editorState?.deliver && !$editorState?.peerId.startsWith("__")}
+            <div class="photo-timer">
+              <button type="button" class="tb" class:on={viewSeconds !== null}
+                aria-label={$t("Photo timer")} title={$t("Photo timer")} aria-expanded={timerOpen}
+                onclick={() => (timerOpen = !timerOpen)} disabled={!src || processing}>
+                {@render icon("timer")}{#if viewSeconds}<small>{$t("{n} s", { n: viewSeconds })}</small>{/if}
+              </button>
+              {#if timerOpen}
+                <div class="timer-options">
+                  {#each [null, 0, 5, 10, 30, 60] as seconds (seconds)}
+                    <button type="button" aria-pressed={viewSeconds === seconds}
+                      onclick={() => { viewSeconds = seconds; timerOpen = false; }}>
+                      {seconds === null ? $t("Off") : seconds === 0 ? $t("View once") : $t("{n} s", { n: seconds })}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
           <button class="btn-primary" onclick={send} disabled={processing || !src} title={$t("Ctrl+Enter")}>
             {#if processing}
               <span class="spin"></span>{$t("Processing…")}
             {:else}
-              {#if $editorState?.deliver}{$t($editorState.doneLabel ?? "Done")}{:else}{@render icon("send", 15)}{$t("Send")}{/if}
+              {#if $editorState?.deliver}{$t($editorState.doneLabel ?? "Done")}{:else}{@html icons.send}{$t("Send")}{/if}
             {/if}
           </button>
         </div>
@@ -1368,7 +1418,7 @@
     transition: background 0.12s, color 0.12s;
   }
   .ib:hover:not(:disabled) { background: var(--bg-hover); color: var(--fg); }
-  .ib.close:hover:not(:disabled) { color: var(--danger); }
+  .ib.close:hover:not(:disabled) { color: var(--accent); }
   .vsep { width: 1px; height: 22px; background: var(--border); margin: 0 6px; flex: none; }
 
   /* ── stage ── */
@@ -1566,6 +1616,27 @@
     border-top: 1px solid var(--border);
     background: var(--bg-shell);
   }
+  .photo-timer { position: relative; }
+  .timer-options {
+    position: absolute; right: 0; bottom: calc(100% + 6px); z-index: 2;
+    display: grid; min-width: 135px; padding: 4px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--bg-surface);
+  }
+  .timer-options button {
+    padding: 8px 12px; border: 0; border-radius: 6px; background: transparent; color: var(--fg); text-align: left;
+  }
+  .timer-options button[aria-pressed="true"], .timer-options button:hover {
+    background: var(--accent-soft); color: var(--accent);
+  }
+  .pe-caption {
+    flex: 1 1 240px; min-width: 80px; height: 38px; padding: 0 13px;
+    border: 1px solid var(--border); border-radius: calc(11px * var(--rk, 1));
+    background: var(--bg-input); color: var(--fg); font: inherit; font-size: 13px;
+    outline: none;
+  }
+  .pe-caption:focus { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .pe-caption::placeholder { color: var(--fg-dim); }
+  .more-tools { display: none; }
   .sticker-wrap { position: relative; display: inline-flex; }
   .st-emo { font-size: 17px; line-height: 1; font-style: normal; }
   .sticker-pop { position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); z-index: 5; width: 272px; display: grid; grid-template-columns: repeat(8, 1fr);
@@ -1604,6 +1675,7 @@
   .btn-ghost { background: transparent; border: 1px solid var(--border); color: var(--fg-muted); }
   .btn-ghost:hover:not(:disabled) { color: var(--fg); border-color: var(--border-strong); }
   .btn-ghost.danger:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); }
+  .btn-primary :global(svg) { width: 16px; height: 16px; }
   .btn-primary {
     border: none;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
@@ -1620,12 +1692,43 @@
   @keyframes pe-spin { to { transform: rotate(360deg); } }
 
   @media (max-width: 760px) {
-    .pe-backdrop { padding: 0; }
-    .pe { border-radius: 0; border: none; }
+    .pe-backdrop { inset: 0; padding: 0; backdrop-filter: none; -webkit-backdrop-filter: none; }
+    .pe { border-radius: 0; border: none; padding-top: var(--sat, env(safe-area-inset-top, 0px)); background: #13171a; color: #f4f5f6; }
+    .pe .stage { background: #0b0e10; }
+    .pe-head .title { flex: 1; min-width: 0; }
     .tb span { display: none; }
-    .tb { padding: 0; width: 38px; justify-content: center; }
-    .pe-bar { flex-wrap: wrap; }
-    .actions { width: 100%; justify-content: flex-end; }
+    .tb { padding: 0; width: 42px; height: 42px; justify-content: center; }
+
+
+    .tools.expanded { flex-wrap: wrap; }
+    .sticker-pop { left: 0; transform: none; width: min(250px, 75vw); }
+    .pe-bar { display: grid; grid-template-columns: 1fr auto; gap: 7px 10px; padding: 9px 12px max(10px, env(safe-area-inset-bottom)); }
+    .pe-caption { grid-area: 1 / 1; min-width: 0; width: 100%; }
+    .actions { grid-area: 1 / 2; }
+    .tools { grid-area: 2 / 1 / 3 / -1; width: 100%; }
+    .tools { justify-content: space-between; flex-wrap: nowrap; gap: 3px; }
+    .actions { width: auto; justify-content: flex-end; }
+    .actions .btn-primary { min-width: 46px; padding-inline: 9px; }
     .hist .ib span { display: none; }
+  }
+
+  .pe .tools:not(.expanded) .secondary-tool, .pe .tools .vsep { display: none; }
+  .pe .tools .more-tools { display: inline-flex; order: 5; font-size: 21px; }
+  .pe .tools.expanded { flex-wrap: wrap; }
+  .pe .cropbar { flex-wrap: nowrap; gap: 6px; padding: 6px 12px; min-height: 46px; }
+  .cropbar .chips { flex: 1; min-width: 0; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .cropbar .chip, .cropbar > button { flex: none; white-space: nowrap; }
+  .cropbar .btn-ghost { font-size: 22px; padding-inline: 10px; }
+  .pe .stage { min-height: 0; }
+  .pe .panel.cropbar { border-top: none; }
+  .pe .cropbar .btn-primary { background: transparent; color: var(--accent); box-shadow: none; }
+  @media (min-width: 721px) and (max-width: 1040px) {
+    .pe-bar { flex-wrap: wrap; }
+    .pe-bar .tools { flex-wrap: wrap; }
+  }
+  @media (max-width: 720px) {
+    .pe .tools:not(.expanded) { justify-content: space-around; }
+    .pe .panel:not(.cropbar) { max-height: 24dvh; overflow-y: auto; }
+
   }
 </style>

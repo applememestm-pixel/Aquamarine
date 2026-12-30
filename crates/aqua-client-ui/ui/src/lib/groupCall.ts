@@ -22,6 +22,7 @@ import { callSettings, iceServersFor } from "./callSettings";
 import { showToast } from "./components/Toast.svelte";
 import { tr } from "./i18n";
 import { IS_MOBILE } from "./platform";
+import { rtcAvailable, RTC_UNAVAILABLE } from "./rtcAvailable";
 import { groupVideoLimits } from "./groupVideo";
 
 export interface Peer {
@@ -238,6 +239,7 @@ async function getMedia(video: boolean): Promise<MediaStream | null> {
 
 /** Start (or join) the call in group `gid`. */
 export async function joinGroupCall(gid: string, opts: { video?: boolean } = {}) {
+  if (!rtcAvailable()) { showToast(tr(RTC_UNAVAILABLE),6000);return; }
   const cur = get(groupCall);
   if (cur?.joined) { if (cur.gid === gid) return; await leaveGroupCall(); }
   const g = get(groupMap)[gid];

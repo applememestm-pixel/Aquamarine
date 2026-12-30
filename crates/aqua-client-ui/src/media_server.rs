@@ -148,6 +148,17 @@ pub fn unregister_remote(key: &str) {
     }
 }
 
+/// Progressive streams may leave a completed URL alive; revoke all of them
+/// on account transition, without touching unrelated music providers.
+pub fn unregister_streams() {
+    let Some(st) = STATE.get().and_then(|s| s.as_ref().ok()) else { return };
+    let mut keys = st.remote_keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut remote = st.remote.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    keys.retain(|key, token| {
+        if key.starts_with("stream:") { remote.remove(token); false } else { true }
+    });
+}
+
 fn serve_remote(req: tiny_http::Request, token: &str) {
     let f = STATE.get().and_then(|s| s.as_ref().ok()).and_then(|s| s.remote.lock().or_else(|e| Ok::<_, ()>(e.into_inner())).ok()?.get(token).cloned());
     let Some(f) = f else {

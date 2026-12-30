@@ -64,6 +64,24 @@ async fn spawn_server() -> SocketAddr {
     addr
 }
 
+async fn delay_blob_upload(req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.uri().path().starts_with("/v1/blob-upload/") {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    next.run(req).await
+}
+
+async fn spawn_slow_upload_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState::new_open();
+    tokio::spawn(async move {
+        axum::serve(listener, app(state).layer(axum::middleware::from_fn(delay_blob_upload))).await.unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    addr
+}
+
 struct Client {
     _id: String,
     identity: IdentityKeyPair,
@@ -205,6 +223,7 @@ async fn full_authenticated_e2e_conversation() {
     let bob_used_opk_id = bob_bundle.one_time_prekey.as_ref().map(|o| o.id).unwrap();
 
     // ------- 5. Alice starts the session and sends the initial message -------
+    let first_send = std::time::Instant::now();
     let (mut alice_sess, initial) =
         Session::start_as_initiator(&alice.identity, &bob_bundle, b"hi bob, this is alice").unwrap();
     let payload = bincode::serialize(&initial).unwrap();
@@ -235,7 +254,11 @@ async fn full_authenticated_e2e_conversation() {
     assert_eq!(first_plain, b"hi bob, this is alice");
 
     // ------- 7. Ping-pong -------
-    for i in 0..5 {
+    let first_ms = first_send.elapsed().as_secs_f64() * 1_000.0;
+    let mut a_to_b = Vec::new();
+    let mut b_to_a = Vec::new();
+    for i in 0..40 {
+        let sent = std::time::Instant::now();
         let m = format!("bob->alice #{i}");
         let env = bob_sess.encrypt(m.as_bytes()).unwrap();
         b_ws.send(Message::Binary(serde_json::to_vec(&RelayMessage {
@@ -250,7 +273,9 @@ async fn full_authenticated_e2e_conversation() {
         assert_eq!(got.from, "bob");
         let env: aqua_core::wire::Envelope = bincode::deserialize(&got.payload).unwrap();
         assert_eq!(alice_sess.decrypt(&env).unwrap(), m.as_bytes());
+        b_to_a.push(sent.elapsed());
 
+        let sent = std::time::Instant::now();
         let m = format!("alice->bob #{i}");
         let env = alice_sess.encrypt(m.as_bytes()).unwrap();
         a_ws.send(Message::Binary(serde_json::to_vec(&RelayMessage {
@@ -265,6 +290,106 @@ async fn full_authenticated_e2e_conversation() {
         assert_eq!(got.from, "alice");
         let env: aqua_core::wire::Envelope = bincode::deserialize(&got.payload).unwrap();
         assert_eq!(bob_sess.decrypt(&env).unwrap(), m.as_bytes());
+        a_to_b.push(sent.elapsed());
+    }
+    eprintln!("first encrypted delivery with session setup: {first_ms:.2} ms");
+    for (name, samples) in [("alice->bob", &mut a_to_b), ("bob->alice", &mut b_to_a)] {
+        samples.sort_unstable();
+        let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1].as_secs_f64() * 1_000.0;
+        eprintln!("{name}: {} verified messages, p50 {:.2} ms, p95 {:.2} ms", samples.len(), percentile(50), percentile(95));
+    }
+
+    use aqua_core::file_transfer::{decrypt_file, encrypt_file};
+    for size in [256 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
+        let input = vec![0x53; size];
+        let sent = std::time::Instant::now();
+        let (envelope, ciphertext) = encrypt_file(&input, "fixture.bin", None).unwrap();
+        let url = format!("{base}/v1/blob/{}", envelope.cid);
+        http.post(&url).query(&[("plain_size", size)]).bearer_auth(&alice.token)
+            .body(ciphertext).send().await.unwrap().error_for_status().unwrap();
+        let upload_ms = sent.elapsed().as_secs_f64() * 1_000.0;
+
+        let received = std::time::Instant::now();
+        let ciphertext = http.get(&url).bearer_auth(&bob.token).send().await.unwrap()
+            .error_for_status().unwrap().bytes().await.unwrap();
+        let plaintext = decrypt_file(&envelope, &ciphertext).unwrap();
+        let download_ms = received.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(plaintext, input);
+        eprintln!("attachment {size} bytes: encrypt + upload {upload_ms:.2} ms, download + decrypt {download_ms:.2} ms");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resumable_circle_upload_reports_relay_confirmed_progress_and_roundtrips() {
+    let addr = spawn_slow_upload_server().await;
+    let base = format!("http://{addr}");
+    let identity = IdentityKeyPair::generate();
+    let (transport, _incoming) = aqua_client_core::Transport::connect(&base, "circleprogress", &identity)
+        .await.expect("connect test account to local relay");
+
+    let dir = tempfile::tempdir().unwrap();
+    use std::io::Write as _;
+    let fixtures: Vec<std::path::PathBuf> = std::env::var_os("AQUA_CIRCLE_VIDEO_FIXTURES")
+        .map(|value| std::env::split_paths(&value).collect()).unwrap_or_default();
+    let inputs = if fixtures.is_empty() {
+        // Portable fallback keeps CI independent from ffmpeg. Large enough
+        // to exercise multiple relay parts and monotonic confirmed offsets.
+        let p = dir.path().join("circle-test.webm");
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&(0..10 * 1024 * 1024).map(|i| (i % 251) as u8).collect::<Vec<_>>()).unwrap();
+        vec![p]
+    } else { fixtures };
+
+    for input in inputs {
+        let size = std::fs::metadata(&input).unwrap().len();
+        let filename = input.file_name().unwrap().to_string_lossy().into_owned();
+        let sealed_path = dir.path().join(format!("{filename}.sealed"));
+        let mut sealed = std::fs::File::create(&sealed_path).unwrap();
+        let envelope = aqua_core::file_transfer::encrypt_file_to(
+            std::fs::File::open(&input).unwrap(), &mut sealed, size,
+            &filename, Some("video/mp4".into()), Some("circle".into()),
+        ).unwrap();
+        sealed.flush().unwrap();
+        drop(sealed);
+
+        // Exercise cancel/resume only with the 30-second fixture, which is
+        // larger than one relay part. A short upload may be fully committed
+        // by the time its first acknowledgement reaches the client.
+        if size < 2 * 1024 * 1024 {
+            let mut stop_after_ack = false;
+            let completed = transport.upload_blob_resumable(&envelope, &sealed_path, "video", |sent, _| {
+                if sent > 0 { stop_after_ack = true; }
+                !stop_after_ack
+            }).await;
+            assert!(completed.is_ok(), "cancel after final relay acknowledgement is too late to reverse completion");
+        } else if size > 5 * 1024 * 1024 {
+            let mut stop_after_ack = false;
+            let stopped = transport.upload_blob_resumable(&envelope, &sealed_path, "video", |sent, _| {
+                if sent > 0 { stop_after_ack = true; }
+                !stop_after_ack
+            }).await;
+            assert!(stopped.is_err(), "cancellation should stop after an incomplete relay-confirmed part");
+        }
+
+        let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = progress.clone();
+        let upload_started = std::time::Instant::now();
+        transport.upload_blob_resumable(&envelope, &sealed_path, "video", move |sent, total| {
+            observed.lock().unwrap().push((sent, total));
+            true
+        }).await.expect("resumable upload");
+        let upload_ms = upload_started.elapsed().as_secs_f64() * 1_000.0;
+        let progress = progress.lock().unwrap().clone();
+        assert!(progress.len() >= 2, "expected relay-confirmed progress, got {progress:?}");
+        assert!(progress.iter().all(|(sent, total)| *sent <= *total && *total == std::fs::metadata(&sealed_path).unwrap().len()));
+        assert!(progress.windows(2).all(|w| w[0].0 <= w[1].0), "progress went backwards: {progress:?}");
+        assert_eq!(progress.last().unwrap().0, progress.last().unwrap().1);
+        eprintln!("{}: {size} bytes, relay-confirmed offsets {} times, upload {:.1} ms", filename, progress.len(), upload_ms);
+
+        let downloaded = transport.download_blob(&envelope.cid).await.expect("download from test relay");
+        let mut plain = Vec::new();
+        aqua_core::file_transfer::decrypt_file_to(&envelope, std::io::Cursor::new(downloaded), &mut plain).unwrap();
+        assert_eq!(plain, std::fs::read(input).unwrap());
     }
 }
 
@@ -1679,4 +1804,93 @@ async fn oversized_websocket_message_closes_the_connection() {
         }
     }).await;
     assert_eq!(ended, Ok(true));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rtc2_ice_requires_registered_identity() {
+    let addr = spawn_server().await;
+    let base = format!("http://{addr}");
+    let http = test_http();
+    let url = format!("{base}/v1/rtc2/ice");
+    assert_eq!(http.get(&url).send().await.unwrap().status().as_u16(), 401);
+    let mut a = Client::new("rtc2iceqa");
+    a.login(&http, &base).await;
+    assert_eq!(http.get(&url).bearer_auth(&a.token).send().await.unwrap().status().as_u16(), 403);
+    let r = http.post(format!("{base}/v1/users/signup")).bearer_auth(&a.token)
+        .json(&serde_json::json!({"username":"rtc2iceqa","password":"qa-only-secret","display_name":"Synthetic QA"})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 204);
+    let r = http.get(&url).bearer_auth(&a.token).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    assert_eq!(r.headers().get("cache-control").unwrap(), "no-store");
+    assert!(r.json::<serde_json::Value>().await.unwrap().is_object());
+    // Existing legacy route keeps its existing response shape.
+    assert_eq!(http.get(format!("{base}/v1/ice")).send().await.unwrap().status().as_u16(), 200);
+}
+
+/// Real loopback server: strictly separate create and rotate, concurrent
+/// same-owner creates, owner ACL, old token revocation and constructor ACL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strict_bot_manager_owner_lifecycle() {
+    let addr = spawn_server().await;
+    let base = format!("http://{addr}");
+    let http = test_http();
+    async fn registered(http:&reqwest::Client,base:&str,name:&str)->Client {
+        let mut c=Client::new(name); c.login(http,base).await;
+        let email=format!("{name}@x.com");
+        let code:serde_json::Value=http.post(format!("{base}/v1/auth/email/request")).json(&serde_json::json!({"email":email})).send().await.unwrap().json().await.unwrap();
+        let t:serde_json::Value=http.post(format!("{base}/v1/auth/email/verify")).json(&serde_json::json!({"email":email,"code":code["dev_code"]})).send().await.unwrap().json().await.unwrap();
+        let r=http.post(format!("{base}/v1/users/register")).bearer_auth(&c.token).json(&serde_json::json!({"ticket":t["ticket"],"username":name,"password":"correct horse battery"})).send().await.unwrap();
+        assert!(r.status().is_success()); c
+    }
+    let a=registered(&http,&base,"qabotalice").await;
+    let b=registered(&http,&base,"qabotbob").await;
+    let url=format!("{base}/v1/bot/register-strict-v1");
+    let request=|owner:&Client, name:&str, op:&str, display:&str| http.post(&url).bearer_auth(&owner.token).json(&serde_json::json!({"username":name,"display_name":display,"operation":op}));
+    let unauth=http.post(&url).json(&serde_json::json!({"username":"qabottest","operation":"create"})).send().await.unwrap(); assert_eq!(unauth.status().as_u16(),401);
+    let missing=request(&a,"qabottest","rotate","").send().await.unwrap();assert_eq!(missing.status().as_u16(),404);
+    let (one,two)=tokio::join!(request(&a,"qabot.test","create","Actual name").send(),request(&a,"qabot.test","create","Actual name").send());
+    let one=one.unwrap();let two=two.unwrap();
+    assert!((one.status().is_success() && two.status().as_u16()==409)||(two.status().is_success() && one.status().as_u16()==409));
+    let (good,bad)=if one.status().is_success(){(one,two)}else{(two,one)};
+    assert!(!bad.text().await.unwrap().contains("aqbot_"));
+    let first:serde_json::Value=good.json().await.unwrap();
+    let old=first["token"].as_str().unwrap();
+    let me=|token:&str|http.get(format!("{base}/v1/bot/me")).header("Authorization",format!("Bot {token}"));
+    assert!(me(old).send().await.unwrap().status().is_success());
+    assert_eq!(request(&b,"qabot.test","create","Hijacked").send().await.unwrap().status().as_u16(),409);
+    assert_eq!(request(&b,"qabot.test","rotate","Hijacked").send().await.unwrap().status().as_u16(),404);
+    assert!(me(old).send().await.unwrap().status().is_success());
+    let list=|owner:&Client|http.get(format!("{base}/v1/bot/list")).bearer_auth(&owner.token);
+    let owned:serde_json::Value=list(&a).send().await.unwrap().json().await.unwrap();assert_eq!(owned[0]["username"],"qabot.test");assert_eq!(owned[0]["token"],"");
+    let other:serde_json::Value=list(&b).send().await.unwrap().json().await.unwrap();assert_eq!(other.as_array().unwrap().len(),0);
+    let spec_url=format!("{base}/v1/botmaker/owned/qabot.test");
+    let spec=serde_json::json!({"about":"synthetic bot","start":{"text":"hello"},"commands":[{"command":"help","description":"Help","reply":{"text":"help reply"}}]});
+    assert_eq!(http.put(&spec_url).bearer_auth(&b.token).json(&spec).send().await.unwrap().status().as_u16(),404);
+    assert!(http.put(&spec_url).bearer_auth(&a.token).json(&spec).send().await.unwrap().status().is_success());
+    let actual:serde_json::Value=http.get(&spec_url).bearer_auth(&a.token).send().await.unwrap().json().await.unwrap();
+    assert_eq!(actual["about"],"synthetic bot");assert_eq!(actual["commands"][0]["command"],"help");
+    assert_eq!(http.get(&spec_url).bearer_auth(&b.token).send().await.unwrap().status().as_u16(),404);
+    let next:serde_json::Value=request(&a,"qabot.test","rotate","Stale name").send().await.unwrap().json().await.unwrap();
+    let replacement=next["token"].as_str().unwrap();assert_ne!(replacement,old);
+    assert!(!me(old).send().await.unwrap().status().is_success());
+    let bot:serde_json::Value=me(replacement).send().await.unwrap().json().await.unwrap();assert_eq!(bot["display_name"],"Actual name");
+    assert_eq!(request(&a,"qabot.test","create","Stale").send().await.unwrap().status().as_u16(),409);
+    assert!(me(replacement).send().await.unwrap().status().is_success());
+    let del=format!("{base}/v1/bot/qabot.test");
+    assert_eq!(http.delete(&del).bearer_auth(&b.token).send().await.unwrap().status().as_u16(),403);
+    assert!(http.delete(&del).bearer_auth(&a.token).send().await.unwrap().status().is_success());
+    assert!(!me(replacement).send().await.unwrap().status().is_success());
+    assert_eq!(request(&a,"qabot.test","rotate","").send().await.unwrap().status().as_u16(),404);
+    let bob:serde_json::Value=request(&b,"qabot.test","create","Bob replacement").send().await.unwrap().json().await.unwrap();
+    let bob_token=bob["token"].as_str().unwrap();
+    let fresh:serde_json::Value=http.get(&spec_url).bearer_auth(&b.token).send().await.unwrap().json().await.unwrap();
+    assert!(fresh.is_null(),"replacement must not inherit previous constructor");
+    assert_eq!(http.put(&spec_url).bearer_auth(&a.token).json(&spec).send().await.unwrap().status().as_u16(),404);
+    let token_spec=format!("{base}/v1/botmaker/spec");
+    assert_eq!(http.put(&token_spec).header("Authorization",format!("Bot {replacement}")).json(&spec).send().await.unwrap().status().as_u16(),401);
+    assert_eq!(http.delete(&token_spec).header("Authorization",format!("Bot {replacement}")).send().await.unwrap().status().as_u16(),401);
+    assert!(http.put(&spec_url).bearer_auth(&b.token).json(&spec).send().await.unwrap().status().is_success());
+    let own:serde_json::Value=http.get(&token_spec).header("Authorization",format!("Bot {bob_token}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(own["about"],"synthetic bot");
+    assert!(http.delete(&del).bearer_auth(&b.token).send().await.unwrap().status().is_success());
 }

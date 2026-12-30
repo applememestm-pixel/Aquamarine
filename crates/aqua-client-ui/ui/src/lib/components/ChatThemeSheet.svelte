@@ -31,7 +31,7 @@
 <div class="ct-back" onclick={(e) => { if (e.target === e.currentTarget) onclose(); }}>
   <div class="ct" role="dialog" aria-modal="true" aria-label={$t("Chat theme")} tabindex="-1"
     onkeydown={(e) => { if (e.key === "Escape") { e.stopPropagation(); onclose(); } }}>
-    <header><h3>{$t("Chat theme")}</h3>{#if name}<span class="sub">{name}</span>{/if}<button data-x class="x" onclick={onclose} aria-label={$t("Close")}>×</button></header>
+    <header><h3>{$t("Chat theme")}</h3>{#if name}<span class="sub">{name}</span>{/if}<button data-x data-keep-x class="x" onclick={onclose} aria-label={$t("Close")}>×</button></header>
 
     <!-- A little chat in the chosen look -->
     <div class="pv" style={themeStyle(cur)}>

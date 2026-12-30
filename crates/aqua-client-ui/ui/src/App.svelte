@@ -2,9 +2,9 @@
   import Lazy from "./lib/components/Lazy.svelte";
   import { onMount } from "svelte";
   import { startAppIcon } from "./lib/appIcon";
-  import { startAutoscroll } from "./lib/autoscroll";
   import { startKeyboardInset } from "./lib/keyboard";
   import { startBack, onBack } from "./lib/back";
+  import { startProfileHandoff } from "./lib/profileHandoff";
   import { startRenames } from "./lib/rename";
   import { startNetwork } from "./lib/network";
   import { migrateCustomWallpaper, fitCurrentWallpaper, followWallpaper } from "./lib/theme";
@@ -47,13 +47,15 @@
   import { mediaSupport, installHint } from "./lib/media";
   import { tr } from "./lib/i18n";
   import CallModal from "./lib/components/CallModal.svelte";
+  import Rtc2CallPanel from "./lib/components/Rtc2CallPanel.svelte";
   import MediaPicker from "./lib/components/MediaPicker.svelte";
-  import { settingsOpen, openSettings } from "./lib/panels/settings";
+  import { settingsOpen, openSettings, loadSettingsPanel } from "./lib/panels/settings";
   import ProfileModal from "./lib/components/ProfileModal.svelte";
-  import { editorState } from "./lib/panels/photoEditor";
+  import { editorState, videoEditorState } from "./lib/panels/photoEditor";
   import { articleState } from "./lib/panels/articleComposer";
   import ArticleReader from "./lib/components/ArticleReader.svelte";
   import CircleRecorder from "./lib/components/CircleRecorder.svelte";
+  import FloatingCircle from "./lib/components/FloatingCircle.svelte";
   import PackSheet from "./lib/components/PackSheet.svelte";
   import MiniApp from "./lib/components/MiniApp.svelte";
   import PlannerComposer from "./lib/components/PlannerComposer.svelte";
@@ -79,6 +81,7 @@
   import PackManager from "./lib/components/PackManager.svelte";
   import RegistrationWizard from "./lib/components/RegistrationWizard.svelte";
   import ChatGroupSheet from "./lib/components/ChatGroupSheet.svelte";
+  import IncomingCard from "./lib/components/IncomingCard.svelte";
   import LockScreen from "./lib/components/LockScreen.svelte";
   import GroupCallPanel from "./lib/components/GroupCallPanel.svelte";
   import { groupCall, initGroupCalls } from "./lib/groupCall";
@@ -98,7 +101,7 @@
   import { initPresence, myActivity } from "./lib/presence";
   import { trackPlayed } from "./lib/played";
   import { startAutoBackup } from "./lib/backup";
-  import { refreshPeer, syncMyProfileOnConnect } from "./lib/people";
+  import { queueChatProfiles, syncMyProfileOnConnect } from "./lib/people";
   import { chats } from "./lib/stores";
   import { initShortcuts } from "./lib/shortcuts";
   import { loadReactionPack } from "./lib/reactionPack";
@@ -130,8 +133,7 @@
     wasConnected = on;
   });
   $effect(() => {
-    if (!$info?.connected) return;
-    for (const c of $chats) if (c.live) void refreshPeer(c.id);
+    queueChatProfiles($info?.connected ? $chats.filter((c) => c.live).map((c) => c.id) : []);
   });
   $effect(() => {
     const i = $info;
@@ -173,11 +175,9 @@
       }
     } catch { /* storage blocked */ }
     startPlanner();
-    startWorkspace();
     startCapsules();
     if (!/android|iphone|ipad/i.test(navigator.userAgent)) startBluetooth();
     startMesh();
-    startChannelStats();
     startHandoff();
     startOwnSync();
     startStoryViews();
@@ -212,15 +212,20 @@
     initTheme();
     startPower();
     startTabSwipe();
-    startPlugins();
-    startWidget();
     startBgNotify();
-    startReports();
     startPinchZoom();
     maybeShowWhatsNew(get(settings).whatsNew !== false);
     // Message times in this device's time zone (Rust can't ask Android for it).
     void api.setTzOffset(-new Date().getTimezoneOffset()).catch(() => {});
     bootstrap();
+    // Keep initial navigation and account data ahead of optional services.
+    const deferred = [startWorkspace, startChannelStats, startReports, startWidget, startPlugins];
+    let nextService = 0;
+    const startNext = () => {
+      try { deferred[nextService++](); }
+      finally { if (nextService < deferred.length) serviceTimer = setTimeout(startNext, 100); }
+    };
+    let serviceTimer = setTimeout(startNext, 350);
     initPresence();
     trackPlayed();
     startAutoBackup();
@@ -232,7 +237,7 @@
       if (wasPlaying && !now) void import("./lib/people").then((m) => m.publishMyProfile()).catch(() => {});
       wasPlaying = now;
     });
-    void loadReactionPack();
+    const emojiTimer = setTimeout(() => void loadReactionPack(), 950);
     const stopShortcuts = initShortcuts();
     // Browser shortcuts that would pop Chromium chrome (print dialog,
     // save-page, find bar, reload, zoom, view-source, downloads…). We
@@ -277,8 +282,6 @@
       const editable = t.closest("input, textarea, [contenteditable]");
       if (!editable) e.preventDefault();
     };
-    // Block middle-click autoscroll + drag-navigation artefacts.
-    const stopAutoscroll = startAutoscroll();
     const stopKeyboard = startKeyboardInset();
     // Single-media coordinator: whenever any audio/video starts playing,
     // pause every other one (inline previews, the lightbox, the top
@@ -298,6 +301,7 @@
     };
     // Phone Back button / back gesture: closes whatever is on top (lib/back.ts).
     const stopBack = startBack();
+    const stopProfileHandoff = startProfileHandoff();
     const stopRenames = startRenames();
     const stopNetwork = startNetwork();
     document.addEventListener("keydown", onKey);
@@ -311,15 +315,17 @@
       document.removeEventListener("visibilitychange", flushHidden);
       clearTimeout(iceT); clearInterval(iceI);
       window.removeEventListener("pagehide", flushHidden);
+      clearTimeout(serviceTimer);
+      clearTimeout(emojiTimer);
       stopIcon();
       stopUpdates();
       stopShortcuts();
       stopBack();
+      stopProfileHandoff();
       stopRenames();
       stopNetwork();
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("contextmenu", onCtx);
-      stopAutoscroll();
       stopKeyboard();
       document.removeEventListener("wheel", onWheel);
       document.removeEventListener("play", onMediaPlay, true);
@@ -355,9 +361,10 @@
   <TopPlayer />
   <div class="app" class:music-active={$activeTab === "music"}>
     <NavRail />
-    {#if $activeTab === "chats"}
+    <div class="chat-tab" hidden={$activeTab !== "chats"}>
       <ChatList />
-    {:else if $activeTab === "calls"}
+    </div>
+    {#if $activeTab === "calls"}
       <CallsPanel />
     {:else if $activeTab === "files"}
       <FilesPanel />
@@ -382,17 +389,21 @@
 <QrScanner />
 <WhatsNew />
 <CallModal />
+<Rtc2CallPanel />
 <MediaPicker />
-<Lazy when={$settingsOpen} load={() => import("./lib/components/SettingsPanel.svelte")} />
+<Lazy when={$settingsOpen} load={loadSettingsPanel} />
 <ProfileModal />
 <Lazy when={!!$editorState} load={() => import("./lib/components/PhotoEditor.svelte")} />
+<Lazy when={!!$videoEditorState} load={() => import("./lib/components/VideoEditor.svelte")} />
 <Lazy when={!!$articleState} load={() => import("./lib/components/ArticleComposer.svelte")} />
 <ArticleReader />
 <CircleRecorder />
+<FloatingCircle />
 <PackManager />
 <Lazy when={!!($stickerEditorState || $stickerQueue)} load={() => import("./lib/components/StickerEditor.svelte")} />
 <RegistrationWizard />
 <ChatGroupSheet />
+<IncomingCard />
 <LockScreen />
 <Lightbox />
 <ForwardPicker />

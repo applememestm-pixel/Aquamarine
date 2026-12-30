@@ -15,9 +15,7 @@
   export const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
   /** Only one player plays at a time (starting one pauses the others). */
   let active: HTMLMediaElement | null = null;
-  /** Small ↔ big: the player that opens next for the same file starts
-   *  where this one was (and keeps playing if it was). */
-  const handoff = new Map<string, { t: number; playing: boolean }>();
+
 </script>
 
 <script lang="ts">
@@ -35,39 +33,53 @@
   import { streamable, fmtSize, localPathOf } from "../media";
   import { api } from "../tauri";
   import { showToast } from "./Toast.svelte";
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
+  import { get } from "svelte/store";
+  import { info, activeId, activeTab } from "../stores";
+  import { attachMediaPosition, mediaAccountScope, mediaPositionKey, type ResumeKey } from "../mediaPositions";
 
   interface Props {
     src: string;
     kind?: "audio" | "voice" | "video";
     /** Extra button (opens the lightbox). */
-    onExpand?: () => void;
+    onExpand?: (play?: boolean) => void;
     poster?: string;
     name?: string;
     size?: number;
     autoplay?: boolean;
+    onFirstPlay?: () => void;
     /** Fill the parent box (lightbox / carousel slide) instead of sizing to the video. */
     fill?: boolean;
     /** The big viewer's player (hands its place back to the small one on close). */
     viewer?: boolean;
+    resumeKey?: ResumeKey;
+    viewerChrome?: boolean;
+    onViewerTap?: (event: MouseEvent) => boolean;
     /** It didn't load (an error, or a stream that stalled): the owner tries
      *  again its own way (ChatWindow: the whole file instead of the stream). */
     onRetry?: () => void;
   }
-  let { src, kind = "audio", onExpand, poster, name, size, autoplay = false, fill = false, viewer = false, onRetry }: Props = $props();
+  let { src, kind = "audio", onExpand, poster, name, size, autoplay = false, onFirstPlay, fill = false, viewer = false, resumeKey, viewerChrome = true, onViewerTap, onRetry }: Props = $props();
 
   // Local files stream over loopback HTTP (see lib/media.ts::streamUrl).
   let playSrc = $state("");
+  let revision = $state(0);
   let converted = "";      // src we already re-encoded (try once)
   let converting = $state(false);
   $effect(() => {
-    const s = src;
+    const s = src, attempt = revision;
+    untrack(()=>position?.flush());
+    current=0;duration=0;buffered=0;probing=false;
+    failed = "";
+    metaSeen = false;
+    waiting = false;
+    converted = "";
     playSrc = "";
     started = false;
     converting = false;
     void streamable(s)
-      .then((u) => { if (src === s) playSrc = u; })
-      .catch((e) => { failed = e instanceof Error ? e.message : String(e); showToast(failed, 12000); });
+      .then((u) => { if (src === s && revision === attempt) playSrc = u; })
+      .catch((e) => { if (src !== s || revision !== attempt) return; failed = e instanceof Error ? e.message : String(e); showToast(failed, 12000); });
   });
 
   const prefs = loadPrefs();
@@ -100,8 +112,9 @@
   // (playing it inside the bubble and a double tap for full screen was
   // clumsy on a small screen).
   const coarse = typeof matchMedia !== "undefined" && matchMedia("(pointer: coarse)").matches;
-  function tapVideo() {
-    if (onExpand && coarse && !theater && !isFs) { onExpand(); return; }
+  function tapVideo(e: MouseEvent) {
+    if (viewer && onViewerTap?.(e)) return;
+    if (onExpand && coarse && !theater && !isFs) { expand(true); return; }
     toggle();
   }
   function toggle() {
@@ -129,13 +142,8 @@
     stamp();
     if (!media) return;
     readDuration();
-    const h = handoff.get(src);
-    if (!h) probeLength();
-    if (h) {
-      handoff.delete(src);
-      try { media.currentTime = h.t; } catch { /* ignore */ }
-      if (h.playing) { started = true; void media.play().catch(() => {}); }
-    }
+    probeLength();
+    position?.restore();
     media.playbackRate = speed;
     media.volume = volume;
     media.muted = muted;
@@ -160,7 +168,7 @@
       if (b.start(i) <= media.currentTime + 0.5) buffered = b.end(i);
     }
   }
-  function onPlay() { playing = true; started = true; failed = ""; poke(); }
+  function onPlay() { if(media){if(active&&active!==media&&!active.paused)active.pause();active=media;} routeAtPlay=routeKey(); playing = true; if(!started)onFirstPlay?.(); started = true; failed = ""; poke(); }
 
   // A stream from the relay (loopback /r/) that never answers: no error event
   // comes, the player sat at 0:00 with a spinner forever. A full minute with
@@ -185,8 +193,8 @@
   function retry() {
     failed = "";
     stamp();
-    if (onRetry) { onRetry(); return; }
-    try { media?.load(); } catch { /* ignore */ }
+    onRetry?.();
+    revision++;
   }
   function onPause() { playing = false; showControls = true; }
   function onEnded() { playing = false; showControls = true; }
@@ -199,12 +207,12 @@
       converted = src;
       converting = true;
       failed = "";
-      const s = src;
+      const s = src, attempt = revision;
       void api.transcodeMedia(path)
         .then((out) => api.mediaStreamUrl(out))
-        .then((u) => { if (src === s) { playSrc = u; if (started || autoplay) queueMicrotask(play); } })
-        .catch((e) => { if (src === s) failed = `${tr("This format can't be played here")}: ${e}`; })
-        .finally(() => { if (src === s) converting = false; });
+        .then((u) => { if (src === s && revision === attempt) { playSrc = u; if (started || autoplay) queueMicrotask(play); } })
+        .catch((e) => { if (src === s && revision === attempt) failed = `${tr("This format can't be played here")}: ${e}`; })
+        .finally(() => { if (src === s && revision === attempt) converting = false; });
       return;
     }
     failed = code === 4 || code === 3 ? tr("This format can't be played here") : tr("Playback failed");
@@ -343,27 +351,71 @@
     document.addEventListener("fullscreenchange", on);
     return () => document.removeEventListener("fullscreenchange", on);
   });
-  // The viewer closed (or a player went away while playing): the one still
-  // on screen for this file picks up from here.
-  const onResume = (e: Event) => {
-    const d = (e as CustomEvent<{ src: string; t: number; playing: boolean }>).detail;
-    if (!media || viewer || d.src !== src) return;
-    try { media.currentTime = d.t; } catch { /* ignore */ }
-    if (d.playing) { started = true; void media.play().catch(() => {}); }
+  // A media source generation owns its own position and teardown. Never
+  // reactivate a hidden player when the viewer closes.
+  let position: ReturnType<typeof attachMediaPosition> | null = null;
+  let captured: HTMLMediaElement | null = null;
+  let boundScope="", boundKey="";
+  const scopeKey=$derived.by(()=>{void $info;return mediaAccountScope()});
+  $effect(() => {
+    const el=media, url=playSrc, key=mediaPositionKey(src,resumeKey);
+    const scope=scopeKey;
+    if(!el||!url)return;
+    captured=el;boundScope=scope;boundKey=key;
+    const p=untrack(()=>attachMediaPosition(el,key,scope,{allowWrite:()=>!probing}));
+    position=p;
+    return ()=>{
+      p.flush();el.pause();p.destroy();if(untrack(()=>resumeKey===false))p.forget();
+      if(position===p)position=null;
+    };
+  });
+  const onPosition = (e: Event) => {
+    const d=(e as CustomEvent<{scope:string;key:string;t:number}>).detail;
+    if(!media||viewer||!d.key||d.scope!==mediaAccountScope()||d.key!==mediaPositionKey(src,resumeKey))return;
+    media.pause();try {media.currentTime=d.t;}catch{}
   };
-  if (typeof window !== "undefined") window.addEventListener("aqua-media-resume", onResume);
-  function expand() {
-    if (media && media.currentTime > 0) { handoff.set(src, { t: media.currentTime, playing: !media.paused }); media.pause(); }
-    onExpand?.();
+  window.addEventListener("aqua-media-position",onPosition);
+  function expand(play?:boolean) {
+    const shouldPlay=play??(!!media&&!media.paused);
+    position?.flush();media?.pause();
+    onExpand?.(shouldPlay);
   }
-  onDestroy(() => {
-    window.removeEventListener("aqua-media-resume", onResume);
-    if (viewer && media && media.currentTime > 0) {
-      const detail = { src, t: media.currentTime, playing: !media.paused };
-      setTimeout(() => window.dispatchEvent(new CustomEvent("aqua-media-resume", { detail })), 0);
+  function routeKey(){return JSON.stringify([get(activeTab),get(activeId),document.body.classList.contains("chat-open"),document.body.classList.contains("chat-exiting"),mediaAccountScope()])}
+  let routeAtPlay="";
+  function pauseHidden(){
+    if(kind!=="video")return;
+    position?.flush();media?.pause();
+    if(theater&&box){
+      if(home?.parent.isConnected){try{setTheater(false)}catch{box.remove()}}
+      else {box.remove();home=null;theater=false;sideways=false}
     }
-    if (home && box) { try { box.remove(); } catch { /* ignore */ } }
-    if (active === media) active = null;
+  }
+  $effect(() => {
+    void $activeTab;void $activeId;void $info;
+    if(routeAtPlay&&routeAtPlay!==routeKey())pauseHidden();
+  });
+  $effect(() => {
+    const node=box;if(!node||kind!=="video")return;
+    const observer=typeof IntersectionObserver!=="undefined"?new IntersectionObserver(entries=>{
+      if(entries.some(e=>!e.isIntersecting)&&!theater&&!isFs&&document.pictureInPictureElement!==media)pauseHidden();
+    }):null;
+    observer?.observe(node);
+    const bodyObserver=new MutationObserver(()=>{if(routeAtPlay&&routeAtPlay!==routeKey())pauseHidden()});
+    bodyObserver.observe(document.body,{attributes:true,attributeFilter:["class"]});
+    return ()=>{observer?.disconnect();bodyObserver.disconnect()};
+  });
+  onDestroy(() => {
+    window.removeEventListener("aqua-media-position",onPosition);
+    position?.flush();const el=captured??media;
+    if(el){const t=el.currentTime;el.pause();
+      if(viewer&&boundKey&&boundScope===mediaAccountScope()&&Number.isFinite(t))window.dispatchEvent(new CustomEvent("aqua-media-position",{detail:{scope:boundScope,key:boundKey,t}}));
+      if(document.pictureInPictureElement===el)void document.exitPictureInPicture().catch(()=>{});
+      el.removeAttribute("src");el.load();}
+    if(isFs && "__TAURI_INTERNALS__" in window)void windowFs(false);
+    if(box&&document.fullscreenElement===box)void document.exitFullscreen().catch(()=>{});
+    if(home&&box){try{box.remove()}catch{}}
+    if(active===el)active=null;
+    if(hideTimer)clearTimeout(hideTimer);
   });
 
   // ---- controls auto-hide (video)
@@ -523,7 +575,8 @@
     class:theater
     class:fs={isFs}
     class:sideways
-    class:hide={!showControls}
+    class:hide={viewer ? !viewerChrome : !showControls}
+    class:immersive={viewer}
     bind:this={box}
     tabindex="0"
     role="group"
@@ -550,7 +603,7 @@
       onplaying={() => (waiting = false)}
       oncanplay={() => (waiting = false)}
       onerror={onError}
-      onclick={(e) => { e.stopPropagation(); tapVideo(); }}
+      onclick={(e) => { e.stopPropagation(); tapVideo(e); }}
       ondblclick={(e) => { e.stopPropagation(); if (!coarse) void toggleFs(); }}
     ></video>
 
@@ -560,16 +613,16 @@
     {#if converting}
       <div class="center err">{$t("Converting to a playable format…")}</div>
     {:else if failed}
-      <div class="center err">{failed}{#if onRetry || /\/r\//.test(playSrc)}<button class="retry" onclick={(e) => { e.stopPropagation(); retry(); }}>{$t("Retry")}</button>{/if}</div>
+      <div class="center err">{failed}<button class="retry" onclick={(e) => { e.stopPropagation(); retry(); }}>{$t("Retry")}</button></div>
     {:else if waiting && playing}
       <div class="center"><span class="spin"></span></div>
-    {:else if !playing}
-      <button class="big" onclick={(e) => { e.stopPropagation(); tapVideo(); }} aria-label={$t("Play")}>{@render ico(I.play, true)}</button>
+    {:else if !playing && (!viewer || viewerChrome)}
+      <button class="big" onclick={(e) => { e.stopPropagation(); tapVideo(e); }} aria-label={$t("Play")}>{@render ico(I.play, true)}</button>
     {/if}
 
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="ctl" onclick={(e) => e.stopPropagation()}>
+    <div class="ctl" inert={viewer && !viewerChrome} onclick={(e) => e.stopPropagation()}>
       <div class="dock">
       {@render seekbar()}
       <div class="row">
@@ -587,11 +640,11 @@
           {#if infoOpen}<div class="menu info">{infoLine || $t("Video")}</div>{/if}
         </div>
         {#if onExpand && !theater && !isFs}
-          <button class="ib" onclick={expand} title={$t("Open in viewer")}>{@render ico(I.expand)}</button>
+          <button class="ib" onclick={() => expand()} title={$t("Open in viewer")}>{@render ico(I.expand)}</button>
         {/if}
-        {#if canPip}<button class="ib opt" onclick={() => void pip()} title={$t("Picture in picture")}>{@render ico(I.pip)}</button>{/if}
-        <button class="ib opt" class:on={theater} onclick={() => setTheater(!theater)} title={$t(theater ? "Exit window mode (W)" : "Fill the window (W)")}>{@render ico(I.theater)}</button>
-        <button class="ib" onclick={() => void toggleFs()} title={$t(isFs ? "Exit full screen (F)" : "Full screen (F)")}>{@render ico(isFs ? I.fsx : I.fs)}</button>
+        {#if canPip && !viewer}<button class="ib opt" onclick={() => void pip()} title={$t("Picture in picture")}>{@render ico(I.pip)}</button>{/if}
+        {#if !viewer}<button class="ib opt" class:on={theater} onclick={() => setTheater(!theater)} title={$t(theater ? "Exit window mode (W)" : "Fill the window (W)")}>{@render ico(I.theater)}</button>
+        <button class="ib" onclick={() => void toggleFs()} title={$t(isFs ? "Exit full screen (F)" : "Full screen (F)")}>{@render ico(isFs ? I.fsx : I.fs)}</button>{/if}
       </div>
       </div>
     </div>
@@ -672,6 +725,9 @@
   /* Phone held upright, wide video: lay the player on its side. */
   .vp.theater.sideways { inset: auto; top: 50%; left: 50%; width: 100vh; height: 100vw; transform: translate(-50%, -50%) rotate(90deg); }
   .vp.hide { cursor: none; }
+  .vp.immersive { min-width:0; }
+  .vp.immersive.hide { cursor: pointer; }
+  .vp.immersive .ctl { padding-bottom:calc(8px + var(--sab,0px)); }
   .vp.hide .ctl, .vp.hide .top { opacity: 0; pointer-events: none; }
 
   .top {

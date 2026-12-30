@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Aquamarine",
-  "version": "1.21.0-30",
+  "version": "2.0.0",
   "identifier": "app.aquamarine.desktop",
   "build": {
     "frontendDist": "ui/dist",
     "devUrl": "http://localhost:5173",
-    "beforeDevCommand": "npm --prefix ui run dev || npm run dev",
-    "beforeBuildCommand": "npm --prefix ui run build || npm run build"
+    "beforeDevCommand": { "script": "npm run dev", "cwd": "ui" },
+    "beforeBuildCommand": { "script": "npm run build", "cwd": "ui" }
   },
   "app": {
     "windows": [
@@ -60,6 +60,8 @@
       "icons/icon.ico"
     ],
     "linux": {
+      "deb": { "desktopTemplate": "aquamarine.desktop.template" },
+      "rpm": { "desktopTemplate": "aquamarine.desktop.template" },
       "appimage": {
         "bundleMediaFramework": true
       }

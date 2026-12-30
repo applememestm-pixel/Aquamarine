@@ -164,7 +164,7 @@
   {#if open}
     <div class="sp-list" role="listbox">
       <div class="sp-head">
-        <span>{$t("Servers")}</span>
+        <span>{navigator.language.startsWith("ru") ? "Выберите сервер для входа" : "Choose a server to sign in"}</span>
         {#if probing || scanning}<span class="sp-busy">{$t(scanning ? "Searching the local network…" : "Checking…")}</span>{/if}
         <button type="button" class="sp-re" onclick={refresh} disabled={probing || scanning} title={$t("Check again")}>↻</button>
       </div>
@@ -193,7 +193,7 @@
       {:else}
         <div class="sp-empty">{$t(probing ? "Checking…" : "No servers yet — type an address")}</div>
       {/each}
-      <div class="sp-foot">{$t("Location is approximate (by IP).")}</div>
+      <div class="sp-foot">{navigator.language.startsWith("ru") ? "Для входа выберите сервер, где создали аккаунт. Мс — время ответа. Адрес своего сервера можно ввести вручную." : "Use the server where you registered. Response time is shown in ms. You can also type your own server address."}</div>
     </div>
   {/if}
 </div>

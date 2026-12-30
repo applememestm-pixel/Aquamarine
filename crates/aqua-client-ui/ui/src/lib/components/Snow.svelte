@@ -77,6 +77,7 @@
 <style>
   .snow { position: absolute; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
   .flurry { position: absolute; inset: -100% 0 0; animation: snow var(--duration) linear infinite; }
+  :global(html.wk-linux.wk-lowfx) .flurry { animation: none; }
   .flakes { position: relative; height: 50%; }
   .flakes i { position: absolute; width: var(--size); height: var(--size); border-radius: 50%; background: #fff; opacity: .7; }
   @keyframes snow { to { transform: translateY(50%); } }

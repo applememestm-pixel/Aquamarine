@@ -106,6 +106,8 @@ struct PackMeta {
     /// File name of the pack icon.
     #[serde(default)]
     icon: Option<String>,
+    #[serde(default)]
+    emojis: std::collections::BTreeMap<String,String>,
 }
 
 /// `pack.json` as loose JSON, for updating some keys and keeping the rest.
@@ -320,6 +322,7 @@ fn scan_sticker_packs(dir: &Path) -> Vec<StickerPack> {
         if items.is_empty() && !(editable && pack_dir.join("pack.json").exists()) {
             continue;
         }
+        for item in &mut items {if let Some(file)=Path::new(&item.path).file_name().and_then(|n|n.to_str()){if let Some(emoji)=meta.emojis.get(file){item.emoji=Some(emoji.clone());}}}
         sort_items(&mut items, &meta.order);
         let kind = if meta.kind.as_deref() == Some("custom_emoji") { "emoji" } else { "sticker" };
         let icon = meta.icon.as_ref()

@@ -35,14 +35,15 @@ export async function ensureNotifyPermission(ask = true): Promise<boolean> {
 }
 
 /** Show a notification if the user wants them and the OS allows. */
-export async function osNotify(title: string, body: string, peer?: string): Promise<void> {
+export async function osNotify(title: string, body: string, peer?: string, mention = false, scope?: [string,string]): Promise<void> {
   if (!get(settings).notifyDesktop) return;
   if (!(await ensureNotifyPermission(false))) return;
+  if (scope) { const {info}=await import("./stores"); const current=get(info); if(current?.username!==scope[0]||current?.data_dir!==scope[1])return; }
   try {
     if (inTauri()) {
       if (peer) {
         const { invoke } = await import("@tauri-apps/api/core");
-        await invoke("notify_message", { peer, title, preview: body });
+        await invoke("notify_message", { peer, title, preview: body, mention, scope });
         return;
       }
       const n = await import("@tauri-apps/plugin-notification");
@@ -126,7 +127,7 @@ export function startBgNotify(): () => void {
         if (stopped || !get(lock.lockLoaded) || get(lock.locked)) return;
         const s = get(settings);
         const rules = get(privacy.privacy).messages;
-        const allowed = new Set(get(wrote.wroteTo));
+        const allowed = new Set([...get(wrote.wroteTo)].filter(peer=>!rules.deny.includes(peer)&&!get(ghost.blocked).has(peer)));
         for (const peer of rules.allow) if (!rules.deny.includes(peer)) allowed.add(peer);
         if (rules.who === "contacts") {
           for (const peer of Object.keys(get(contacts.contacts))) if (!rules.deny.includes(peer)) allowed.add(peer);

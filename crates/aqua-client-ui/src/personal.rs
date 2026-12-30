@@ -91,15 +91,20 @@ pub fn delete_sound(state: State<'_, StdMutex<AppState>>, id: String) -> Result<
 fn theme_path_ok(path: &str) -> Result<PathBuf, String> {
     let p = PathBuf::from(path);
     match ext_of(path).as_str() {
-        "aquatheme" | "json" => Ok(p),
+        "aquatheme" | "json" | "aqtheme" => Ok(p),
         _ => Err("theme files end in .aquatheme".into()),
     }
 }
 
 /// Save a theme config the user exported (path from a save dialog).
 #[tauri::command]
-pub fn write_theme_file(app: tauri::AppHandle, path: String, text: String) -> Result<(), String> {
-    if text.len() as u64 > MAX_THEME {
+pub fn write_theme_file(app: tauri::AppHandle, path: String, text: Option<String>, bytes: Option<Vec<u8>>) -> Result<(), String> {
+    let contents = match (text, bytes) {
+        (Some(text), None) => text.into_bytes(),
+        (None, Some(bytes)) => bytes,
+        _ => return Err("expected one theme file".into()),
+    };
+    if contents.len() as u64 > MAX_THEME {
         return Err("theme too large".into());
     }
     if path.starts_with("content://") {
@@ -109,12 +114,12 @@ pub fn write_theme_file(app: tauri::AppHandle, path: String, text: String) -> Re
         let mut options = tauri_plugin_fs::OpenOptions::new();
         options.read(false).write(true).truncate(true).create(true);
         let mut file = app.fs().open(tauri_plugin_fs::FilePath::Url(url), options).map_err(|e| format!("open theme: {e}"))?;
-        file.write_all(text.as_bytes()).map_err(|e| format!("write theme: {e}"))?;
+        file.write_all(&contents).map_err(|e| format!("write theme: {e}"))?;
         file.sync_all().map_err(|e| format!("save theme: {e}"))?;
         return Ok(());
     }
     let p = theme_path_ok(&path)?;
-    std::fs::write(p, text).map_err(|e| format!("write: {e}"))
+    std::fs::write(p, &contents).map_err(|e| format!("write: {e}"))
 }
 
 /// Save a text export the user picked a place for (calendar .ics, a chat
@@ -371,6 +376,49 @@ pub fn set_window_icon(window: tauri::WebviewWindow, rgba: Vec<u8>, size: u32) -
         let _ = (window, rgba);
         Ok(())
     }
+}
+
+/// Apply a real platform launcher icon, rather than reporting success for a
+/// window-only change. PNG is the page's bounded square raster, not a path.
+#[tauri::command]
+pub async fn apply_launcher_icon(app: tauri::AppHandle, mode: String, png: Option<Vec<u8>>, pin: bool) -> Result<String, String> {
+    if !matches!(mode.as_str(), "default"|"pearl"|"tide"|"crystal"|"bubbles"|"custom") { return Err("invalid icon preset".into()); }
+    if mode != "default" && png.is_none() { return Err("missing icon image".into()); }
+    if let Some(p) = &png {
+        if p.len() < 33 || p.len() > 2_000_000 || !p.starts_with(b"\x89PNG\r\n\x1a\n") || &p[12..16] != b"IHDR" || u32::from_be_bytes(p[16..20].try_into().unwrap()) != 256 || u32::from_be_bytes(p[20..24].try_into().unwrap()) != 256 { return Err("invalid 256px PNG icon".into()); }
+        let image=tauri::image::Image::from_bytes(p).map_err(|e|e.to_string())?;
+        if image.width()!=256 || image.height()!=256 {return Err("invalid icon dimensions".into());}
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use sha2::{Digest, Sha256};
+        let _=(app,pin);
+        // APPIMAGE is the actual installed file; current_exe is the mounted
+        // AppImage's temporary internal executable. Never match by name alone.
+        let mut allowed=Vec::new();
+        for p in [std::env::current_exe().ok(),std::env::var_os("APPIMAGE").map(PathBuf::from)].into_iter().flatten() {
+            if p.is_absolute() { if let Ok(p)=std::fs::canonicalize(p) {allowed.push(p);} }
+        }
+        let home=std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p|p.is_absolute()).or_else(||dirs::home_dir().map(|p|p.join(".local/share"))).ok_or("no XDG data directory")?;
+        let dirs=std::env::split_paths(&std::env::var_os("XDG_DATA_DIRS").unwrap_or_else(||"/usr/local/share:/usr/share".into())).collect::<Vec<_>>();
+        let paths=std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+        let hash=png.as_ref().map(|p|hex::encode(Sha256::digest(p)));
+        let data=if mode=="default" {None} else {png.as_deref().zip(hash.as_deref())};
+        let count=crate::launcher_icon_linux::apply(&home,&dirs,&allowed,&paths,data)?;
+        return Ok(if count>0 {"launcher-updated"} else {"in-app-only"}.into());
+    }
+    #[cfg(target_os = "android")]
+    {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let _=app;
+        let bitmap=png.as_ref().filter(|_|mode=="custom" && pin).map(|p|STANDARD.encode(p));
+        let r=crate::gallery::android::files("applyLauncherIcon",serde_json::json!({"mode":mode,"png":bitmap,"pin":pin})).await?;
+        return r.get("status").and_then(|x|x.as_str()).map(str::to_owned).ok_or("launcher did not report status".into());
+    }
+    #[cfg(target_os = "windows")]
+    { let _=pin; set_shortcut_icon(app,if mode=="default" {None}else{png})?; return Ok("window-and-shortcuts-requested".into()); }
+    #[cfg(not(any(target_os = "linux",target_os = "android",target_os = "windows")))]
+    { let _=(app,mode,png,pin); Ok("in-app-only".into()) }
 }
 
 /// Windows: the desktop / Start-menu shortcuts take the chosen logo too

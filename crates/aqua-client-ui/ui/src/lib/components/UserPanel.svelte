@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ownAvatar } from "../people";
   import EmojiStatus from "./EmojiStatus.svelte";
   import { accounts, loadAccounts, switchAccount, accountsFull, MAX_ACCOUNTS } from "../accounts";
   import { t, tr } from "../i18n";
@@ -145,7 +146,7 @@
       </div>
       <div class="card-ava-wrap">
         <div class="ava big" style:background={`linear-gradient(135deg, ${$profile.banner_a}, ${$profile.banner_b})`}>
-          {#if $profile.avatar_url}<img src={$profile.avatar_url} alt="" />{:else}{letter}{/if}
+          {#if $ownAvatar}<img src={$ownAvatar} alt="" />{:else}{letter}{/if}
           <span class="dot big {$myOnline}"></span>
         </div>
       </div>
@@ -211,7 +212,7 @@
 
   <button class="who" onclick={toggleMenu} title={$t("Status, accounts and server")}>
     <div class="ava" style:background={`linear-gradient(135deg, ${$profile.banner_a}, ${$profile.banner_b})`}>
-      {#if $profile.avatar_url}<img src={$profile.avatar_url} alt="" />{:else}{letter}{/if}
+      {#if $ownAvatar}<img src={$ownAvatar} alt="" />{:else}{letter}{/if}
       <span class="dot {$info?.connected ? $myOnline : 'offline'}"></span>
     </div>
     <div class="who-text">

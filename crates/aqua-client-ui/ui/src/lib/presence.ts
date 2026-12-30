@@ -6,8 +6,9 @@
  * public card (avatar / banner / bio) from the server.
  */
 
-import { writable, readable, get } from "svelte/store";
+import { writable, readable, derived, get } from "svelte/store";
 import { profile } from "./profile";
+import { ghost } from "./ghost";
 import { chats } from "./stores";
 import { api, events } from "./tauri";
 import type { Activity } from "./types";
@@ -101,6 +102,19 @@ function persisted<T>(key: string, init: T) {
 
 /** Our chosen online status (Discord's status picker). */
 export const myOnline = persisted<OnlineStatus>("aqua.onlineStatus", "online");
+export const ghostModeActive = derived([ghost, myOnline], ([prefs, status]) =>
+  prefs.noReadReceipts || prefs.noTyping || status === "invisible");
+
+let beforeGhost: Exclude<OnlineStatus, "invisible"> = "online";
+export function toggleGhostMode() {
+  const enabled = !get(ghostModeActive);
+  const status = get(myOnline);
+  if (enabled && status !== "invisible") beforeGhost = status;
+  ghost.update((prefs) => ({ ...prefs, noReadReceipts: enabled, noTyping: enabled }));
+  if (enabled) myOnline.set("invisible");
+  else if (status === "invisible") myOnline.set(beforeGhost);
+}
+
 /** Share what we play / listen to / watch with chat partners. */
 export const shareActivity = persisted<boolean>("aqua.shareActivity", true);
 /** What the detector currently sees on this PC. */

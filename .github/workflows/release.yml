@@ -46,6 +46,8 @@ env:
   # without it installs no updates, so a release without it is stopped
   # below. Repo → Settings → Variables → UPDATE_PUBKEY.
   AQUA_UPDATE_PUBKEY: ${{ vars.UPDATE_PUBKEY }}
+  # v2.0.0 stays a draft until essential builds and signed sums pass.
+  ATOMIC_RELEASE: ${{ github.ref_name == 'v2.0.0' && 'true' || 'false' }}
   # Which release the files go to.
   REL_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'nightly' }}
   NIGHTLY: ${{ startsWith(github.ref, 'refs/tags/v') && 'false' || 'true' }}
@@ -77,6 +79,49 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        if: env.ATOMIC_RELEASE == 'true'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: crates/aqua-client-ui/ui/package-lock.json
+      - name: v2.0.0 frontend release gate
+        if: env.ATOMIC_RELEASE == 'true'
+        working-directory: crates/aqua-client-ui/ui
+        run: |
+          npm ci
+          npm run check
+          npm run test:unit
+      - uses: dtolnay/rust-toolchain@stable
+        if: env.ATOMIC_RELEASE == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: env.ATOMIC_RELEASE == 'true'
+        with:
+          workspaces: . -> target
+          shared-key: checks
+      - name: v2.0.0 release contract checks
+        if: env.ATOMIC_RELEASE == 'true'
+        run: |
+          python3 tools/check-invokes.py
+          python3 tools/settings_index.py --check
+          python3 tools/check_android.py
+          python3 tools/updates_feed_test.py
+          bash tools/site-verify-test.sh
+      - uses: taiki-e/install-action@v2
+        if: env.ATOMIC_RELEASE == 'true'
+        with:
+          tool: cargo-audit
+      - name: v2.0.0 dependency security gate
+        if: env.ATOMIC_RELEASE == 'true'
+        run: |
+          cargo audit
+          python3 tools/verify_glib_backport.py
+          cargo audit --file crates/aqua-client-ui/Cargo.lock --ignore RUSTSEC-2024-0429
+          cargo audit --file crates/aqua-server-app/Cargo.lock --ignore RUSTSEC-2024-0429
+          npm --prefix crates/aqua-client-ui/ui audit --omit=dev --audit-level=high
+      - name: v2.0.0 core and relay release gate
+        if: env.ATOMIC_RELEASE == 'true'
+        run: cargo test --locked --workspace
       - name: UPDATE_PUBKEY is the public half of UPDATE_SIGNING_KEY
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
@@ -114,6 +159,13 @@ jobs:
           title="Aquamarine ${TAG#v}"
           kind=(--latest)
           if [ "$PRE" = "true" ]; then title="$title (pre-release)"; kind=(--prerelease --latest=false); fi
+          if [ "$ATOMIC_RELEASE" = "true" ]; then
+            if gh release view "$TAG" >/dev/null 2>&1 && [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != "true" ]; then
+              echo "::error::Refusing to overwrite already-published v2.0.0"
+              exit 1
+            fi
+            kind=(--draft --latest=false)
+          fi
           # The build jobs may create the release at the same moment: retry,
           # editing it if it already exists.
           for i in 1 2 3 4 5; do
@@ -147,6 +199,10 @@ jobs:
             name: linux-x64
             rust-target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 
@@ -177,6 +233,11 @@ jobs:
         run: |
           npm ci
           npm run build
+
+      - name: v2.0.0 native application regression gate
+        if: env.ATOMIC_RELEASE == 'true' && runner.os == 'Linux'
+        working-directory: crates/aqua-client-ui
+        run: cargo test --locked --release --target ${{ matrix.rust-target }} --lib
 
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version '^2' --locked
@@ -251,7 +312,8 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: dist/*
 
@@ -340,7 +402,8 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: dist/*
 
@@ -402,11 +465,16 @@ jobs:
       - name: Build APK
         working-directory: crates/aqua-server-app
         run: |
+          set -euo pipefail
           # versionCode in the order of the in-app updater (tools/android_version_code.py):
           # Tauri's own rule made 1.2.2 "older" than 1.2.11 and Android refused the update.
           code=$(python3 "$GITHUB_WORKSPACE/tools/android_version_code.py" "$(jq -r .version tauri.conf.json)")
           jq --argjson c "$code" '.bundle.android.versionCode = $c' tauri.conf.json > tauri.conf.json.tmp && mv tauri.conf.json.tmp tauri.conf.json
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo tauri android build --apk --target aarch64 --target armv7 --ci
+          mapfile -t apks < <(find gen/android -name '*universal*release*.apk' -type f)
+          test "${#apks[@]}" -eq 1
+          python3 "$GITHUB_WORKSPACE/tools/verify_android_release_elf.py" "${apks[0]}"
           grep -q "versionCode=$code" gen/android/app/tauri.properties || { echo "::error::versionCode $code didn't reach the build"; cat gen/android/app/tauri.properties; exit 1; }
 
       - name: Sign APK
@@ -415,29 +483,60 @@ jobs:
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          set -e
-          apk=$(find crates/aqua-server-app/gen/android -name '*universal*release*.apk' | head -1)
-          [ -n "$apk" ] || apk=$(find crates/aqua-server-app/gen/android -name '*release*.apk' | head -1)
+          set -euo pipefail
+          apk=$(find crates/aqua-server-app/gen/android -name '*universal*release*.apk' -print -quit)
+          if [ -z "$apk" ] || [ ! -s "$apk" ]; then
+            echo "::error::Universal Android release APK missing"
+            exit 1
+          fi
+          # Release upgrades must use the configured stable key; never
+          # silently generate a new signer or select a different alias.
           trim() { printf '%s' "$1" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
           KS_PASS=$(trim "$KS_PASS"); KS_ALIAS=$(trim "$KS_ALIAS")
-          if [ -n "$KS_B64" ]; then
-            printf '%s' "$KS_B64" | tr -d ' \t\r\n' | base64 -d > ks.jks
-            if ! keytool -list -keystore ks.jks -storepass "$KS_PASS" -alias "$KS_ALIAS" >/dev/null 2>&1; then
-              KS_ALIAS=$(keytool -list -keystore ks.jks -storepass "$KS_PASS" 2>/dev/null | awk -F, '/PrivateKeyEntry/ {print $1; exit}')
-            fi
-          else
-            echo "::warning::ANDROID_KEYSTORE_B64 not set — signing with a throwaway key"
-            KS_PASS=aquamarine; KS_ALIAS=aquamarine
-            keytool -genkeypair -keystore ks.jks -storepass "$KS_PASS" -keypass "$KS_PASS" \
-              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Aquamarine, O=Aquamarine, C=RU"
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "::error::ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS are required for release APK signing"
+            exit 1
+          fi
+          export KS_PASS
+          umask 077
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          ks="$keydir/ks.jks"
+          printf '%s' "$KS_B64" | tr -d ' \t\r\n' | base64 -d > "$ks"
+          if ! keyinfo=$(LC_ALL=C keytool -list -v -keystore "$ks" -storepass:env KS_PASS -alias "$KS_ALIAS" 2>/dev/null) || ! grep -q '^Entry type: PrivateKeyEntry$' <<< "$keyinfo"; then
+            echo "::error::Configured Android signing alias is not a private key or keystore cannot be opened"
+            exit 1
           fi
           bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$bt/zipalign" -f -p 4 "$apk" aligned.apk
+          "$bt/zipalign" -f -P 16 4 "$apk" aligned.apk
           mkdir -p dist
-          "$bt/apksigner" sign --ks ks.jks --ks-pass "pass:$KS_PASS" --key-pass "pass:${KS_PASS}" \
+          "$bt/apksigner" sign --ks "$ks" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
             --ks-key-alias "$KS_ALIAS" --out dist/AquamarineServer.apk aligned.apk
-          "$bt/apksigner" verify dist/AquamarineServer.apk
-          rm -f ks.jks dist/*.idsig
+          # Public certificate SHA-256 verified on all four published
+          # v1.21.0 / v1.21.0-30 client and server APKs. A deliberate key
+          # rotation requires an explicit migration, never a fallback.
+          expected_signer=9eab8a9ff8c9a78f3cc585ca456500f7fa4deea3479791405c4bd6d2b001a9a1
+          cert_report=$("$bt/apksigner" verify --verbose --print-certs dist/AquamarineServer.apk)
+          printf '%s\n' "$cert_report"
+          signer=$(printf '%s\n' "$cert_report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          if [ "$signer" != "$expected_signer" ] || ! grep -qx 'Number of signers: 1' <<< "$cert_report" || ! grep -q '^Verified using v2 scheme .*: true$' <<< "$cert_report" || ! grep -q '^Verified using v3 scheme .*: true$' <<< "$cert_report"; then
+            echo "::error::APK signer differs from the published Android release key"
+            exit 1
+          fi
+          "$bt/zipalign" -c -P 16 4 dist/AquamarineServer.apk
+          badging=$("$bt/aapt" dump badging dist/AquamarineServer.apk)
+          identity=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+          code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
+          if [ "$identity" != "app.aquamarine.server" ] || ! [[ "$code" =~ ^[0-9]+$ ]] || [ "$code" -le 121000030 ]; then
+            echo "::error::APK identity or monotonic versionCode is not suitable for upgrading the published Android app"
+            exit 1
+          fi
+          if ! grep -q "^native-code:.*'arm64-v8a'" <<< "$badging" || ! grep -q "^native-code:.*'armeabi-v7a'" <<< "$badging"; then
+            echo "::error::Universal APK is missing a previously published Android ABI"
+            exit 1
+          fi
+          echo "Verified official package $identity versionCode=$code signer=$signer"
+          rm -f dist/*.idsig
 
       - uses: actions/upload-artifact@v4
         with:
@@ -450,7 +549,8 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: dist/*
 
@@ -466,6 +566,10 @@ jobs:
     name: mobile (android)
     needs: notes
     runs-on: ubuntu-22.04
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 
@@ -504,81 +608,49 @@ jobs:
         env:
           AQUA_FIREBASE_ANDROID_JSON: ${{ secrets.AQUA_FIREBASE_ANDROID_JSON }}
         run: |
+          set -euo pipefail
           cargo tauri android init --ci
-          # Calls need mic + camera; notifications; legacy Downloads write.
-          m=gen/android/app/src/main/AndroidManifest.xml
-          perms='<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />\n    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />\n    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />\n    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />\n    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />\n    <uses-feature android:name="android.hardware.camera" android:required="false" />\n    <uses-feature android:name="android.hardware.bluetooth" android:required="false" />\n    <application'
-          sed -i "0,/<application/s##${perms}#" "$m"
-          grep -n 'permission' "$m"
-          # Videos keep playing in a small window (picture-in-picture, MediaPlayer)
-          sed -i '0,/<activity/s##<activity android:supportsPictureInPicture="true"#' "$m"
-          # Launcher icon
-          cp -r icons/android/* gen/android/app/src/main/res/
-          # MainActivity asking for Android 17 local-network access
-          cp ../../android/MainActivity.kt "$(find gen/android/app/src/main/java -name MainActivity.kt | head -1)"
-          # Nearby delivery over Bluetooth (mesh_android.rs)
-          cp ../../android/AquaMesh.kt "$(dirname "$(find gen/android/app/src/main/java -name MainActivity.kt | head -1)")/AquaMesh.kt"
-          # Server on this device: a foreground service keeps the in-app relay alive
-          cp ../../android/AquaRelay.kt "$(dirname "$(find gen/android/app/src/main/java -name MainActivity.kt | head -1)")/AquaRelay.kt"
-          python3 ../../android/configure-fcm.py gen/android/app
-          mkdir -p gen/android/app/src/main/res/drawable
-          cp ../../android/res/drawable/ic_stat_aquamarine.xml gen/android/app/src/main/res/drawable/
-          fgs='<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />\n    <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />\n    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />\n    <application'
-          sed -i "0,/<application/s##${fgs}#" "$m"
-          svc='<service android:name=".AquaRelayService" android:exported="false" android:foregroundServiceType="specialUse"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Hosts the Aquamarine relay server for the user and their contacts" /></service>\n    </application>'
-          sed -i "s#</application>#${svc}#" "$m"
-          # Screen sharing in calls (MainActivity.kt: AquaScreenService, MediaProjection);
-          # nearby delivery: Wi-Fi broadcasts get through (multicast lock), the phone
-          # can be made visible over Bluetooth for a search.
-          more='<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />\n    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />\n    <application'
-          sed -i "0,/<application/s##${more}#" "$m"
-          scr='<service android:name=".AquaScreenService" android:exported="false" android:foregroundServiceType="mediaProjection" />\n    </application>'
-          sed -i "s#</application>#${scr}#" "$m"
-          # Messages in the background (AquaRelay.kt: AquaSyncService) — a quiet
-          # foreground service keeps the connection; battery optimisation can be lifted.
-          sync='<uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />\n    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />\n    <application'
-          sed -i "0,/<application/s##${sync}#" "$m"
-          ssvc='<service android:name=".AquaSyncService" android:exported="false" android:foregroundServiceType="remoteMessaging" />\n    </application>'
-          sed -i "s#</application>#${ssvc}#" "$m"
-          # Calls keep the microphone / camera in the background (AquaCallService);
-          # after a reboot or an update the app says it must be opened (AquaBootReceiver).
-          callperms='<uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />\n    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n    <application'
-          sed -i "0,/<application/s##${callperms}#" "$m"
-          calls='<service android:name=".AquaCallService" android:exported="false" android:foregroundServiceType="microphone|camera" />\n    <receiver android:name=".AquaBootReceiver" android:exported="false"><intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /><action android:name="android.intent.action.MY_PACKAGE_REPLACED" /></intent-filter></receiver>\n    </application>'
-          sed -i "s#</application>#${calls}#" "$m"
-          # Waking through UnifiedPush (AquaPush): the distributor's receiver and <queries>.
-          upq='<queries><intent><action android:name="org.unifiedpush.android.distributor.REGISTER" /></intent></queries>\n    <application'
-          sed -i "0,/<application/s##${upq}#" "$m"
-          upr='<receiver android:name=".AquaPushReceiver" android:exported="true"><intent-filter><action android:name="org.unifiedpush.android.connector.NEW_ENDPOINT" /><action android:name="org.unifiedpush.android.connector.MESSAGE" /><action android:name="org.unifiedpush.android.connector.UNREGISTERED" /><action android:name="org.unifiedpush.android.connector.REGISTRATION_FAILED" /></intent-filter></receiver>\n    </application>'
-          sed -i "s#</application>#${upr}#" "$m"
-          grep -n 'AquaRelayService\|AquaScreenService\|AquaSyncService\|AquaCallService\|AquaBootReceiver\|AquaPushReceiver\|FOREGROUND\|MULTICAST' "$m"
-          # Home-screen widget: unread chats (android/widget)
-          cp ../../android/widget/AquaWidget.kt "$(dirname "$(find gen/android/app/src/main/java -name MainActivity.kt | head -1)")/AquaWidget.kt"
-          cp -r ../../android/widget/res/* gen/android/app/src/main/res/
-          wdg='<receiver android:name=".AquaWidget" android:exported="false"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/aqua_widget_info" /></receiver>\n    </application>'
-          sed -i "s#</application>#${wdg}#" "$m"
-          grep -n 'AquaWidget' "$m"
-          # In-app updates (updates.rs) hand the downloaded APK to the installer
-          sed -i '0,/<application/s##<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application#' "$m"
-          grep -n REQUEST_INSTALL_PACKAGES "$m"
-          # Plain HTTP to the loopback media server (audio / video playback)
-          mkdir -p gen/android/app/src/main/res/xml
-          cp ../../android/netsec/release.xml gen/android/app/src/main/res/xml/network_security_config.xml
-          sed -i '0,/<application/s##<application android:networkSecurityConfig="@xml/network_security_config"#' "$m"
-          # Nothing of the app (keys, sessions, the vault) in Android's backup.
-          cp ../../android/backup/backup_rules.xml ../../android/backup/data_extraction_rules.xml gen/android/app/src/main/res/xml/
-          sed -i '0,/<application/s##<application android:allowBackup="false" android:fullBackupContent="@xml/backup_rules" android:dataExtractionRules="@xml/data_extraction_rules"#' "$m"
-          grep -q 'android:allowBackup="false"' "$m"
-          grep -n networkSecurityConfig "$m"
+          # Use the same bridge, manifest, icons and policy generator as local QA.
+          bash ../../android/patch-project.sh
+          # Studio's defaults include x86_64; release CLI explicitly builds both phone ABIs.
+          sed -i '/^abiList=/d; /^archList=/d; /^targetList=/d' gen/android/gradle.properties
+          ma=$(find gen/android/app/src/main/java -name MainActivity.kt -print)
+          test -f "$ma"
+          for bridge in MainActivity.kt AquaTinyAsr.kt AquaProfileLinks.kt AquaMesh.kt AquaRelay.kt AquaFilesPlugin.java; do
+            cmp "../../android/$bridge" "$(dirname "$ma")/$bridge"
+          done
+          python3 - <<'PYMANIFEST'
+          import pathlib, xml.etree.ElementTree as ET
+          root = pathlib.Path("gen/android/app")
+          app = ET.parse(root/"src/main/AndroidManifest.xml").getroot().find("application")
+          A = "{http://schemas.android.com/apk/res/android}"
+          assert app.get(A+"allowBackup") == "false"
+          main = next(x for x in app.findall("activity") if x.get(A+"name", "").endswith("MainActivity"))
+          assert main.get(A+"supportsPictureInPicture") == "true"
+          hosts = {d.get(A+"host") for f in main.findall("intent-filter")
+                   if any(c.get(A+"name") == "android.intent.category.BROWSABLE" for c in f.findall("category"))
+                   for d in f.findall("data") if d.get(A+"scheme") == "aqua"}
+          assert {"profile", "message"} <= hosts
+          aliases = [x for x in app.findall("activity-alias") if "AquaLauncher" in x.get(A+"name", "")]
+          assert {x.get(A+"name") for x in aliases} == {"app.aquamarine.messenger.AquaLauncher"+m for m in ("Default","Pearl","Tide","Crystal","Bubbles")}
+          assert sum(x.get(A+"enabled") == "true" for x in aliases) == 1
+          assert not any(c.get(A+"name") == "android.intent.category.LAUNCHER" for f in main.findall("intent-filter") for c in f.findall("category"))
+          assert '"app.aquamarine.messenger"' in (root/"build.gradle.kts").read_text()
+          PYMANIFEST
 
       - name: Build APK
         working-directory: crates/aqua-client-ui
         run: |
+          set -euo pipefail
           # versionCode in the order of the in-app updater (tools/android_version_code.py):
           # Tauri's own rule made 1.2.2 "older" than 1.2.11 and Android refused the update.
           code=$(python3 "$GITHUB_WORKSPACE/tools/android_version_code.py" "$(jq -r .version tauri.conf.json)")
           jq --argjson c "$code" '.bundle.android.versionCode = $c' tauri.conf.json > tauri.conf.json.tmp && mv tauri.conf.json.tmp tauri.conf.json
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="${CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
           cargo tauri android build --apk --target aarch64 --target armv7 --ci
+          mapfile -t apks < <(find gen/android -name '*universal*release*.apk' -type f)
+          test "${#apks[@]}" -eq 1
+          python3 "$GITHUB_WORKSPACE/tools/verify_android_release_elf.py" "${apks[0]}"
           grep -q "versionCode=$code" gen/android/app/tauri.properties || { echo "::error::versionCode $code didn't reach the build"; cat gen/android/app/tauri.properties; exit 1; }
 
       - name: Sign APK
@@ -587,44 +659,60 @@ jobs:
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
-          set -e
-          apk=$(find crates/aqua-client-ui/gen/android -name '*universal*release*.apk' | head -1)
-          [ -n "$apk" ] || apk=$(find crates/aqua-client-ui/gen/android -name '*release*.apk' | head -1)
-          echo "unsigned: $apk"
-          # Secrets pasted with a stray newline or spaces (the alias came as
-          # "aquamarine\n" → "entry does not contain a key"): trim them.
+          set -euo pipefail
+          apk=$(find crates/aqua-client-ui/gen/android -name '*universal*release*.apk' -print -quit)
+          if [ -z "$apk" ] || [ ! -s "$apk" ]; then
+            echo "::error::Universal Android release APK missing"
+            exit 1
+          fi
+          # Release upgrades must use the configured stable key; never
+          # silently generate a new signer or select a different alias.
           trim() { printf '%s' "$1" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
           KS_PASS=$(trim "$KS_PASS"); KS_ALIAS=$(trim "$KS_ALIAS")
-          if [ -n "$KS_B64" ]; then
-            printf '%s' "$KS_B64" | tr -d ' \t\r\n' | base64 -d > ks.jks
-            # The alias secret doesn't name a key in the keystore: take its only key.
-            if ! keytool -list -keystore ks.jks -storepass "$KS_PASS" -alias "$KS_ALIAS" >/dev/null 2>&1; then
-              found=$(keytool -list -keystore ks.jks -storepass "$KS_PASS" 2>/dev/null | awk -F, '/PrivateKeyEntry/ {print $1; exit}')
-              if [ -n "$found" ]; then
-                echo "::warning::ANDROID_KEY_ALIAS doesn't match the keystore — using its key \"$found\""
-                KS_ALIAS="$found"
-              else
-                echo "::error::Can't open the keystore with ANDROID_KEYSTORE_PASSWORD, or it holds no key"
-                exit 1
-              fi
-            fi
-          else
-            # No signing secrets yet: throwaway key. Works, but each build has
-            # a different key, so updates need uninstall → install.
-            echo "::warning::ANDROID_KEYSTORE_B64 not set — signing with a throwaway key"
-            KS_PASS=aquamarine; KS_ALIAS=aquamarine
-            keytool -genkeypair -keystore ks.jks -storepass "$KS_PASS" -keypass "$KS_PASS" \
-              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=Aquamarine, O=Aquamarine, C=RU"
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KS_ALIAS" ]; then
+            echo "::error::ANDROID_KEYSTORE_B64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS are required for release APK signing"
+            exit 1
+          fi
+          export KS_PASS
+          umask 077
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          ks="$keydir/ks.jks"
+          printf '%s' "$KS_B64" | tr -d ' \t\r\n' | base64 -d > "$ks"
+          if ! keyinfo=$(LC_ALL=C keytool -list -v -keystore "$ks" -storepass:env KS_PASS -alias "$KS_ALIAS" 2>/dev/null) || ! grep -q '^Entry type: PrivateKeyEntry$' <<< "$keyinfo"; then
+            echo "::error::Configured Android signing alias is not a private key or keystore cannot be opened"
+            exit 1
           fi
           bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$bt/zipalign" -f -p 4 "$apk" aligned.apk
+          "$bt/zipalign" -f -P 16 4 "$apk" aligned.apk
           mkdir -p dist
-          "$bt/apksigner" sign --ks ks.jks --ks-pass "pass:$KS_PASS" --key-pass "pass:${KS_PASS}" \
+          "$bt/apksigner" sign --ks "$ks" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
             --ks-key-alias "$KS_ALIAS" --out dist/Aquamarine.apk aligned.apk
-          "$bt/apksigner" verify dist/Aquamarine.apk
-          rm -f ks.jks dist/*.idsig
-          ls -la dist
+          # Public certificate SHA-256 verified on all four published
+          # v1.21.0 / v1.21.0-30 client and server APKs. A deliberate key
+          # rotation requires an explicit migration, never a fallback.
+          expected_signer=9eab8a9ff8c9a78f3cc585ca456500f7fa4deea3479791405c4bd6d2b001a9a1
+          cert_report=$("$bt/apksigner" verify --verbose --print-certs dist/Aquamarine.apk)
+          printf '%s\n' "$cert_report"
+          signer=$(printf '%s\n' "$cert_report" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          if [ "$signer" != "$expected_signer" ] || ! grep -qx 'Number of signers: 1' <<< "$cert_report" || ! grep -q '^Verified using v2 scheme .*: true$' <<< "$cert_report" || ! grep -q '^Verified using v3 scheme .*: true$' <<< "$cert_report"; then
+            echo "::error::APK signer differs from the published Android release key"
+            exit 1
+          fi
+          "$bt/zipalign" -c -P 16 4 dist/Aquamarine.apk
+          badging=$("$bt/aapt" dump badging dist/Aquamarine.apk)
+          identity=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badging")
+          code=$(sed -n "s/^package: .*versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
+          if [ "$identity" != "app.aquamarine.messenger" ] || ! [[ "$code" =~ ^[0-9]+$ ]] || [ "$code" -le 121000030 ]; then
+            echo "::error::APK identity or monotonic versionCode is not suitable for upgrading the published Android app"
+            exit 1
+          fi
+          if ! grep -q "^native-code:.*'arm64-v8a'" <<< "$badging" || ! grep -q "^native-code:.*'armeabi-v7a'" <<< "$badging"; then
+            echo "::error::Universal APK is missing a previously published Android ABI"
+            exit 1
+          fi
+          echo "Verified official package $identity versionCode=$code signer=$signer"
+          rm -f dist/*.idsig
 
       - uses: actions/upload-artifact@v4
         with:
@@ -637,7 +725,8 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: dist/*
 
@@ -657,6 +746,10 @@ jobs:
     needs: notes
     runs-on: macos-latest
     continue-on-error: true
+    # Explicit Tauri domains: do not discover the vendored RTC npm package as UI.
+    env:
+      TAURI_APP_PATH: ${{ github.workspace }}/crates/aqua-client-ui
+      TAURI_FRONTEND_PATH: ${{ github.workspace }}/crates/aqua-client-ui/ui
     steps:
       - uses: actions/checkout@v4
 
@@ -766,7 +859,8 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: dist/*.ipa
 
@@ -835,7 +929,8 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: dist/*
 
@@ -879,6 +974,7 @@ jobs:
           img="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/aquamarine-server"
           if [ "$NIGHTLY" = "true" ]; then tags="$img:nightly"
           elif [ "$PRE" = "true" ]; then tags="$img:${REL_TAG#v},$img:pre"
+          elif [ "$ATOMIC_RELEASE" = "true" ]; then tags="$img:${REL_TAG#v}"
           else tags="$img:${REL_TAG#v},$img:latest"; fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
@@ -939,15 +1035,16 @@ jobs:
         with:
           tag_name: ${{ env.REL_TAG }}
           prerelease: ${{ env.NIGHTLY == 'true' || env.PRE == 'true' }}
-          make_latest: ${{ (env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
+          draft: ${{ env.ATOMIC_RELEASE == 'true' }}
+          make_latest: ${{ (env.ATOMIC_RELEASE == 'true' || env.NIGHTLY == 'true' || env.PRE == 'true') && 'false' || 'true' }}
           overwrite_files: true
           files: aquamarine-site.tar.gz
       - name: Image tags
         id: meta
         run: |
           img="ghcr.io/$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')/aquamarine-site"
-          tags="$img:latest"
-          [ "$NIGHTLY" = "true" ] || tags="$tags,$img:${REL_TAG#v}"
+          if [ "$ATOMIC_RELEASE" = "true" ]; then tags="$img:${REL_TAG#v}"
+          else tags="$img:latest"; [ "$NIGHTLY" = "true" ] || tags="$tags,$img:${REL_TAG#v}"; fi
           echo "tags=$tags" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
@@ -1001,6 +1098,20 @@ jobs:
               [ "$name" = "BUILDS.json" ] && continue
               [ -n "$name" ] && gh release delete-asset nightly "$name" --repo "$GITHUB_REPOSITORY" --yes || true
             done
+      - name: Require all essential v2.0.0 build jobs
+        if: env.ATOMIC_RELEASE == 'true'
+        env:
+          DESKTOP: ${{ needs.desktop.result }}
+          ANDROID: ${{ needs.android.result }}
+          SERVER: ${{ needs.server.result }}
+          SERVER_APP: ${{ needs.server-app.result }}
+          SERVER_ANDROID: ${{ needs.server-app-android.result }}
+          SITE: ${{ needs.site.result }}
+          RELAY_IMAGE: ${{ needs.relay-image.result }}
+        run: |
+          for result in "$DESKTOP" "$ANDROID" "$SERVER" "$SERVER_APP" "$SERVER_ANDROID" "$SITE" "$RELAY_IMAGE"; do
+            [ "$result" = success ] || { echo "::error::An essential build failed; v2.0.0 remains draft"; exit 1; }
+          done
       - name: Hash the release files
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1016,7 +1127,13 @@ jobs:
           [ -f BUILDS.json ] && mv BUILDS.json ../BUILDS.prev.json || echo '{}' > ../BUILDS.prev.json
           rm -f SHA256SUMS.txt SHA256SUMS.txt.sig
           started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq ".assets[] | select(.updated_at >= \"$started\") | .name" > ../fresh.txt || true
+          if [ "$ATOMIC_RELEASE" = "true" ]; then
+            # Authenticated draft lookup through gh CLI; every successful job
+            # built the same immutable tag, including retries.
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' > ../fresh.txt
+          else
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq ".assets[] | select(.updated_at >= \"$started\") | .name" > ../fresh.txt || true
+          fi
           python3 - "$GITHUB_SHA" <<'PY'
           import json, sys
           sha = sys.argv[1][:7]
@@ -1031,6 +1148,15 @@ jobs:
           PY
           # Which release these sums are for: the apps install only a release
           # whose signed list names its own number (aqua-core/src/release.rs).
+          if [ "$ATOMIC_RELEASE" = "true" ]; then
+            # A successful job with no collected package must not publish an
+            # incomplete stable release. iOS unsigned sideload stays optional.
+            for file in Aquamarine-Setup.exe Aquamarine.dmg Aquamarine-Intel.dmg Aquamarine.AppImage Aquamarine.apk AquamarineServer.apk AquamarineServer-Setup.exe AquamarineServer.AppImage AquamarineServer.dmg aquamarine-server.deb aqua-server-linux-x64 aqua-server-linux-arm64 aqua-server-windows-x64.exe aqua-server-macos-arm64 aquamarine-site.tar.gz IMAGE-server.txt IMAGE-site.txt; do
+              [ -s "$file" ] || { echo "::error::Missing essential release asset $file"; exit 1; }
+            done
+            compgen -G 'Aquamarine_*.deb' >/dev/null || compgen -G 'aquamarine_*.deb' >/dev/null
+            compgen -G 'Aquamarine-*.rpm' >/dev/null || compgen -G 'Aquamarine_*.rpm' >/dev/null || compgen -G 'aquamarine-*.rpm' >/dev/null
+          fi
           printf '%s' "${TAG#v}" > VERSION
           sha256sum -- * > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
@@ -1044,6 +1170,18 @@ jobs:
           fi
           bash "$GITHUB_WORKSPACE/tools/release-sign.sh" sign ../SHA256SUMS.txt ../SHA256SUMS.txt.sig
           gh release upload "$TAG" ../SHA256SUMS.txt.sig --repo "$GITHUB_REPOSITORY" --clobber
+          if [ "$ATOMIC_RELEASE" = "true" ]; then
+            # Re-read exact signed assets before making the draft visible.
+            mkdir -p ../verified
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --pattern SHA256SUMS.txt.sig --dir ../verified
+            cmp ../SHA256SUMS.txt ../verified/SHA256SUMS.txt
+            cmp ../SHA256SUMS.txt.sig ../verified/SHA256SUMS.txt.sig
+            if [ "$PRE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+            fi
+          fi
           # The site's updates.json lists a release only once it is signed
           # (tools/updates_feed.py): build it again now, not at the next run.
           gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main || echo "::warning::pages.yml not started — updates.json gets this release at its next run"

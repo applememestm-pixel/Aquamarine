@@ -1,7 +1,8 @@
 <script lang="ts">
   import { t } from "../i18n";
-  import { contacts, saveContact } from "../contacts";
-  import { chats, activeTab, selectChat, startChat, info } from "../stores";
+  import { contacts, contactMatches } from "../contacts";
+  import { copyContactInvitation } from "../inviteContact";
+  import { chats, activeTab, selectChat, info } from "../stores";
   import { openProfile } from "./ProfileModal.svelte";
   import { openNewChatDialog } from "../newChat";
   import { icons } from "../icons";
@@ -14,16 +15,9 @@
   // tab instead of three, like Telegram).
   const missed = $derived($callHistory.filter((c) => c.status === "missed" && Date.now() - c.started_at < 7 * 86400000).length);
   async function invite() {
-    const me = $info?.username;
-    let server = "";
-    try { server = $info?.server_url ? new URL($info.server_url).host : ""; } catch { /* keep it empty */ }
-    const text = me
-      ? tr("Write to me in Aquamarine: @{name}{at}", { name: me, at: server ? ` (${tr("server")} ${server})` : "" })
-      : tr("Let's talk in Aquamarine");
-    try {
-      if (navigator.share) { await navigator.share({ text }); return; }
-    } catch { /* closed, or not allowed: copy instead */ }
-    try { await navigator.clipboard.writeText(text); showToast(tr("Invitation copied — send it to a friend")); } catch { showToast(text); }
+    const me=$info?.username;
+    if(!me)return;
+    showToast(tr(await copyContactInvitation(me,$info?.server_url??"",$info?.uid??"") ? "Invitation copied — send it to a friend" : "Copy blocked"));
   }
 
   interface Row {
@@ -50,13 +44,7 @@
       phone: info.phone ?? "",
       has_chat: chatIds.has(username),
     }));
-    const filtered = q
-      ? list.filter((r) =>
-          r.username.toLowerCase().includes(q) ||
-          r.full_name.toLowerCase().includes(q) ||
-          r.phone.toLowerCase().includes(q),
-        )
-      : list;
+    const filtered = q ? list.filter(r=>contactMatches(r.username,q)) : list;
     return filtered.sort((a, b) => (a.full_name || a.username).localeCompare(b.full_name || b.username));
   }
 
@@ -69,10 +57,8 @@
     }
   }
 
-  async function startWith(r: Row) {
-    if (!$info?.connected) { openNewChatDialog(r.username); return; }
-    activeTab.set("chats");
-    await startChat(r.username, "Привет!", { full_name: r.full_name, phone: r.phone });
+  function startWith(r: Row) {
+    openNewChatDialog(r.username);
   }
 </script>
 
@@ -99,6 +85,9 @@
         {#if missed > 0}<span class="q-badge">{missed}</span>{/if}
       </button>
     </div>
+    {#if search.trim().length>=2}
+      <button class="q-row" onclick={()=>openNewChatDialog(search.trim())}><span class="q-ic">{@html icons.search}</span><span class="q-lbl">{$t("Search directory")}</span></button>
+    {/if}
     {#if rows.length === 0}
       <div class="empty">
         <div class="empty-icon">{@html icons.contacts}</div>
@@ -109,7 +98,7 @@
           {#if search}
             {$t("Try a different name, phone or username — or add a new contact with the")} <b>{$t("+ Add")}</b> {$t("button above.")}
           {:else}
-            {$t("Click")} <b>{$t("+ Add")}</b> {$t("to save someone's name and phone against their username. New chats created from")} <b>{$t("+ New chat")}</b> {$t("are also added here automatically.")}
+            {$t("Save people explicitly from their profile or search. New messages never add contacts automatically.")}
           {/if}
         </div>
       </div>
@@ -188,7 +177,16 @@
   }
 
   .list { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 6px; }
-  .quick { display: none; }
+  .quick { display: flex; flex-direction: column; margin: 0 4px 8px; padding: 2px; border-radius: calc(14px * var(--rk, 1));
+      background: color-mix(in srgb, var(--bg-surface-2, var(--bg-input)) 70%, transparent); }
+  .q-row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; box-sizing: border-box; padding: 8px 10px; border: none; background: transparent; color: var(--fg); font: 500 14.5px/20px var(--font-ui); text-align: left; cursor:pointer; border-radius: calc(12px * var(--rk, 1)); }
+  .q-row:active, .q-row:hover { background: var(--bg-hover); }
+  .q-ic { width: 30px; height: 30px; border-radius: calc(9px * var(--rk, 1)); display: grid; place-items: center; color: #fff; flex-shrink: 0; }
+  .q-ic :global(svg), .q-ic svg { width: 16px; height: 16px; }
+  .q-ic.inv { background: linear-gradient(135deg, #3B9BFF, #2563EB); }
+  .q-ic.calls { background: linear-gradient(135deg, #34D399, #059669); }
+  .q-lbl { flex: 1; }
+  .q-badge { min-width: 22px; height: 22px; padding: 0 6px; box-sizing: border-box; border-radius: calc(11px * var(--rk, 1)); background: var(--danger, #FF4D6D); color: #fff; font-size: 12px; font-weight: 800; display: grid; place-items: center; }
   @media (max-width: 720px) {
     .head { padding: 14px 16px 10px; }
     .head h2 { font-size: 17px; }
@@ -196,16 +194,6 @@
     .search { margin: 0 14px 10px; height: 36px; box-sizing: border-box; padding: 0 12px; border-radius: calc(18px * var(--rk, 1)); border-color: transparent; background: var(--bg-surface-2, var(--bg-input)); }
     .search input { font-size: 14px; }
     .search :global(svg) { width: 15px; height: 15px; }
-    .quick { display: flex; flex-direction: column; margin: 0 4px 8px; padding: 2px; border-radius: calc(14px * var(--rk, 1));
-      background: color-mix(in srgb, var(--bg-surface-2, var(--bg-input)) 70%, transparent); }
-    .q-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border: none; background: transparent; color: var(--fg); font: 500 14.5px var(--font-ui); text-align: left; border-radius: calc(12px * var(--rk, 1)); }
-    .q-row:active { background: var(--bg-hover); }
-    .q-ic { width: 30px; height: 30px; border-radius: calc(9px * var(--rk, 1)); display: grid; place-items: center; color: #fff; flex-shrink: 0; }
-    .q-ic :global(svg), .q-ic svg { width: 16px; height: 16px; }
-    .q-ic.inv { background: linear-gradient(135deg, #3B9BFF, #2563EB); }
-    .q-ic.calls { background: linear-gradient(135deg, #34D399, #059669); }
-    .q-lbl { flex: 1; }
-    .q-badge { min-width: 22px; height: 22px; padding: 0 6px; box-sizing: border-box; border-radius: calc(11px * var(--rk, 1)); background: var(--danger, #FF4D6D); color: #fff; font-size: 12px; font-weight: 800; display: grid; place-items: center; }
     .open { grid-template-columns: 44px 1fr; gap: 12px; padding: 7px 8px; }
     .avatar { width: 44px; height: 44px; font-size: 16px; }
     .name { font-size: 15px; }

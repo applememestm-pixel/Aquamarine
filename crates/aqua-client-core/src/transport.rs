@@ -341,6 +341,26 @@ pub enum Incoming {
 // ---------- Transport -----------------------------------------------------
 
 /// Handle to a live transport session. Drop it to disconnect.
+// A narrow no-resend queue for opt-in realtime controls. A permit is bound
+// to this transport generation and cancelled by the native call owner.
+#[derive(Clone)]
+pub struct EphemeralPermit {
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    captured: u64,
+    live: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl EphemeralPermit {
+    pub fn valid(&self)->bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.live.load(SeqCst) && self.epoch.load(SeqCst)==self.captured
+    }
+    pub fn cancel(&self){self.live.store(false,std::sync::atomic::Ordering::SeqCst);}
+}
+struct EphemeralPacket { msg:RelayMessage, permit:EphemeralPermit, deadline:std::time::Instant }
+impl EphemeralPacket {
+    fn valid(&self)->bool{self.permit.valid() && std::time::Instant::now()<=self.deadline}
+}
+
 pub struct Transport {
     server_url: String,
     username: String,
@@ -356,6 +376,8 @@ pub struct Transport {
     identity: IdentityKeyPair,
     http: reqwest::Client,
     ws_out: mpsc::UnboundedSender<RelayMessage>,
+    ephemeral_out: mpsc::Sender<EphemeralPacket>,
+    ephemeral_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     acks: std::sync::Arc<Acks>,
     /// When the relay last sent anything (wall clock, unix ms — a phone's
     /// monotonic clock stands still in deep sleep).
@@ -420,6 +442,8 @@ impl Transport {
         let (mut ws_write, mut ws_read) = ws.split();
 
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RelayMessage>();
+        let (ephemeral_out,mut ephemeral_rx)=mpsc::channel::<EphemeralPacket>(128);
+        let ephemeral_epoch=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (in_tx, in_rx) = mpsc::unbounded_channel::<Incoming>();
         let acks = std::sync::Arc::new(Acks::default());
         let heard = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(unix_ms()));
@@ -445,6 +469,19 @@ impl Transport {
                             tracing::warn!("relay didn't confirm a message in {ACK_DEADLINE:?}; reconnecting");
                             let _ = in_tx_w.send(Incoming::Closed);
                             break;
+                        }
+                    }
+                    e = ephemeral_rx.recv() => {
+                        let Some(packet)=e else {break};
+                        if !packet.valid(){continue;}
+                        if let Ok(bytes)=serde_json::to_vec(&packet.msg){
+                            // Recheck immediately before socket write. Once
+                            // bytes enter the wire, receiver challenge/expiry
+                            // is the security boundary; never truncate a frame.
+                            if !packet.valid(){continue;}
+                            if ws_write.send(Message::Binary(bytes.into())).await.is_err(){
+                                let _=in_tx_w.send(Incoming::Closed);break;
+                            }
                         }
                     }
                     m = out_rx.recv() => {
@@ -524,6 +561,8 @@ impl Transport {
                 identity: identity.clone(),
                 http,
                 ws_out: out_tx,
+                ephemeral_out,
+                ephemeral_epoch,
                 acks,
                 heard,
                 _write_task: write_task,
@@ -615,6 +654,28 @@ impl Transport {
         Ok(fresh)
     }
 
+    /// Authenticated RTC2 ICE discovery. Never use the public legacy endpoint.
+    /// No renderer-provided URL, no credential in argv/logs, no cross-origin redirect.
+    pub async fn rtc2_ice(&self, permit: &EphemeralPermit) -> Result<serde_json::Value, String> {
+        use std::time::Duration;
+        if !permit.valid() || !self.is_alive() { return Err("stale call scope".into()); }
+        let url = reqwest::Url::parse(&format!("{}/v1/rtc2/ice", self.server_url.trim_end_matches('/'))).map_err(|_|"invalid relay URL")?;
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return Err("invalid relay URL".into()); }
+        let bearer = self.bearer().await.map_err(|_|"ICE authentication failed")?;
+        if !permit.valid() || !self.is_alive() { return Err("stale call scope".into()); }
+        let client = app_proxy(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5))).map_err(|_|"ICE client unavailable")?.build().map_err(|_|"ICE client unavailable")?;
+        let mut r = client.get(url.clone()).header("x-aqua-version", env!("CARGO_PKG_VERSION")).bearer_auth(bearer).timeout(Duration::from_secs(8)).send().await.map_err(|_|"ICE discovery failed")?;
+        if r.url() != &url || !r.status().is_success() { return Err("authenticated ICE endpoint unavailable".into()); }
+        if r.content_length().is_some_and(|n| n > 16384) { return Err("ICE response too large".into()); }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = r.chunk().await.map_err(|_|"ICE response failed")? {
+            if !permit.valid() || bytes.len().saturating_add(chunk.len()) > 16384 { return Err("stale or oversized ICE response".into()); }
+            bytes.extend_from_slice(&chunk);
+        }
+        if !permit.valid() || !self.is_alive() { return Err("stale call scope".into()); }
+        serde_json::from_slice(&bytes).map_err(|_|"invalid ICE response".into())
+    }
+
     pub async fn upload_bundle(&self, bundle: &BundleUpload) -> Result<(), TransportError> {
         let url = format!("{}/v1/bundle/{}", self.server_url.trim_end_matches('/'), self.username);
         let r = self
@@ -702,6 +763,7 @@ impl Transport {
     /// Resume a disk-backed encrypted upload from the relay's committed offset.
     pub async fn upload_blob_resumable(
         &self, envelope: &aqua_core::FileEnvelope, path: &std::path::Path, kind: &str,
+        mut on_progress: impl FnMut(u64, u64) -> bool + Send,
     ) -> Result<(), TransportError> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         #[derive(serde::Deserialize)]
@@ -712,6 +774,7 @@ impl Transport {
         let mut offset = 0;
         let mut begin = true;
         let mut attempts = 0;
+        if !on_progress(0, len) { return Err(TransportError::BadPayload("upload cancelled".into())); }
         loop {
             let send_offset = offset;
             let mut body = Vec::new();
@@ -748,9 +811,16 @@ impl Transport {
                 || (!begin && !progress.complete && progress.offset == send_offset) {
                 return Err(TransportError::BadPayload("invalid upload progress".into()));
             }
-            if progress.complete { return Ok(()); }
+            if progress.complete {
+                // Once the relay has committed the entire blob, cancellation
+                // is too late to roll it back. Report completion so the caller
+                // can finish attaching the message instead of orphaning it.
+                let _ = on_progress(progress.offset, len);
+                return Ok(());
+            }
             if progress.offset > offset { attempts = 0; }
             offset = progress.offset;
+            if !on_progress(offset, len) { return Err(TransportError::BadPayload("upload cancelled".into())); }
             begin = false;
         }
     }
@@ -1324,6 +1394,22 @@ impl Transport {
         Ok((resp.username, resp.token))
     }
 
+    /// Strict creation/rotation v1. Old relays must fail closed instead of
+    /// silently using register_bot, which can rotate during creation.
+    pub async fn register_bot_strict(&self, username: &str, display_name: &str, operation: &str) -> Result<(String, String), TransportError> {
+        #[derive(serde::Deserialize)]
+        struct Resp { username: String, token: String }
+        let url = format!("{}/v1/bot/register-strict-v1", self.server_url.trim_end_matches('/'));
+        let body = serde_json::json!({ "username": username, "display_name": display_name, "operation": operation });
+        let r = self.http.post(&url).bearer_auth(self.bearer().await?).json(&body).send().await?;
+        if !r.status().is_success() {
+            let status = r.status().as_u16();
+            return Err(TransportError::Server { status, body: r.text().await.unwrap_or_default() });
+        }
+        let resp: Resp = r.json().await?;
+        Ok((resp.username, resp.token))
+    }
+
     /// `GET /v1/me/quota` — my level on this relay, its limits and what I use
     /// (raw JSON; `Ok(None)` from a relay that has no quotas yet).
     pub async fn me_quota(&self) -> Result<Option<serde_json::Value>, TransportError> {
@@ -1348,6 +1434,47 @@ impl Transport {
             return Err(TransportError::Server { status: r.status().as_u16(), body: r.text().await.unwrap_or_default() });
         }
         Ok(r.json().await?)
+    }
+
+    /// Public pack identifiers are generated by the owner publication API, not user paths.
+    pub fn valid_owned_pack_name(name: &str) -> bool {
+        name.len() == 34 && name.starts_with("u_") && name[2..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    fn publication_base(&self)->Result<String,TransportError>{
+        let root = reqwest::Url::parse(&self.server_url).map_err(|_| TransportError::BadPayload("invalid relay URL".into()))?;
+        if !matches!(root.scheme(), "http" | "https") || !root.username().is_empty() || root.password().is_some() || root.query().is_some() || root.fragment().is_some() { return Err(TransportError::BadPayload("relay URL cannot be shared safely".into())); }
+        Ok(root.as_str().trim_end_matches('/').to_owned())
+    }
+    pub fn owned_pack_link(&self,name:&str)->Result<String,TransportError>{if !Self::valid_owned_pack_name(name){return Err(TransportError::BadPayload("invalid public pack ID".into()));}Ok(format!("{}/v1/packs/{name}",self.publication_base()?))}
+    /// Never request an arbitrary pasted URL; import by exact ID on the already connected relay.
+    pub fn parse_owned_pack_link(&self, link: &str) -> Result<String, TransportError> {
+        let name = link.trim().rsplit('/').next().unwrap_or("");
+        if self.owned_pack_link(name)? != link.trim() { return Err(TransportError::BadPayload("pack link must point to the current relay".into())); }
+        Ok(name.to_string())
+    }
+    fn publication_http() -> Result<reqwest::Client,TransportError> { Ok(app_proxy(reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).connect_timeout(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(90)))?.build()?) }
+    async fn bounded_public_bytes(mut r:reqwest::Response,max:usize)->Result<Vec<u8>,TransportError>{if !r.status().is_success(){return Err(TransportError::Server{status:r.status().as_u16(),body:"public pack resource unavailable".into()});}if r.content_length().is_some_and(|n|n>max as u64){return Err(TransportError::BadPayload("public pack resource too large".into()));}let mut b=Vec::new();while let Some(chunk)=r.chunk().await?{if b.len().saturating_add(chunk.len())>max{return Err(TransportError::BadPayload("public pack resource too large".into()));}b.extend_from_slice(&chunk);}if b.is_empty(){return Err(TransportError::BadPayload("empty public pack resource".into()));}Ok(b)}
+    async fn publication_error_body(mut r:reqwest::Response)->String{let mut b=Vec::new();while let Ok(Some(chunk))=r.chunk().await{let rem=4096usize.saturating_sub(b.len());if rem==0{break;}b.extend_from_slice(&chunk[..chunk.len().min(rem)]);if b.len()==4096{break;}}String::from_utf8_lossy(&b).into_owned()}
+    pub async fn owned_public_manifest(&self,name:&str)->Result<serde_json::Value,TransportError>{let url=self.owned_pack_link(name)?;let r=Self::publication_http()?.get(url).send().await?;Ok(serde_json::from_slice(&Self::bounded_public_bytes(r,512*1024).await?)?)}
+    pub async fn owned_packs(&self) -> Result<Vec<serde_json::Value>, TransportError> {
+        let url = format!("{}/v1/me/sticker-packs", self.publication_base()?);
+        let r = Self::publication_http()?.get(&url).bearer_auth(self.bearer().await?).send().await?;
+        if !r.status().is_success() { return Err(TransportError::Server { status: r.status().as_u16(), body: Self::publication_error_body(r).await }); }
+        Ok(serde_json::from_slice(&Self::bounded_public_bytes(r,4*1024*1024).await?)?)
+    }
+    pub async fn publish_owned_pack(&self, target: Option<&str>, body: &serde_json::Value) -> Result<serde_json::Value, TransportError> {
+        let base = format!("{}/v1/me/sticker-packs", self.publication_base()?);
+        let client=Self::publication_http()?;let req = match target { Some(name) if Self::valid_owned_pack_name(name) => client.put(format!("{base}/{name}")), Some(_) => return Err(TransportError::BadPayload("invalid public pack ID".into())), None => client.post(base) };
+        let r = req.bearer_auth(self.bearer().await?).json(body).send().await?;
+        if !r.status().is_success() { return Err(TransportError::Server { status: r.status().as_u16(), body: Self::publication_error_body(r).await }); }
+        Ok(serde_json::from_slice(&Self::bounded_public_bytes(r,512*1024).await?)?)
+    }
+    pub async fn unpublish_owned_pack(&self, name: &str, rev: u64) -> Result<(), TransportError> {
+        if !Self::valid_owned_pack_name(name) { return Err(TransportError::BadPayload("invalid public pack ID".into())); }
+        let url = format!("{}/v1/me/sticker-packs/{name}", self.publication_base()?);
+        let r = Self::publication_http()?.delete(url).bearer_auth(self.bearer().await?).json(&serde_json::json!({"expected_rev":rev})).send().await?;
+        if !r.status().is_success() { return Err(TransportError::Server { status: r.status().as_u16(), body: Self::publication_error_body(r).await }); }
+        Ok(())
     }
 
     /// Ask the relay to import a Telegram pack by link; returns its manifest.
@@ -1384,6 +1511,13 @@ impl Transport {
     }
 
     /// One file of a relay-hosted pack.
+    /// Download one public sticker with a hard streaming cap; no arbitrary URL.
+    pub async fn owned_pack_file_bounded(&self, name:&str, file:&str) -> Result<Vec<u8>,TransportError> {
+        if !Self::valid_owned_pack_name(name)||file.len()>64||file.is_empty()||!file.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'.')||file.starts_with('.')||file.contains("..") {return Err(TransportError::BadPayload("invalid public pack file".into()));}
+        let url=format!("{}/{file}",self.owned_pack_link(name)?);let r=Self::publication_http()?.get(url).send().await?;
+        Self::bounded_public_bytes(r,2*1024*1024).await
+    }
+
     pub async fn pack_file(&self, name: &str, file: &str) -> Result<Vec<u8>, TransportError> {
         let enc: String = file
             .bytes()
@@ -1745,6 +1879,25 @@ impl Transport {
         self.enqueue(to, PayloadKind::Envelope, payload)
     }
 
+    /// Experimental live signal only. Never add it to the reconnect resend queue.
+    /// A relay may still have an offline inbox: the caller MUST negotiate
+    /// an authenticated expiry-aware recipient before production use.
+    pub fn ephemeral_permit(&self)->EphemeralPermit{
+        EphemeralPermit{epoch:self.ephemeral_epoch.clone(),captured:self.ephemeral_epoch.load(std::sync::atomic::Ordering::SeqCst),
+            live:std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))}
+    }
+    pub fn revoke_ephemeral(&self){self.ephemeral_epoch.fetch_add(1,std::sync::atomic::Ordering::SeqCst);}
+    pub fn send_envelope_ephemeral(&self, to: &str, envelope: &Envelope,permit:&EphemeralPermit) -> Result<(), TransportError> {
+        if !self.is_alive() || !permit.valid() || !std::sync::Arc::ptr_eq(&self.ephemeral_epoch,&permit.epoch) {
+            return Err(TransportError::BadPayload("transport disconnected or permit revoked".into()));
+        }
+        let msg = RelayMessage { from: String::new(), to: to.into(),
+            payload: bincode::serialize(envelope)?, kind: PayloadKind::Envelope,
+            ts: None, id: Some(new_delivery_id()) };
+        self.ephemeral_out.try_send(EphemeralPacket{msg,permit:permit.clone(),deadline:std::time::Instant::now()+std::time::Duration::from_secs(5)})
+            .map_err(|_| TransportError::BadPayload("ephemeral queue unavailable".into()))
+    }
+
     /// Send an un-encrypted text message. Only used to talk to bots,
     /// which can't do X3DH. The UI marks such chats as not E2EE.
     pub fn send_plaintext(&self, to: &str, text: &str) -> Result<(), TransportError> {
@@ -2086,5 +2239,25 @@ fn forget_sighting(id: &str) {
             set.remove(id);
             order.retain(|x| x != id);
         }
+    }
+}
+
+
+#[cfg(test)]
+mod ephemeral_permit_tests{
+    use super::*;
+    #[test]fn queued_packet_expires_and_revokes_before_writer(){
+        use std::sync::{Arc,atomic::{AtomicU64,AtomicBool,Ordering}};
+        let epoch=Arc::new(AtomicU64::new(0));
+        let permit=EphemeralPermit{epoch:epoch.clone(),captured:0,live:Arc::new(AtomicBool::new(true))};
+        let msg=RelayMessage::ack(None);
+        let p=EphemeralPacket{msg:msg.clone(),permit:permit.clone(),deadline:std::time::Instant::now()+std::time::Duration::from_secs(5)};
+        assert!(p.valid());permit.cancel();assert!(!p.valid());
+        let permit=EphemeralPermit{epoch:epoch.clone(),captured:0,live:Arc::new(AtomicBool::new(true))};
+        let p=EphemeralPacket{msg:msg.clone(),permit:permit.clone(),deadline:std::time::Instant::now()+std::time::Duration::from_secs(5)};
+        epoch.fetch_add(1,Ordering::SeqCst);assert!(!p.valid());
+        let permit=EphemeralPermit{epoch:epoch.clone(),captured:1,live:Arc::new(AtomicBool::new(true))};
+        let p=EphemeralPacket{msg,permit,deadline:std::time::Instant::now()-std::time::Duration::from_secs(1)};
+        assert!(!p.valid());
     }
 }

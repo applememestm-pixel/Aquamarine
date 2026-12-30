@@ -16,6 +16,8 @@
   import { prevTrack } from "../player";
   import { bindAudio } from "../music";
   import { setPlayerElement, playerPaused, playerProgress } from "../player";
+  import { attachMediaPosition,mediaAccountScope,mediaPositionKey } from "../mediaPositions";
+  import { info,activeId,activeTab } from "../stores";
   import { IS_MOBILE } from "../platform";
 
   const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -86,27 +88,33 @@
     }
     if (src === playSrc) showToast(why, 9000);
   }
+  let position: ReturnType<typeof attachMediaPosition> | null = null;
   let lastTrack: object | null = null;
+  let trackRoute="";
+  const routeKey=()=>JSON.stringify([get(activeId),get(activeTab),mediaAccountScope(),document.body.classList.contains("chat-open")]);
   let lastSrc = "";
   $effect(() => {
     const tr = $nowPlaying;
-    if (!tr) { lastTrack = null; lastSrc = ""; return; }
+    if (!tr) { position?.flush();position?.destroy();position=null;audio?.pause();lastTrack = null; lastSrc = ""; return; }
     if (audio && tr !== lastTrack) {
+      position?.flush();position?.destroy();position=null;audio.pause();
       const sameSrc = tr.src === lastSrc;
-      lastTrack = tr;
+      const scope=mediaAccountScope();
+      lastTrack = tr;trackRoute=routeKey();
       lastSrc = tr.src;
       current = 0;
       // Local files stream over loopback HTTP (lib/media.ts::streamUrl) —
       // the asset protocol would load the whole file at once.
       void streamable(tr.src).then(async (u) => {
-        if (!audio || $nowPlaying !== tr) return;
+        if (!audio || $nowPlaying !== tr || scope!==mediaAccountScope()) return;
         // Only through the binding: setting audio.src here as well made the
         // element load twice, and the second load aborted play() — tracks
         // sat at 0:00, paused.
         playSrc = u;
         await tick();
-        if (!audio || $nowPlaying !== tr) return;
+        if (!audio || $nowPlaying !== tr || scope!==mediaAccountScope()) return;
         if (sameSrc) { try { audio.currentTime = 0; } catch { /* ignore */ } }
+        position=attachMediaPosition(audio,mediaPositionKey(tr.src,tr.resumeKey),scope);
         audio.defaultPlaybackRate = speed;
         audio.playbackRate = speed;
         audio.play().catch((e) => console.warn("top player: play() failed", e)); // user can press play
@@ -114,6 +122,10 @@
     }
   });
 
+  function privateRouteGuard(){if(get(nowPlaying)?.privatePlayback&&trackRoute&&trackRoute!==routeKey()){position?.flush();audio?.pause();stopTrack()}}
+  $effect(()=>{void $info;void $activeId;void $activeTab;privateRouteGuard();if(audio&&lastTrack&&mediaAccountScope()===""){position?.flush();audio.pause()}});
+  onMount(()=>{const obs=new MutationObserver(privateRouteGuard);obs.observe(document.body,{attributes:true,attributeFilter:["class"]});return ()=>obs.disconnect()});
+  onMount(()=>()=>{position?.flush();position?.destroy();audio?.pause()});
   // Listening together follows / drives this element (lib/music.ts).
   $effect(() => bindAudio(audio));
   // The system's media controls (Windows' media flyout, keyboard media

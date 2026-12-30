@@ -36,10 +36,11 @@ groups.subscribe((list) => {
       if (resolvedCid.get(slot) === m.cid) continue;
       resolvedCid.set(slot, m.cid);
       void mediaPath(m).then((path) => {
+        if (resolvedCid.get(slot) !== m.cid) return;
         const url = assetUrl(path);
         groupMedia.update((x) => ({ ...x, [g.id]: { ...x[g.id], [k]: url } }));
         if (k === "photo") extraAvatars.update((x) => ({ ...x, [g.id]: url }));
-      }).catch(() => resolvedCid.delete(slot));
+      }).catch(() => { if (resolvedCid.get(slot) === m.cid) resolvedCid.delete(slot); });
     }
   }
 });

@@ -30,14 +30,22 @@ export function startKeyboardInset(): () => void {
     const typing = !!document.activeElement?.closest("input, textarea, [contenteditable=true], [contenteditable='']");
     // Android says it itself (any keyboard app): trust that over the guess.
     const nk = nativeKeyboard();
-    const overlay = nk ? nk.shown && nk.css > 40 : typing && kb > 120;
+    // Android can dispatch IME insets before WebView finishes resizing.
+    // If the layout already lost the reported keyboard height, reserving
+    // that space again pushes the composer off the top of the chat.
+    const resizedForIme = nk?.shown && shrunk > 120 && !pinch && kb <= 40
+      && Math.abs(shrunk - nk.css) <= 48;
+    const overlay = nk ? nk.shown && nk.css > 40 && !resizedForIme : typing && kb > 120;
     const open = nk ? nk.shown : overlay || (typing && shrunk > 120);
     const cover = nk ? nk.css : kb;
     if (!typing && shrunk > 120 && kb <= 120) tall = window.innerHeight;
-    root.style.setProperty("--kb", overlay ? `${cover}px` : "0px");
+    const measured = overlay ? cover : open ? shrunk : 0;
+    if (measured > 120) root.style.setProperty("--kb-last", `${measured}px`);
+    const height = overlay ? `${cover}px` : "0px";
+    if (root.style.getPropertyValue("--kb") !== height) root.style.setProperty("--kb", height);
     root.classList.toggle("kb-open", open);
     // Undo the browser's own "scroll the caret into view": the room is ours now.
-    if (overlay && (window.scrollY || document.scrollingElement?.scrollTop)) window.scrollTo(0, 0);
+    if (open && (window.scrollY || document.scrollingElement?.scrollTop)) window.scrollTo(0, 0);
     // It also scrolls the field's NON-scrolling ancestors (the chat, the
     // pane — overflow hidden): the header went off the top and the field
     // stayed half under the keyboard. Those are put back.
@@ -54,15 +62,17 @@ export function startKeyboardInset(): () => void {
     }
   };
   const schedule = () => {
+    if (raf) return;
     // Remember who was at the bottom before the size changes.
     for (const el of document.querySelectorAll<HTMLElement>(".messages")) {
       el.dataset.atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 48 ? "1" : "0";
     }
-    if (!raf) raf = requestAnimationFrame(apply);
+    raf = requestAnimationFrame(apply);
   };
   vv?.addEventListener("resize", schedule);
   vv?.addEventListener("scroll", schedule);
   window.addEventListener("resize", schedule);
+  window.addEventListener("scroll", schedule, { passive: true });
   // A field gained / lost focus: the keyboard check above depends on it.
   document.addEventListener("focusin", schedule);
   window.addEventListener("aqua-ime", schedule);
@@ -76,6 +86,7 @@ export function startKeyboardInset(): () => void {
     vv?.removeEventListener("resize", schedule);
     vv?.removeEventListener("scroll", schedule);
     window.removeEventListener("resize", schedule);
+    window.removeEventListener("scroll", schedule);
     document.removeEventListener("focusin", schedule);
     window.removeEventListener("aqua-ime", schedule);
     document.removeEventListener("focusin", late);

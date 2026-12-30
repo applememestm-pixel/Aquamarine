@@ -1,5 +1,6 @@
 <script module lang="ts">
   import { writable, get as getStore } from "svelte/store";
+  import type { DetailAction } from "./ChatDetailActions.svelte";
 
   // Null closed, string = username whose profile we're showing,
   // or "__me__" for the current user.
@@ -7,15 +8,20 @@
 
   import { info as me } from "../stores";
   // Our own name (a reply, a forward, a mention of us) opens our own profile.
-  export function openProfile(username = "__me__") {
+  const profileChatActions = writable<DetailAction[]>([]);
+  export function openProfile(username = "__me__", actions: DetailAction[] = []) {
+    profileChatActions.set(actions);
     const mine = getStore(me)?.username;
     profileState.set(mine && username.replace(/^@/, "").toLowerCase() === mine.toLowerCase() ? "__me__" : username);
   }
-  export function closeProfile() { profileState.set(null); }
+  export function closeProfile() { profileState.set(null); profileChatActions.set([]); }
 </script>
 
 <script lang="ts">
   import { gallery } from "./Lightbox.svelte";
+  import ChatDetailActions from "./ChatDetailActions.svelte";
+  import { avatarDisplay } from "../avatarDisplay";
+  import ProfileMedia, { isProfileVideo } from "./ProfileMedia.svelte";
   import StoryTiles from "./StoryTiles.svelte";
   import { openLightbox, openGallery } from "./Lightbox.svelte";
   import UsernameEdit from "./UsernameEdit.svelte";
@@ -24,8 +30,10 @@
   import { onMount } from "svelte";
   import { IS_MOBILE } from "../platform";
   import { flip } from "svelte/animate";
+  import { cubicIn } from "svelte/easing";
+  import { compositedMotionMs } from "../motion";
   import { profile, updateProfile, type Profile } from "../profile";
-  import { contacts, saveContact, getContact } from "../contacts";
+  import { contacts, saveContact, getContact, removeContact } from "../contacts";
   import { info, chats, selectChat } from "../stores";
   import { mutedChats, setMuted } from "../chatPrefs";
   import { startOutgoingCall } from "./CallModal.svelte";
@@ -39,13 +47,15 @@
   import { groupMap, requestJoinGroup } from "../groups";
   import { isAdmin } from "../groupRules";
   import { asChannel, avatars } from "../people";
-  import { peerCards, refreshPeer, publishMyProfile, setMyImage, setMyImageBytes, clearMyImage, setMyMediaFile, clearMyMusic, str, clans, refreshMyStar } from "../people";
+  import { peerCards, refreshPeer, publishMyProfile, setMyImageBytes, clearMyImage, setMyMediaFile, clearMyMusic, str, clans, refreshMyStar } from "../people";
   import MediaPlayer from "./MediaPlayer.svelte";
-  import { streamSrc } from "../media";
+  import { isAnimatedWebp } from "../media";
   import ClanTag from "./ClanTag.svelte";
   import { privacy, PRIV_ITEMS, allowed, exceptionOf, setException, exceptionCount, contactSet, type PrivKey, type Exception } from "../privacy";
   import { t, tr, tn } from "../i18n";
   import { blocked, setBlocked } from "../ghost";
+  import { recordBannerCrop } from "../bannerCrop";
+  import VideoBannerPosition from "./VideoBannerPosition.svelte";
   import { cropImage } from "./ImageCropper.svelte";
   import type { Activity } from "../types";
   import { openRegistration, registrationDismissed } from "./RegistrationWizard.svelte";
@@ -55,12 +65,15 @@
   import { reactionPack, emojiPacks, loadEmojiPacks } from "../reactionPack";
   import SharedMedia from "./SharedMedia.svelte";
   import QrSheet from "./QrSheet.svelte";
+  import MyQrSheet from "./MyQrSheet.svelte";
   import OfficialMark from "./OfficialMark.svelte";
   import StarMark from "./StarMark.svelte";
   import { NAME_COLORS, parseNameColor, nameColorBar } from "../people";
   import { averageColor, mixHex, mixPct, patternRingUrl, PATTERN_EMOJI, cardLook, shellColor, CARD_SWATCHES, CARD_INTENSITY, CARD_LENGTH } from "../cardStyle";
   import EmojiPick from "./EmojiPick.svelte";
   import { userQr } from "../qr";
+  import { profileShareUrl } from "../profileLink";
+  import { copyText } from "../clipboard";
   import { gameIds, gameIcons, gameCovers, resolveGame, rememberGame, iconFor, coverFor } from "../games";
   import { SERVICES, serviceOf, type Service } from "../services";
 
@@ -139,7 +152,7 @@
   function makeFavourite(g: string) { if (draft) draft = { ...draft, games: [g, ...(draft.games ?? []).filter((x) => x !== g)] }; }
   let showAllGames = $state(false);
   // Each opening starts with the top 8 again (owner).
-  $effect(() => { void activeUsername; void $profileState; showAllGames = false; });
+  $effect(() => { void activeUsername; showAllGames = false; });
   // ---- Favourite games: hold a poster and drag it to change the order (the
   // first one is the favourite). Mouse: drag at once; touch: hold first, so
   // scrolling the editor still works. ----
@@ -234,47 +247,61 @@
     catch (e) { showToast(String(e)); }
     finally { uploading = ""; }
   }
-  const isVideoUrl = (u: string) => /\.(webm|mp4)(\?|$)/i.test(u);
+  const isVideoUrl = isProfileVideo;
 
+  let videoPosition = $state<{path:string;done:(pos:{x:number;y:number}|null)=>void}|null>(null);
+  function positionBanner(path:string): Promise<{x:number;y:number}|null> {
+    return new Promise(resolve=>{videoPosition={path,done:pos=>{videoPosition=null;resolve(pos);}};});
+  }
+  async function preparePositionedBanner(path:string):Promise<string|null>{
+    const pos=await positionBanner(path);
+    if (!pos) return null;
+    try { return await api.prepareBannerVideo(path,false,pos.x,pos.y); }
+    catch(e) {
+      if (!String(e).includes("requires a working ffmpeg encoder")) throw e;
+      // WebView encoder fallback on systems without a command-line ffmpeg.
+      const blob = await recordBannerCrop(assetUrl(path),pos);
+      return api.saveTempFile("banner-positioned.webm",Array.from(new Uint8Array(await blob.arrayBuffer())));
+    }
+  }
   /** Avatar / banner go straight to the server so everyone sees them. */
   async function pickImage(kind: "avatar" | "banner") {
+    if (uploading) return;
+    uploading = kind;
     try {
       const result = await openFileDialog({
         multiple: false, directory: false, title: kind === "avatar" ? "Pick an avatar" : "Pick a banner",
-        // Avatars can be animated too: a GIF, or a short video turned into a
-        // looping square picture.
         filters: [{ name: "Images, GIFs, short videos", extensions: ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov"] }],
       });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
-      if (!path) return;
-      if (kind === "avatar" && /\.(mp4|webm|mov)$/i.test(path)) {
-        uploading = kind;
-        await setMyMediaFile("avatar", path);
-      } else if (kind === "banner" && /\.(mp4|webm|mov|gif)$/i.test(path)) {
-        // Animated banner: re-encoded silent and light (≤ 3 MB).
-        uploading = kind;
-        await setMyMediaFile("banner", path);
-      } else if (path.toLowerCase().endsWith(".gif")) {
-        // Animated: upload as-is (cropping would flatten it to one frame).
-        uploading = kind;
-        await setMyImage(kind, path);
+      const picked = Array.isArray(result) ? result[0] : result;
+      if (!picked) return;
+      const path = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
+      if (isVideoUrl(path) || /\.gif$/i.test(path)) {
+        const file = kind === "banner" && isVideoUrl(path) ? await preparePositionedBanner(path) : path;
+        if (!file) return;
+        await setMyMediaFile(kind, file);
       } else {
-        const raw = await api.readUserImage(path);
-        const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-        const blob = await cropImage(src, kind === "avatar"
-          ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
-          : { aspect: 3, outWidth: 1500, title: "Position your banner" });
-        URL.revokeObjectURL(src);
-        if (!blob) return;
-        uploading = kind;
-        await setMyImageBytes(kind, "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+        const raw = Uint8Array.from(await api.readUserImage(path));
+        if (isAnimatedWebp(raw)) {
+          await setMyImageBytes(kind, "image/webp", Array.from(raw));
+        } else {
+          const src = URL.createObjectURL(new Blob([raw]));
+          try {
+            const blob = await cropImage(src, kind === "avatar"
+              ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
+              : { aspect: 3, outWidth: 1500, title: "Position your banner" });
+            if (!blob) return;
+            await setMyImageBytes(kind, "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+          } finally { URL.revokeObjectURL(src); }
+        }
       }
       if (draft) draft = { ...draft, avatar_url: $profile.avatar_url, banner_url: $profile.banner_url };
       showToast(kind === "avatar" ? "Avatar updated — visible to everyone" : "Banner updated — visible to everyone");
     } catch (e) {
       // Kept locally and uploaded on the next connection (people.ts).
       if (draft) draft = { ...draft, avatar_url: $profile.avatar_url, banner_url: $profile.banner_url };
-      showToast(`Could not upload ${kind}: ${e}`, 6000);
+      showToast(String(e).includes("Animated avatars require Premium level 4 or higher")
+        ? tr("Animated avatars require Premium level 4 or higher") : `Could not upload ${kind}: ${e}`, 6000);
     } finally {
       uploading = "";
     }
@@ -288,29 +315,37 @@
     if (!slot) { showToast(tr(type === "avatar" ? "Up to 5 photos" : "Up to 3 banners")); return; }
     try {
       const result = await openFileDialog({ multiple: false, directory: false, title: type === "avatar" ? "Pick a photo" : "Pick a banner",
-        filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }] });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
-      if (!path) return;
+        filters: [{ name: "Images, GIFs, short videos", extensions: ["png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov"] }] });
+      const picked = Array.isArray(result) ? result[0] : result;
+      if (!picked) return;
       uploading = type;
+      const path = /^\w+:\/\//.test(picked) ? await api.pickedMediaPath(picked) : picked;
       let r: { ver: number; path: string };
-      if (path.toLowerCase().endsWith(".gif")) {
-        const raw = await api.readUserImage(path);
-        r = await api.setProfileImageBytes(slot as "avatar2", "image/gif", Array.from(new Uint8Array(raw)));
+      if (isVideoUrl(path) || /\.gif$/i.test(path)) {
+        const file = type === "banner" && isVideoUrl(path) ? await preparePositionedBanner(path) : path;
+        if (!file) return;
+        r = await api.setProfileMediaFile(slot, file);
       } else {
-        const raw = await api.readUserImage(path);
-        const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-        const blob = await cropImage(src, type === "avatar"
-          ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
-          : { aspect: 3, outWidth: 1500, title: "Position your banner" });
-        URL.revokeObjectURL(src);
-        if (!blob) return;
-        r = await api.setProfileImageBytes(slot as "avatar2", "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+        const raw = Uint8Array.from(await api.readUserImage(path));
+        if (isAnimatedWebp(raw)) {
+          r = await api.setProfileImageBytes(slot as "avatar2", "image/webp", Array.from(raw));
+        } else {
+          const src = URL.createObjectURL(new Blob([raw]));
+          try {
+            const blob = await cropImage(src, type === "avatar"
+              ? { aspect: 1, round: true, outWidth: 512, title: "Position your avatar" }
+              : { aspect: 3, outWidth: 1500, title: "Position your banner" });
+            if (!blob) return;
+            r = await api.setProfileImageBytes(slot as "avatar2", "image/webp", Array.from(new Uint8Array(await blob.arrayBuffer())));
+          } finally { URL.revokeObjectURL(src); }
+        }
       }
       const more = [...($profile.more ?? []).filter((m) => m.k !== slot), { k: slot, v: r.ver, url: assetUrl(r.path) + `?v=${r.ver}` }];
       updateProfile({ more });
       await publishMyProfile();
     } catch (e) {
-      showToast(String(e), 6000);
+      showToast(String(e).includes("Animated avatars require Premium level 4 or higher")
+        ? tr("Animated avatars require Premium level 4 or higher") : String(e), 6000);
     } finally {
       uploading = "";
     }
@@ -340,7 +375,18 @@
   // Draft state for the editor.
   let draft = $state<Profile | null>(null);
   let editing = $state(false);
-  let activeUsername = $derived($profileState ?? "");
+  let displayedUsername = $state("");
+  $effect.pre(() => { if ($profileState) displayedUsername = $profileState; });
+  let activeUsername = $derived($profileState ?? displayedUsername);
+  function profileExit(_node: HTMLElement) {
+    const duration = !_node.querySelector("[data-back-complete]") && matchMedia("(max-width: 720px)").matches ? compositedMotionMs(220) : 0;
+    return {
+      duration,
+      easing: cubicIn,
+      css: (visible: number, closed: number) =>
+        `transform: translateX(${closed * 30}px); opacity: ${visible}`,
+    };
+  }
   let isMe = $derived(activeUsername === "__me__");
   // My star: given or taken while I'm connected — show it now.
   $effect(() => { if (isMe) void refreshMyStar(); });
@@ -425,28 +471,37 @@
   let shownBanner = $derived(!editing && bannerPages.length > 1 ? bannerPages[page % bannerPages.length] : baseBanner);
   let shownAvatar = $derived(!editing && view?.link && avatarPages.length > 1 ? avatarPages[page % avatarPages.length] : baseAvatar);
   /** Tapped the avatar: every photo of the profile, full screen. */
-  function openAvatars() {
+  function openAvatars(source?: Element) {
     if (!avatarPages.length) return;
     const at = Math.max(0, avatarPages.indexOf(shownAvatar));
-    openGallery(avatarPages.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), at);
+    const photos = avatarPages.map((url) => ({
+      url,
+      avatar: true,
+      kind: isVideoUrl(url) ? "video" as const : "image" as const,
+      name: view?.display_name,
+    }));
+    openGallery(photos, at, "profile", source?.getBoundingClientRect());
   }
-  // Phones, someone's profile (Telegram): the avatar opens out to the whole
-  // width — a tap on it or pulling the top of the profile down; scrolling on
-  // folds it back. A tap on the big photo: every photo full screen.
-  let hero = $state(false);
-  let pullY: number | null = null;
-  $effect(() => { void activeUsername; hero = false; });
-  const heroOk = () => IS_MOBILE && !isMe && !editing && !privPage && !!shownAvatar && !isVideoUrl(shownAvatar);
-  function heroScroll(e: Event) { if (hero && (e.currentTarget as HTMLElement).scrollTop > 40) hero = false; }
-  function heroDown(e: TouchEvent) { pullY = (e.currentTarget as HTMLElement).scrollTop <= 0 ? e.touches[0].clientY : null; }
-  function heroMove(e: TouchEvent) {
-    if (pullY == null || hero || !heroOk()) return;
-    if (e.touches[0].clientY - pullY > 70) { hero = true; pullY = null; }
+  let avatarImage: HTMLImageElement | undefined = $state();
+  let pullStart: { x: number; y: number } | null = null;
+  function photoPullStart(e: TouchEvent) {
+    const touch = e.touches[0];
+    const canPull = IS_MOBILE && !isMe && !editing && !privPage && !!shownAvatar && !isVideoUrl(shownAvatar)
+      && (e.currentTarget as HTMLElement).scrollTop <= 0 && e.touches.length === 1;
+    pullStart = canPull ? { x: touch.clientX, y: touch.clientY } : null;
+  }
+  function photoPullEnd(e: TouchEvent) {
+    const start = pullStart;
+    pullStart = null;
+    if (!start || e.touches.length || (e.currentTarget as HTMLElement).scrollTop > 0) return;
+    const touch = e.changedTouches[0];
+    const down = touch.clientY - start.y;
+    if (down > 70 && down > Math.abs(touch.clientX - start.x) * 1.4) openAvatars(avatarImage);
   }
   function openBanners() {
     const list = bannerPages.length ? bannerPages : shownBanner ? [shownBanner] : [];
     if (!list.length) return;
-    openGallery(list.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), Math.max(0, list.indexOf(shownBanner)));
+    openGallery(list.map((u) => ({ url: u, kind: isVideoUrl(u) ? "video" as const : "image" as const, name: view?.display_name, from: view?.display_name })), Math.max(0, list.indexOf(shownBanner)), "profile");
   }
   let bannerA = $derived((editing && isMe && draft) ? draft.banner_a : (view?.banner_a ?? "#4F7AFE"));
   let bannerB = $derived((editing && isMe && draft) ? draft.banner_b : (view?.banner_b ?? "#9B6CFF"));
@@ -479,8 +534,55 @@
   let patternEmoji = $derived((editing && isMe && draft) ? (draft.pattern ?? "") : (view?.pattern ?? ""));
   let patternBg = $derived(patternEmoji ? patternRingUrl(patternEmoji) : "");
   let showQr = $state(false);
+  let profileLinkText = $state("");
+  $effect(() => {
+    if (!showQr || isMe || !view?.username) { profileLinkText = ""; return; }
+    const name = view.username, relay = $info?.server_url ?? "", id = uid;
+    let current = true;
+    profileLinkText = userQr(name); // old app-only QR, no private relay address
+    void profileShareUrl(name, relay, id).then(link => { if (current && link) profileLinkText = link; });
+    return () => { current = false; };
+  });
+  async function shareProfileLink() {
+    moreOpen = false;
+    const name = view?.username ?? "", relay = $info?.server_url ?? "", id = uid;
+    const link = await profileShareUrl(name, relay, id);
+    if (!link) { showToast(tr("A shareable profile link is unavailable on this account")); return; }
+    if (view?.username !== name || uid !== id || ($info?.server_url ?? "") !== relay) return;
+    const ok = await copyText(link);
+    showToast(tr(ok ? "Copied" : "Copy blocked"));
+  }
   /** Someone's profile: the ⋮ menu (block, privacy, edit contact). */
   let moreOpen = $state(false);
+  let botMediaOpen = $state(false);
+  let botCommands = $state<{command: string; description: string}[]>([]);
+  let allCommands = $state(false);
+  const botActions = $derived($profileChatActions.filter((a) => ["search", "theme", "attachbot", "win"].includes(a.id)));
+  $effect(() => {
+    void $profileState;
+    moreOpen = false;
+    botMediaOpen = false;
+    allCommands = false;
+    showQr = false;
+  });
+  $effect(() => {
+    const u = $profileState, account = $info;
+    const card = u ? $peerCards[u] : undefined;
+    botCommands = [];
+    if (!u || u === "__me__" || !account?.registered || !account.connected || !card?.is_bot) return;
+    let current = true;
+    void api.botCommands(u).then((rows) => {
+      if (!current || $profileState !== u || $info !== account || !Array.isArray(rows)) return;
+      const seen = new Set<string>();
+      botCommands = rows.filter((c) => typeof c?.command === "string" && /^[a-z0-9_]{1,32}$/i.test(c.command) &&
+        typeof c.description === "string" && !seen.has(c.command) && !!seen.add(c.command)).slice(0, 100);
+    }).catch(() => {});
+    return () => { current = false; };
+  });
+  async function copyBotField(value: string) {
+    const ok = await copyText(value);
+    showToast(tr(ok ? "Copied" : "Copy blocked"));
+  }
   // "online" / "last seen at 17:19" / "last seen recently" — Telegram's line.
   const tgPres = $derived(!isMe ? $peerPresence[activeUsername] : undefined);
   const tgOnline = $derived(!!tgPres && peerStatus(tgPres, $presenceNow) !== "offline");
@@ -578,6 +680,8 @@
     const srv = cards[uname];
     const x = srv?.extra ?? {};
     const pr = pres[uname];
+    const chat = getStore(chats).find((ch) => ch.id === uname);
+    const isBot = srv?.is_bot ?? (!!chat?.live && !chat.has_lock && !uname.startsWith("grp_"));
     return {
       // Prefer the server-published card, then the local contact book.
       display_name: c?.full_name || (srv?.display_name && srv.display_name !== "You" ? srv.display_name : "")
@@ -595,7 +699,7 @@
       avatar_url: srv?.avatar ?? "",
       status: pr?.status || str(x.status),
       pronouns: str(x.pronouns),
-      is_bot: !!srv?.is_bot,
+      is_bot: isBot,
       banner_url: srv?.banner ?? "",
       online: peerStatus(pr),
       activity: peerStatus(pr) === "offline" ? [] : (pr?.activity ?? []),
@@ -620,8 +724,9 @@
   // Refresh the peer's public card whenever their profile opens.
   $effect(() => {
     const u = $profileState;
+    if (!u) return;
     privPage = false;
-    if (u && u !== "__me__") void refreshPeer(u, true);
+    if (u !== "__me__") void refreshPeer(u, true);
   });
 
   // ---- Privacy for this one person (Telegram X) ----
@@ -705,13 +810,13 @@
   // Edit contact (saves to contact book).
   let contactDraft = $state<{ full_name: string; phone: string } | null>(null);
   function startContactEdit() {
-    if (isMe) return;
+    if (isMe || view?.is_bot) return;
     const c = getContact(activeUsername);
-    contactDraft = { full_name: c?.full_name ?? "", phone: c?.phone ?? "" };
+    contactDraft = { full_name: c?.full_name ?? view?.display_name ?? "", phone: c?.phone ?? "" };
     editing = true;
   }
   function saveContactEdit() {
-    if (!contactDraft) return;
+    if (!contactDraft || view?.is_bot) return;
     saveContact(activeUsername, contactDraft);
     editing = false;
     contactDraft = null;
@@ -730,6 +835,7 @@
       // closes itself first, so the target says it, not the store.
       const tgt = e.target as HTMLElement | null;
       if (tgt && tgt !== document.body && tgt.closest?.('[role="dialog"]') && !tgt.closest(".sheet")) return;
+      if (moreOpen) { moreOpen = false; e.preventDefault(); return; }
       closeProfile();
     };
     window.addEventListener("keydown", h);
@@ -740,52 +846,46 @@
 {#if $profileState && view}
   <div
     class="backdrop"
+    out:profileExit
+    onoutroend={() => { if (!$profileState) displayedUsername = ""; }}
     role="button"
     tabindex="-1"
     aria-label={$t("Close profile")}
     onclick={onBackdrop}
     onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === "Escape" || e.key === "Enter")) closeProfile(); }}
   >
-    <div class="sheet" data-phone-full class:hero-on={hero} class:tgp={!isMe && !editing && !privPage} class:wide={!editing && !privPage} class:ed={editing && isMe && !!draft} class:light={look.light} style:--card={cardColor} style:--card-bg={look.background} style:--card-base={look.base} style:--card-top={look.top} style:--card-line={look.border} role="dialog" aria-modal="true" tabindex="-1">
+    <div class="sheet" data-phone-full class:tgp={(!isMe || IS_MOBILE) && !editing && !privPage} class:wide={!editing && !privPage} class:ed={editing && isMe && !!draft} class:bot-profile={view.is_bot} class:light={!view.is_bot && look.light} style:--card={cardColor} style:--card-bg={look.background} style:--card-base={look.base} style:--card-top={look.top} style:--card-line={look.border} role="dialog" aria-modal="true" tabindex="-1">
       <!-- Close stays put; banner + body scroll together, so the avatar is
            never clipped under the banner when the form is long. -->
       <button data-x class="close" onclick={closeProfile} title={$t("Close (Esc)")}>×</button>
       <!-- Phones: the profile is a whole screen and × is hidden there — an
            explicit "back" like Telegram's, so it can always be left. -->
-      <button class="p-back" onclick={closeProfile} aria-label={$t("Back")}>{@html icons.back}</button>
+      <button class="p-back" onclick={() => { if (moreOpen) moreOpen = false; else if (privPage) privPage = false; else if (editing) editing = false; else closeProfile(); }} aria-label={$t("Back")}>{@html icons.back}</button>
       {#if !isMe && !editing && !privPage}
-        <button class="p-more" onclick={() => (moreOpen = !moreOpen)} aria-label={$t("More")} title={$t("More")}>
+        <button class="p-more" onclick={() => (moreOpen = !moreOpen)} aria-label={$t("More")} aria-expanded={moreOpen} title={$t("More")}>
           <svg viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
         </button>
         {#if moreOpen}
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div class="p-more-scrim" onclick={() => (moreOpen = false)}></div>
           <div class="p-more-menu" role="menu">
-            <button onclick={() => { moreOpen = false; startContactEdit(); }}>{$t("Edit contact")}</button>
-            <button onclick={() => { moreOpen = false; privPage = true; }}>{$t("Privacy for this person")}{#if privCount > 0} · {privCount}{/if}</button>
-            <button onclick={() => { moreOpen = false; void navigator.clipboard?.writeText("@" + (view?.username ?? "")); showToast(tr("Copied")); }}>{$t("Share contact")}</button>
+            {#if !view.is_bot}
+              <button onclick={() => { moreOpen = false; startContactEdit(); }}>{$t($contacts[activeUsername]?"Edit contact":"Add contact")}</button>
+              <button onclick={() => { moreOpen = false; privPage = true; }}>{$t("Privacy for this person")}{#if privCount > 0} · {privCount}{/if}</button>
+            {/if}
+            <button onclick={shareProfileLink}>{$t(view.is_bot ? "Share" : "Share contact")}</button>
             <button class="danger" onclick={() => { moreOpen = false; setBlocked(activeUsername, !$blocked.has(activeUsername)); }}>{$blocked.has(activeUsername) ? $t("Unblock") : $t("Block")}</button>
           </div>
         {/if}
       {/if}
-      <div class="scroll" onscroll={heroScroll} ontouchstart={heroDown} ontouchmove={heroMove} ontouchend={() => (pullY = null)} ontouchcancel={() => (pullY = null)}>
-      {#if hero && shownAvatar}
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="hero" onclick={openAvatars}>
-          <img src={shownAvatar} alt={view?.display_name ?? ""} />
-          <div class="hero-txt">
-            <b>{view?.display_name}</b>
-            <span class:on={tgOnline}>{tgSeen}</span>
-          </div>
-        </div>
-      {/if}
+      <div class="scroll" role="group" ontouchstart={photoPullStart} ontouchend={photoPullEnd} ontouchcancel={() => (pullStart = null)}>
       <!-- Tap the banner (not its buttons): every banner full screen. -->
       <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-      <div class="banner" class:zoom={!editing && !!shownBanner} style:background={bannerBg}
+      <div class="banner" class:zoom={!editing && !!shownBanner} style:background={view.is_bot && !shownBanner ? "linear-gradient(125deg, var(--bg-input), color-mix(in srgb, var(--accent) 20%, var(--bg-shell)))" : bannerBg}
         onclick={(e) => { if (!editing && shownBanner && !(e.target as HTMLElement).closest("button")) openBanners(); }}>
         {#if shownBanner && isVideoUrl(shownBanner)}
           <!-- Animated banner: silent short loop. -->
-          <video class="banner-vid" use:streamSrc={shownBanner} muted loop autoplay playsinline></video>
+          <ProfileMedia class="banner-vid" url={shownBanner} />
         {/if}
         {#if patternBg}<div class="pattern" style:background-image={`url("${patternBg}")`}></div>{/if}
         {#if pageCount > 1}
@@ -808,16 +908,16 @@
 
       <div class="body">
         <div class="avatar-wrap">
-          <div class="avatar" style={`background: linear-gradient(135deg, ${bannerA}, ${bannerB});`}>
+          <div class="avatar" style:background={view.is_bot && !shownAvatar ? "linear-gradient(135deg, var(--accent-soft), var(--bg-input))" : `linear-gradient(135deg, ${bannerA}, ${bannerB})`}>
             {#if shownAvatar}
               <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-              <img src={shownAvatar} alt={view.display_name} class:zoomable={!editing}
-                onclick={() => { if (heroOk()) hero = true; else if (!editing && shownAvatar) openAvatars(); }} />
+              <img bind:this={avatarImage} src={$avatarDisplay(shownAvatar) || undefined} alt={view.display_name} class:zoomable={!editing}
+                onclick={(e) => { if (!editing) openAvatars(e.currentTarget); }} />
             {:else}
               {view.display_name.charAt(0).toUpperCase()}
             {/if}
           </div>
-          {#if view.online && !isMe}<span class="presence {view.online}" title={view.online}></span>{/if}
+          {#if view.online && !isMe && !view.is_bot}<span class="presence {view.online}" title={view.online}></span>{/if}
           {#if isMe}
             <button class="av-edit" onclick={() => pickImage("avatar")} title={$t("Change avatar")} aria-label={$t("Change avatar")} disabled={!!uploading}>
               {#if uploading === "avatar"}…{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>{/if}</button>
@@ -834,14 +934,14 @@
             <div class="mm-row">
               <span class="mm-lbl">{$t("Photos")}</span>
               {#each ($profile.more ?? []).filter((m) => m.k.startsWith("avatar")) as m (m.k)}
-                <span class="mm-th round" style:background-image={m.url ? `url("${m.url}")` : undefined}><button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
+                <span class="mm-th round">{#if m.url}<ProfileMedia url={$avatarDisplay(m.url)} lazy />{/if}<button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
               {/each}
               {#if ($profile.more ?? []).filter((m) => m.k.startsWith("avatar")).length < 4}<button class="mm-add round" onclick={() => addMore("avatar")} disabled={!!uploading} aria-label={$t("Add a photo")}>+</button>{/if}
             </div>
             <div class="mm-row">
               <span class="mm-lbl">{$t("Banners")}</span>
               {#each ($profile.more ?? []).filter((m) => m.k.startsWith("banner")) as m (m.k)}
-                <span class="mm-th wide" style:background-image={m.url ? `url("${m.url}")` : undefined}><button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
+                <span class="mm-th wide">{#if m.url}<ProfileMedia url={m.url} lazy />{/if}<button onclick={() => removeMore(m.k)} aria-label={$t("Remove")}>×</button></span>
               {/each}
               {#if ($profile.more ?? []).filter((m) => m.k.startsWith("banner")).length < 2}<button class="mm-add wide" onclick={() => addMore("banner")} disabled={!!uploading} aria-label={$t("Add a banner")}>+</button>{/if}
             </div>
@@ -1001,7 +1101,7 @@
                   {@const cv = coverFor(g, $gameIds, $gameCovers, draft.game_ids)}
                   {@const ic = iconFor(g, $gameIds, $gameIcons, draft.game_ids)}
                   <!-- svelte-ignore a11y_no_static_element_interactions -->
-                  <div class="ed-game" class:first={g === draft.games?.[0]} class:dragging={gDrag?.g === g} data-game={g} animate:flip={{ duration: 180 }}
+                  <div class="ed-game" class:first={g === draft.games?.[0]} class:dragging={gDrag?.g === g} data-game={g} animate:flip={{ duration: compositedMotionMs(180) }}
                     onpointerdown={(e) => gameDown(e, g)} onpointermove={gameMove} onpointerup={gameUp} onpointercancel={gameUp} oncontextmenu={(e) => e.preventDefault()}>
                     <GamePoster name={g} cover={cv} icon={ic} />
                     {#if g !== draft.games?.[0]}<button class="eg-star" onclick={() => makeFavourite(g)} title={$t("Make it my favourite game")} aria-label={$t("Make it my favourite game")}>★</button>{:else}<span class="eg-first">★ {$t("Favourite")}</span>{/if}
@@ -1051,7 +1151,7 @@
           </div>
           </div>
         {:else if editing && !isMe && contactDraft}
-          <div class="username">@{view.username}</div>
+          <div class="username" class:own-username={IS_MOBILE}>@{view.username}</div>
           <label class="field">
             <span>{$t("Full name")}</span>
             <input bind:value={contactDraft.full_name} placeholder="Иван Иванов" />
@@ -1063,6 +1163,7 @@
           <div class="buttons">
             <button class="btn-ghost" onclick={cancelEdit}>{$t("Cancel")}</button>
             <button class="btn-primary" onclick={saveContactEdit}>{$t("Save")}</button>
+            {#if $contacts[activeUsername]}<button class="btn-ghost danger" onclick={()=>{removeContact(activeUsername);editing=false;contactDraft=null;}}>{$t("Remove contact")}</button>{/if}
           </div>
         {:else if privPage && !isMe}
           <button class="pv-back" onclick={() => (privPage = false)}>‹ {view.display_name}</button>
@@ -1091,11 +1192,66 @@
               </div>
             </div>
           {/each}
+        {:else if view.is_bot}
+          <div class="bot-content">
+            <h2 class="name tg-name">{view.display_name}{#if $peerCards[activeUsername]?.verified}<OfficialMark size={22} />{/if}</h2>
+            <div class="bot-kind"><span class="bot-tag">{$t("bot")}</span></div>
+            <div class="tg-acts">
+              <button class="tg-act bot-message" onclick={() => { const u = activeUsername; closeProfile(); void selectChat(u); }}>
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3C6.5 3 2 6.9 2 11.6c0 2.5 1.3 4.8 3.4 6.4L4.6 21l3.6-1.9c1.2.4 2.5.6 3.8.6 5.5 0 10-3.9 10-8.6S17.5 3 12 3z"/></svg>
+                <span>{$t("Message")}</span>
+              </button>
+              <button class="tg-act" onclick={() => setMuted(activeUsername)}>
+                {#if $mutedChats.has(activeUsername)}
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.2 2.2 0 0 0 2.2-2.2H9.8A2.2 2.2 0 0 0 12 22zM18 16v-5c0-3-1.6-5.6-4.5-6.3V4a1.5 1.5 0 0 0-3 0v.7C7.6 5.4 6 8 6 11v5l-2 2v1h16v-1zM3.3 2.3 2 3.6l18.4 18.4 1.3-1.3z"/></svg>
+                {:else}
+                  <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 22a2.2 2.2 0 0 0 2.2-2.2H9.8A2.2 2.2 0 0 0 12 22zm6-6v-5c0-3-1.6-5.6-4.5-6.3V4a1.5 1.5 0 0 0-3 0v.7C7.6 5.4 6 8 6 11v5l-2 2v1h16v-1z"/></svg>
+                {/if}
+                <span>{$t($mutedChats.has(activeUsername) ? "Unmute" : "Mute")}</span>
+              </button>
+              <button class="tg-act" onclick={shareProfileLink}>
+                {@html icons.copy}<span>{$t("Share")}</span>
+              </button>
+            </div>
+            <div class="bot-columns">
+            <div class="bot-primary">
+            <div class="tg-card bot-info">
+              <button class="tg-row bot-copy" onclick={() => copyBotField("@" + view.username)}>
+                <span class="tg-v">@{view.username}</span><span class="tg-l">{$t("Username")}</span><span class="copy-icon" aria-hidden="true">{@html icons.copy}</span>
+              </button>
+              {#if view.about}<div class="tg-row"><span class="tg-v pre">{view.about}</span><span class="tg-l">{$t("Description")}</span></div>{/if}
+              {#each plainLinks as l, i (i)}
+                <button class="tg-row" onclick={() => api.openExternal(l.url).catch(() => {})} title={l.url}>
+                  <span class="tg-v link">{l.label || hostOf(l.url)}</span><span class="tg-l">{$t("Link")}</span>
+                </button>
+              {/each}
+              {#if uid}<button class="tg-row bot-copy" onclick={() => copyBotField(uid)}><span class="tg-v mono">{uid}</span><span class="tg-l">{$t("Account ID")}</span><span class="copy-icon" aria-hidden="true">{@html icons.copy}</span></button>{/if}
+            </div>
+            <div class="bot-security" role="note"><span aria-hidden="true">{@html icons.info}</span><p>{$t("Bot chat: not end-to-end encrypted — the server and the bot's owner can read it. Send /stop to make the bot stop writing.")}</p></div>
+            </div>
+            <div class="bot-secondary">
+            {#if botCommands.length}
+              <div class="tg-card bot-command-card">
+                <h3 class="tg-section-label">{$t("Commands")}</h3>
+                {#each botCommands.slice(0, allCommands ? 100 : 6) as c (c.command)}
+                  <div class="bot-command"><span class="tg-v mono">/{c.command}</span><span class="tg-l">{c.description}</span></div>
+                {/each}
+                {#if botCommands.length > 6}<button class="tg-row" onclick={() => allCommands = !allCommands}>{$t(allCommands ? "Hide" : "Show more")}</button>{/if}
+              </div>
+            {/if}
+            <ChatDetailActions actions={botActions} onchoose={(a) => { closeProfile(); a.run(); }} />
+            <button class="bot-media-toggle" aria-expanded={botMediaOpen} onclick={() => botMediaOpen = !botMediaOpen}>
+              <span>{$t("Shared media")}</span><span aria-hidden="true">{botMediaOpen ? "⌄" : "›"}</span>
+            </button>
+            {#if botMediaOpen}<div class="pf-media bot-media-pane">{#key activeUsername}<SharedMedia peerId={activeUsername} title={view.display_name} />{/key}</div>{/if}
+            </div>
+            </div>
+          </div>
         {:else}
         <div class="pf-grid">
         <div class="pf-left">
           {#if isMe}
-          <h2 class="name">
+          <h2 class="name" class:tg-name={IS_MOBILE}>
             {view.display_name}{#if $peerCards[isMe ? ($info?.username ?? "") : activeUsername]?.verified}<OfficialMark size={22} />{/if}{#if isMe ? $profile.star : $peerCards[activeUsername]?.star != null}<StarMark kind={(isMe ? $profile.star?.kind : $peerCards[activeUsername]?.star) ?? 0} size={22} />{/if}<EmojiStatus token={view.estatus} size={24} zoom />
             {#if view.is_bot}<span class="bot-tag">BOT</span>{/if}
 
@@ -1111,8 +1267,12 @@
               onclick={() => { void navigator.clipboard?.writeText(uid); showToast(tr("ID copied")); }}>ID {uid}</button>
           {/if}
           {#if showQr}
-            <QrSheet text={userQr(view.username, isMe ? ($info?.server_url ?? "") : "")} username={view.username} avatar={shownAvatar} letter={view.display_name.charAt(0).toUpperCase()}
-              hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
+            {#if isMe}
+              <MyQrSheet username={view.username} uid={uid} server={$info?.server_url ?? ""} name={view.display_name} onClose={() => (showQr = false)} />
+            {:else}
+              <QrSheet text={profileLinkText || userQr(view.username)} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
+                hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
+            {/if}
           {/if}
           {#if view.status}
             <div class="status-line">{view.status}</div>
@@ -1202,7 +1362,7 @@
               <button class="btn-ghost" onclick={() => (privPage = true)}>
                 {$t("Privacy for this person")}{#if privCount > 0} <span class="pv-badge">{privCount}</span>{/if}
               </button>
-              <button class="btn-primary" onclick={startContactEdit}>{$t("Edit contact")}</button>
+              <button class="btn-primary" onclick={startContactEdit}>{$t($contacts[activeUsername]?"Edit contact":"Add contact")}</button>
             {/if}
           </div>
                   {:else}
@@ -1217,6 +1377,10 @@
           <div class="tg-seen" class:on={tgOnline}>{tgSeen}</div>
           {#if view.status}<div class="status-line tg-status">{view.status}</div>{/if}
 
+          {#if np}<div class="tg-status">🎧 {np.artist ? np.artist + " · " : ""}{np.title}</div>{/if}
+          {#each view.activity.filter(a => !np || a.kind !== "listening") as a}
+            <div class="tg-status">{activityVerb(a)} · {a.name} {activityLine(a)}</div>
+          {/each}
           <div class="tg-acts">
             <button class="tg-act" onclick={() => { const u = activeUsername; closeProfile(); void selectChat(u); }}>
               <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3C6.5 3 2 6.9 2 11.6c0 2.5 1.3 4.8 3.4 6.4L4.6 21l3.6-1.9c1.2.4 2.5.6 3.8.6 5.5 0 10-3.9 10-8.6S17.5 3 12 3z"/></svg>
@@ -1239,6 +1403,7 @@
           </div>
 
           <div class="tg-card">
+            {#if IS_MOBILE}<h3 class="tg-section-label">{$t("Contact info")}</h3>{/if}
             {#if view.phone}
               <button class="tg-row" onclick={() => { void navigator.clipboard?.writeText(view.phone ?? ""); showToast(tr("Copied")); }}>
                 <span class="tg-v mono">{view.phone}</span><span class="tg-l">{$t("Mobile")}</span></button>
@@ -1278,13 +1443,14 @@
             {/if}
           </div>
           {#if view.fingerprint}
-            <div class="tg-card"><div class="tg-row"><span class="tg-v mono small">{view.fingerprint}</span><span class="tg-l">{$t("Session fingerprint")}</span></div></div>
+            <div class="tg-card">{#if IS_MOBILE}<h3 class="tg-section-label">{$t("Security")}</h3>{/if}<div class="tg-row"><span class="tg-v mono small">{view.fingerprint}</span><span class="tg-l">{$t("Session fingerprint")}</span></div></div>
           {/if}
 
+          <ChatDetailActions actions={$profileChatActions} onchoose={(action) => { closeProfile(); action.run(); }} />
           <StoryTiles user={activeUsername} onopen={closeProfile} />
 
           {#if showQr}
-            <QrSheet text={userQr(view.username, "")} username={view.username} avatar={shownAvatar} letter={view.display_name.charAt(0).toUpperCase()}
+            <QrSheet text={profileLinkText || userQr(view.username)} username={view.username} avatar={$avatarDisplay(shownAvatar)} letter={view.display_name.charAt(0).toUpperCase()}
               hint={$t("Scan it in Aquamarine: New message → Scan QR.")} onclose={() => (showQr = false)} />
           {/if}
           {/if}
@@ -1421,6 +1587,10 @@
   </div>
 {/if}
 
+{#if videoPosition}
+  <VideoBannerPosition src={assetUrl(videoPosition.path)} done={videoPosition.done} />
+{/if}
+
 <style>
   .avatar img.zoomable { cursor: zoom-in; }
   /* Wide, two-column profile (view mode) */
@@ -1500,32 +1670,26 @@
   .p-more-menu .danger { color: #FF5A6E; }
   .sheet.tgp.wide { width: min(500px, 96vw) !important; }
   .sheet.tgp .banner { height: 150px; }
-  /* The avatar opened out (Telegram): the photo is the header, name and
-     "last seen" on it; the banner, circle and centred name step aside. */
-  .hero { position: relative; width: 100%; height: min(100vw, 70dvh); overflow: hidden; cursor: zoom-in; animation: hero-in .32s cubic-bezier(.22,1,.36,1); transform-origin: 50% 30%; }
-  .hero img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; }
-  .hero::after { content: ""; position: absolute; inset: auto 0 0 0; height: 45%; background: linear-gradient(to top, rgba(0,0,0,.72), transparent); pointer-events: none; }
-  .hero-txt { position: absolute; z-index: 1; left: 18px; right: 18px; bottom: 16px; display: flex; flex-direction: column; gap: 3px; color: #fff; text-shadow: 0 1px 6px rgba(0,0,0,.5); }
-  .hero-txt b { font-size: 26px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .hero-txt span { font-size: 15px; opacity: .85; }
-  .hero-txt span.on { color: var(--accent); opacity: 1; }
-  @keyframes hero-in { from { transform: scale(.35); border-radius: 50%; opacity: .4; } }
-  .sheet.hero-on .banner, .sheet.hero-on .avatar-wrap, .sheet.hero-on .tg-name, .sheet.hero-on .tg-seen { display: none; }
-  .sheet.tgp.hero-on .body { margin-top: 0; padding-top: 16px; }
   .sheet.tgp .body { margin-top: -62px; }
   .sheet.tgp .avatar-wrap { margin: 0 auto 10px; }
   .sheet.tgp .pf-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .tg-name { justify-content: center; text-align: center; flex-wrap: wrap; margin-bottom: 2px; }
   .tg-seen { text-align: center; font-size: 14px; color: var(--fg-muted); margin-bottom: 4px; }
   .tg-seen.on { color: var(--accent); }
-  .tg-status { text-align: center; }
+  .tg-status, .own-username { text-align: center; justify-content: center; }
+  .tg-name { overflow-wrap: anywhere; }
   .tg-acts { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); gap: 8px; margin: 14px 0 12px; }
   .tg-act { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 11px 4px 9px; border: none; border-radius: calc(14px * var(--rk, 1));
-    background: color-mix(in srgb, var(--fg) 8%, transparent); color: var(--fg); font: 600 12.5px var(--font-ui, inherit); cursor: pointer; transition: background .15s, transform .1s; }
+    background: color-mix(in srgb, var(--card-base) 86%, var(--fg) 14%); color: var(--fg); font: 600 12.5px var(--font-ui, inherit); cursor: pointer; transition: background .15s, transform .1s; }
   .tg-act:hover { background: color-mix(in srgb, var(--fg) 13%, transparent); }
   .tg-act:active { transform: scale(.97); }
   .tg-act svg { width: 24px; height: 24px; color: var(--accent); }
   .tg-card { display: flex; flex-direction: column; padding: 4px 0; margin-bottom: 10px; border-radius: calc(16px * var(--rk, 1)); background: color-mix(in srgb, var(--fg) 6%, transparent); }
+  .tg-section-label { margin: 0; padding: 9px 16px 3px; font-size: 12px; color: var(--fg-muted); }
+  @media (max-width: 720px) {
+    .tg-act { min-height: 53px; padding: 7px 3px; font-size: 11px; }
+    .tg-act svg { width: 21px; height: 21px; }
+  }
   .tg-row { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 9px 16px; border: none; background: transparent; color: var(--fg); text-align: left; font: inherit; width: 100%; box-sizing: border-box; }
   button.tg-row, .tg-rb { cursor: pointer; border-radius: calc(12px * var(--rk, 1)); }
   button.tg-row:hover, .tg-rb:hover { background: color-mix(in srgb, var(--fg) 5%, transparent); }
@@ -1569,8 +1733,8 @@
   /* Phones: the profile is a page of its own — the whole screen, no ×
      (Back closes it), like Telegram. */
   @media (max-width: 720px) {
-    .backdrop { padding: 0 !important; place-items: stretch; }
-    .sheet, .sheet.wide, .sheet.ed { width: 100% !important; max-width: none !important; height: 100% !important; max-height: none !important;
+    .backdrop { padding: 0 !important; place-items: stretch; background: transparent; backdrop-filter: none; }
+    .sheet, .sheet.wide, .sheet.tgp.wide, .sheet.ed { width: 100% !important; max-width: none !important; height: 100% !important; max-height: none !important;
       border-radius: 0; border: none; padding-top: var(--sat, env(safe-area-inset-top, 0px)); padding-bottom: var(--sab, env(safe-area-inset-bottom, 0px)); }
     .close { display: none; }
     .p-back { display: grid; }
@@ -1752,7 +1916,7 @@
     flex-shrink: 0;
     overflow: hidden;
   }
-  .banner-vid { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
+  .banner :global(.banner-vid) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; pointer-events: none; }
   .track-row { display: flex; align-items: center; gap: 8px; }
   .track-name { flex: 1; min-width: 0; font-size: 13px; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .btn-ghost.small { padding: 5px 10px; font-size: 12px; }
@@ -1777,6 +1941,11 @@
     padding: 5px 11px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
   }
   .pv-quick button:hover { color: var(--accent); border-color: var(--accent-soft); }
+  @media (max-width: 560px) {
+    .pv-row.pv-row { flex-direction: column; align-items: stretch; gap: 8px; }
+    .pv-row > :first-child { min-width: 0; }
+    .pv-row > :last-child { max-width: 100%; }
+  }
   .pv-row { display: flex; align-items: center; gap: 10px; padding: 9px 12px; background: var(--bg-input); border-radius: calc(10px * var(--rk, 1)); margin-bottom: 6px; }
   .pv-text { flex: 1; min-width: 0; }
   .pv-name { font-size: 13.5px; font-weight: 600; color: var(--fg); }
@@ -1867,6 +2036,52 @@
   }
   .avatar-wrap:hover .av-remove, .av-remove:focus-visible { opacity: 1; }
 
+  .sheet.bot-profile {
+    background: var(--bg-shell) !important; border-color: var(--border) !important; color: var(--fg);
+    --card-base: var(--bg-shell); --card-top: var(--bg-shell);
+  }
+  .sheet.bot-profile .banner { height: 108px; }
+  .sheet.bot-profile .body { margin-top: -46px; padding: 0 18px 18px; }
+  .sheet.bot-profile .avatar-wrap { width: 88px; margin: 0 auto 8px; }
+  .sheet.bot-profile .avatar { width: 88px; height: 88px; font-size: 34px; color: var(--fg); border-color: var(--bg-shell); }
+  .bot-content { min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .bot-columns, .bot-primary, .bot-secondary { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  @media (min-width: 761px) {
+    .sheet.bot-profile.wide { width: min(760px,96vw) !important; }
+    .bot-columns { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); align-items: start; gap: 14px; }
+    .bot-content .tg-acts { max-width: 510px; width: 100%; align-self: center; }
+  }
+  .bot-content .tg-name { margin: 0; display: block; overflow-wrap: anywhere; line-height: 1.25; }
+  .bot-kind { text-align: center; }
+  .bot-kind .bot-tag { color: var(--fg); background: var(--accent-soft); font-size: 11px; text-transform: uppercase; }
+  .bot-content .tg-acts { grid-template-columns: repeat(3,minmax(0,1fr)); margin: 3px 0 6px; gap: 8px; }
+  .bot-content .tg-act { min-height: 54px; background: var(--bg-input); border: 1px solid var(--border); min-width: 0; }
+  .bot-content .tg-act span { overflow-wrap: anywhere; }
+  .bot-content .tg-act :global(svg) { width: 22px; height: 22px; color: var(--accent); }
+  .bot-content .bot-message { background: var(--accent-soft); border-color: color-mix(in srgb,var(--accent) 34%,var(--border)); }
+  .bot-content .tg-card { margin: 0; background: var(--bg-surface); border: 1px solid var(--border); min-width: 0; }
+  .bot-copy { position: relative; padding-inline-end: 44px; }
+  .copy-icon { position: absolute; inset-inline-end: 16px; top: 50%; transform: translateY(-50%); color: var(--fg-muted); }
+  .copy-icon :global(svg) { width: 16px; height: 16px; }
+  .bot-info .tg-row + .tg-row { border-top: 1px solid var(--border); }
+  .bot-security { display: flex; gap: 9px; padding: 10px 12px; color: var(--fg-muted); border-radius: calc(12px * var(--rk,1)); border: 1px solid var(--border); font-size: 12px; line-height: 1.45; }
+  .bot-security span { flex: 0 0 18px; color: var(--fg-muted); }
+  .bot-security span :global(svg) { width: 18px; height: 18px; }
+  .bot-security p { margin: 0; overflow-wrap: anywhere; }
+  .bot-command { display: grid; gap: 2px; padding: 8px 16px; min-width: 0; overflow-wrap: anywhere; }
+  .bot-command + .bot-command { border-top: 1px solid var(--border); }
+  .bot-command .tg-v { color: var(--accent); font-size: 14px; }
+  .bot-media-toggle { width: 100%; min-height: 44px; display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font: 600 13px var(--font-ui,inherit);
+    color: var(--fg); background: var(--bg-surface); border: 1px solid var(--border); border-radius: calc(12px * var(--rk,1)); cursor: pointer; }
+  .bot-media-toggle:hover { background: var(--bg-hover); }
+  .sheet.bot-profile .p-more-menu { min-width: min(220px, calc(100% - 24px)); max-width: calc(100% - 24px); background: var(--bg-surface); }
+  .sheet.bot-profile .pf-media.bot-media-pane { margin: 0; min-height: 180px; max-height: 45vh; border: 1px solid var(--border); border-radius: calc(12px * var(--rk,1)); }
+  .bot-content :global(.detail-tools) { margin: 0; }
+  @media (max-width: 720px) {
+    .sheet.bot-profile .banner { height: calc(94px + var(--sat,env(safe-area-inset-top,0px))); }
+    .sheet.bot-profile .body { padding-inline: 12px; }
+    .bot-content .tg-act { min-height: 52px; }
+  }
   .bot-tag {
     font-size: 9.5px; font-weight: 800; letter-spacing: 0.06em;
     background: var(--accent); color: #06070C;

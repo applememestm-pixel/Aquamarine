@@ -1,0 +1,20 @@
+import {explicitContacts,mayDirect} from "../src/lib/contactPolicy";
+import {localContactMatches} from "../src/lib/contactSearch";
+function check(value:boolean, message:string){if(!value)throw new Error(message);}
+const book=explicitContacts({alice:{},bob:{full_name:"Robert"},"grp_test":{},"__saved__":{},"u~device":{}});
+const wrote=new Set(["old","denied"]),blocked=new Set(["blocked"]);
+const r={who:"contacts" as const,allow:["approved","blocked"],deny:["denied"]};
+check(book.has("alice")&&book.has("bob")&&book.size===2,"only saved usernames");
+check(!mayDirect("random",r,book,wrote,blocked),"unsolicited live sender not contact");
+check(mayDirect("alice",r,book,wrote,blocked),"explicit username-only contact");
+check(mayDirect("old",r,book,wrote,blocked),"existing own conversation stays");
+check(mayDirect("approved",r,book,wrote,blocked),"manual approval");
+check(!mayDirect("denied",r,book,wrote,blocked),"deny beats previous send");
+check(!mayDirect("blocked",r,book,wrote,blocked),"blocked beats allow");
+check(mayDirect("random",{...r,who:"everybody"},book,wrote,blocked),"preserve old explicit everybody");
+check(localContactMatches("maria","Мария Иванова","+7 999 123","maira"),"username transposition");
+check(localContactMatches("maria","Мария Иванова","+7 999 123","Мариа"),"local Cyrillic typo");
+check(localContactMatches("maria","Мария Иванова","+7 999 123","7999123"),"normalised exact digits");
+check(!localContactMatches("maria","Мария Иванова","+7 999 123","7999124"),"no guessing phone digits");
+check(!localContactMatches("maria","","","maira",false),"not approximate unknown directory user");
+console.log("13 contact policy and local typo assertions passed");

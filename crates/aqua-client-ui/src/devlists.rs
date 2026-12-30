@@ -95,7 +95,7 @@ pub fn allowed(app: &AppHandle, user: &str, dh: &[u8]) -> bool {
     accepted(app, user).is_none_or(|l| l.has_dh(dh))
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 pub(crate) fn allowed_from_disk(dir: &std::path::Path, user: &str, dh: &[u8]) -> bool {
     match std::fs::read(dir.join(FILE)) {
         Ok(bytes) => serde_json::from_slice::<Book>(&bytes)

@@ -9,6 +9,7 @@ pub mod applock;
 pub mod stars;
 #[cfg(desktop)]
 pub mod single;
+pub mod profile_links;
 pub mod commands;
 mod incoming_crypto;
 #[cfg(any(target_os = "android", test))]
@@ -18,6 +19,8 @@ pub mod activity;
 pub mod web;
 pub mod media_server;
 pub mod personal;
+#[cfg(target_os = "linux")]
+mod launcher_icon_linux;
 pub mod history;
 pub mod history_sync;
 mod history_delta;
@@ -28,6 +31,15 @@ pub mod backups;
 pub mod gpu;
 pub mod stickers;
 pub mod multidev;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(dead_code)] // gated development module, not registered in invoke handler
+mod rtc_scope;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[allow(dead_code)]
+mod rtc2;
+mod rtc2_product;
+#[cfg(any(target_os="android",test))]
+mod rtc_choice;
 pub mod autodelete;
 pub mod windows;
 pub mod bluetooth;
@@ -41,6 +53,8 @@ pub mod accounts;
 pub mod fsx;
 pub mod vault_key;
 pub mod ice;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod rtc2_ice;
 pub mod updates;
 pub mod storage;
 pub mod tray;
@@ -49,6 +63,7 @@ pub mod crashreport;
 pub mod music;
 pub mod nsfw;
 pub mod stt;
+pub mod tinyasr;
 
 use anyhow::Result;
 use tauri::Manager;
@@ -69,7 +84,7 @@ pub fn run() -> Result<()> {
     let builder = tauri::Builder::default();
     // Android: the Bluetooth sockets of nearby delivery live in Kotlin.
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(mesh::android_plugin()).plugin(relay_host::android::plugin()).plugin(gallery::android::plugin()).plugin(updates::android::plugin());
+    let builder = builder.plugin(mesh::android_plugin()).plugin(relay_host::android::plugin()).plugin(gallery::android::plugin()).plugin(gallery::android::files_plugin()).plugin(updates::android::plugin());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init());
     #[cfg(desktop)]
@@ -165,6 +180,7 @@ pub fn run() -> Result<()> {
             }
             commands::spawn_activity_watcher(app.handle().clone());
             autodelete::spawn(app.handle().clone());
+            rtc2_product::start(app.handle().clone());
             // Nearby delivery (Bluetooth, like Briar): listen for contacts.
             {
                 let handle = app.handle().clone();
@@ -221,6 +237,10 @@ pub fn run() -> Result<()> {
             music::music_url,
             music::music_save,
             music::plugin_fetch,
+            #[cfg(target_os = "linux")]
+            commands::copy_png_linux,
+            #[cfg(target_os = "linux")]
+            commands::copy_text_linux,
             commands::picked_preview,
             commands::meet_qr,
             commands::meet_accept,
@@ -246,6 +266,9 @@ pub fn run() -> Result<()> {
             commands::prepare_banner_video,
             gpu::gpu_status,
             stickers::create_sticker_pack,
+            stickers::list_owned_sticker_packs,
+            stickers::publish_owned_sticker_pack,
+            stickers::unpublish_owned_sticker_pack,
             stickers::pack_add_files,
             stickers::pack_set_order,
             stickers::pack_set_icon,
@@ -262,6 +285,9 @@ pub fn run() -> Result<()> {
             commands::fetch_attachment,
             commands::restore_story_file,
             nsfw::nsfw_check,
+            tinyasr::tinyasr_status,
+            tinyasr::tinyasr_cancel,
+            tinyasr::tinyasr_transcribe,
             stt::stt_status,
             stt::stt_download,
             stt::stt_delete,
@@ -281,6 +307,7 @@ pub fn run() -> Result<()> {
             personal::temp_append,
             personal::set_window_icon,
             personal::set_shortcut_icon,
+            personal::apply_launcher_icon,
             personal::save_wallpaper,
             personal::games_search,
             personal::game_icon,
@@ -294,8 +321,11 @@ pub fn run() -> Result<()> {
             gallery::gallery_recent,
             gallery::gallery_ask,
             gallery::gallery_albums,
+            gallery::file_pick_volumes,
+            gallery::file_pick_from,
             servers::server_ping,
             servers::public_servers,
+            profile_links::take_profile_link,
             accounts::accounts_list,
             accounts::account_switch,
             accounts::account_boot,
@@ -379,6 +409,10 @@ pub fn run() -> Result<()> {
             devtrust::device_approve,
             devtrust::device_decline,
             security::security_get,
+            security::support_feed,
+            security::support_policy,
+            security::support_decide,
+            security::support_finish,
             security::security_set_lock,
             security::totp_setup,
             security::totp_enable,
@@ -412,6 +446,10 @@ pub fn run() -> Result<()> {
             commands::list_bots,
             commands::delete_bot,
             commands::bot_spec,
+            commands::bot_manager_list,
+            commands::bot_manager_register,
+            commands::bot_manager_token,
+            commands::bot_manager_delete,
             commands::server_quota,
             commands::start_chat_with,
             commands::list_groups,
@@ -431,6 +469,7 @@ pub fn run() -> Result<()> {
             commands::delete_messages_local,
             commands::delete_chat,
             commands::mark_chat_read,
+            commands::mark_visible_mentions,
             commands::mark_thread_mentions,
             commands::set_tz_offset,
             commands::change_username,
@@ -441,6 +480,7 @@ pub fn run() -> Result<()> {
             relay_host::screen_secure,
             commands::once_burn,
             commands::attach_file,
+            commands::send_edited_video,
             commands::attach_file_as,
             commands::attach_bytes,
             commands::download_file,
@@ -461,16 +501,29 @@ pub fn run() -> Result<()> {
             relay_host::call_service_set,
             relay_host::battery_exempt,
             commands::send_call_signal,
+            rtc2_product::rtc2_available,
+            rtc2_product::rtc2_android_enabled,
+            rtc2_product::rtc2_android_exchange,
+            rtc2_product::rtc2_peer_known,
+            rtc2_product::rtc2_android_choice,
+            rtc2_product::rtc2_android_legacy_choice,
+            rtc2_product::rtc2_action,
             commands::send_control,
             commands::send_sticker,
             commands::send_gif,
             commands::send_voice_message,
             commands::send_circle_video,
+            commands::begin_circle_video_upload,
+            commands::append_circle_video_upload_chunk,
+            commands::cancel_circle_video_upload,
+            commands::finish_circle_video_upload,
             commands::send_edited_image,
             commands::save_sticker,
             commands::import_telegram_stickers,
             commands::server_packs,
             commands::import_pack_via_server,
+            commands::inspect_owned_pack_link,
+            commands::import_owned_pack_link,
             commands::pack_file_path,
             commands::list_local_media,
             commands::read_media_bytes,
@@ -496,6 +549,7 @@ pub fn run() -> Result<()> {
         .map(|app| {
             app.run(|handle, ev| {
                 if let tauri::RunEvent::Exit = ev {
+                    rtc2_product::stop(handle);
                     history::flush_app(handle);
                 }
             })
@@ -587,5 +641,25 @@ pub mod linux_webview {
         if let Err(e) = res {
             tracing::warn!("could not configure the WebKitGTK webview: {e}");
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod glib_backport_tests {
+    use gtk::glib::Variant;
+
+    #[test]
+    fn variant_string_iter_handles_all_affected_operations() {
+        let v = Variant::array_from_iter::<String>(
+            ["zero", "one", "two", "three", "four", "five"]
+                .into_iter().map(Variant::from),
+        );
+        let mut it = v.array_iter_str().unwrap();
+        assert_eq!(it.next(), Some("zero"));
+        assert_eq!(it.nth(1), Some("two"));
+        assert_eq!(it.next_back(), Some("five"));
+        assert_eq!(it.nth_back(1), Some("three"));
+        assert_eq!(it.next(), None);
+        assert_eq!(v.array_iter_str().unwrap().last(), Some("five"));
     }
 }

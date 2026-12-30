@@ -4,11 +4,17 @@
 </script>
 
 <script lang="ts">
+  import { compositedMotionMs } from "../motion";
+  import { ownAvatar } from "../people";
+  import { processing as speechServices, refreshProcessing as refreshSpeech } from "../paid";
+  import { defaultSpeechLanguage, downloadModel, sttProgress, speechStatus, selectedSpeechModel, type SpeechModel } from "../stt";
   import Select from "./Select.svelte";
-  import NavRail from "./NavRail.svelte";
-  import { activeTab, backToList as closeChat } from "../stores";
-  import { onBack } from "../back";
-  import { portal } from "../actions";
+  import { onBack, onScreenBack } from "../back";
+  import MyQrSheet from "./MyQrSheet.svelte";
+  import { emojiFonts, chooseEmojiStyle } from "../reactionPack";
+  import { emojiFontPacks, emojiPreviewStatus, emojiFontStatus, EMOJI_FONT_SAMPLE, loadEmojiPreviews } from "../emojiFonts";
+  import { paginateThemeOptions } from "../themePages";
+  import { visibleEmojiPackPreviews } from "../emojiPackPreview";
   import { chatLines } from "../listLook";
   import { inAppBrowser } from "../browser";
   import { IS_MOBILE, IS_DESKTOP, IS_ANDROID } from "../platform";
@@ -31,12 +37,20 @@
   import { setStoriesOff } from "../storyFeed";
   import { plugins, pluginsOn, installPlugin, removePlugin, togglePlugin, EXAMPLE_PLUGIN, PLUGIN_CATS, pluginCategory, type PluginCat } from "../plugins";
   import { musicStatus, refreshMusic, openMusic } from "../music";
-  import { ATTACH_ITEMS, attachFront, attachHidden, attachDock, attachBots, toggleAttachFront, toggleAttachHidden, moveAttach, toggleAttachBot, resetAttachMenu } from "../attachMenu";
+  import { ATTACH_ITEMS, attachColorKey, attachFront, attachHidden, attachDock, attachFullscreen, attachBots, toggleAttachFront, toggleAttachHidden, moveAttach, toggleAttachBot, resetAttachMenu } from "../attachMenu";
   import { chatLocks } from "../chatLocks";
   import { askSetLock, askRemoveLock, askChangeLock } from "../chatLockUi";
   /** The appearance preview opened full screen (every kind of message). */
   let pvFull = $state(false);
-  $effect(() => { if (pvFull) return onBack(() => (pvFull = false)); });
+  let previewScreen = $state<HTMLElement | null>(null);
+  let qrActions = $state(false);
+  let qrSheetOpen = $state(false);
+  let themePage = $state(0);
+  let themeStrip = $state<HTMLDivElement>();
+  const themeOptions = [null, ...THEMES];
+  const pagesOfThemes = paginateThemeOptions(themeOptions);
+  $effect(() => { if ($settingsOpen && section === "stickers") void loadEmojiPreviews(); });
+  const ruUI = navigator.language.startsWith("ru");
   let blockPick = $state("");
   async function testNotification() {
     const { ensureNotifyPermission, osNotify } = await import("../notify");
@@ -48,8 +62,8 @@
   let push = $state<PushState>({});
   async function togglePush() {
     try {
-      push = await invoke<PushState>("push_unifiedpush_set", { on: !push.on, text: tr("New message") });
-      setTimeout(() => void invoke<PushState>("push_unifiedpush_state").then((v) => (push = v)).catch(() => {}), 4000);
+      push = (await invoke<PushState | null>("push_unifiedpush_set", { on: !push.on, text: tr("New message") })) ?? {};
+      setTimeout(() => void invoke<PushState | null>("push_unifiedpush_state").then((v) => (push = v ?? {})).catch(() => {}), 4000);
     } catch (e) { showToast(tr(String(e))); }
   }
   let bioAvail = $state(false);
@@ -64,11 +78,11 @@
   import { fitWallpaper, followWallpaper } from "../theme";
   import SegFit from "./SegFit.svelte";
   import { BUILD, BUILD_SHORT, updatePrefs, updateState, checkUpdates } from "../updates";
-  import { settings, PALETTES, WALLPAPERS, EDITABLE_COLORS, THEMES, DEFAULTS, MENU_ALPHA, shownMode, type Mode, type Density } from "../theme";
+  import { settings, PALETTES, WALLPAPERS, EDITABLE_COLORS, THEMES, DEFAULTS, MENU_ALPHA, shownMode, activeTheme, selectTheme, setThemeMode, themeColor, selectedPalette, previewAppearance, type Mode, type Density } from "../theme";
   import { info } from "../stores";
   import { icons } from "../icons";
   import { openFileDialog } from "../dialog";
-  import { DEFAULT_ICON, setAppIcon } from "../appIcon";
+  import { DEFAULT_ICON, waveIcons, setAppIcon, validPickedIcon } from "../appIcon";
   import { cropImage } from "./ImageCropper.svelte";
   import { openStickerEditor, openStickerQueue, stickerLibraryTick } from "../panels/stickerEditor";
   import { openPackManager } from "./PackManager.svelte";
@@ -86,7 +100,7 @@
   import { shortcutsOpen } from "../shortcuts";
   import { profile } from "../profile";
   import { myOnline, shareActivity, myActivity, activityVerb } from "../presence";
-  import { reactionPack, quickReactions, reactionUrl, pixelEmoji, parseReaction, importReactionPack, REACTION_PACK_LINK } from "../reactionPack";
+  import { reactionPack, quickReactions, reactionUrl, emojiStyle, emojiPacks, REACTION_PACK, parseReaction, importReactionPack, REACTION_PACK_LINK } from "../reactionPack";
   import PrivacyRules from "./PrivacyRules.svelte";
   import SignInProtection from "./SignInProtection.svelte";
   import { deviceTrust } from "./DeviceApproval.svelte";
@@ -95,7 +109,7 @@
   import { t, lang, LANGS, tr } from "../i18n";
   import { chats, activeId, loadActiveMessages, forgetHistory } from "../stores";
   import { BUILTIN_SOUNDS, customSounds, refreshSounds, playSound, soundLabel, addSoundBytes } from "../sounds";
-  import { exportThemeToFile, sendThemeToChat, pickAndApplyTheme } from "../themeShare";
+  import { exportThemeToFile, sendThemeToChat, pickAndApplyTheme, pickAceProfile, exportAceProfile, applyAceProfile } from "../themeShare";
   import { askConfirm } from "./Confirm.svelte";
   import { backupState, refreshBackup, backupNow } from "../backup";
   import { handoffOn } from "../handoff";
@@ -140,19 +154,30 @@
       { id: "nearby", label: "Without internet", color: "#0A84FF", icon: ic(`<path d="M7 7l10 10-5 5V2l5 5L7 17"/>`) },
       { id: "bots", label: "Bots", color: "#00C7BE", icon: ic(`<rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1"/><line x1="9" y1="13" x2="9.01" y2="13"/><line x1="15" y1="13" x2="15.01" y2="13"/>`) },
       { id: "shortcuts", label: "Keyboard shortcuts", color: "#5AC8FA", icon: ic(`<rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6.01" y2="10"/><line x1="10" y1="10" x2="10.01" y2="10"/><line x1="14" y1="10" x2="14.01" y2="10"/><line x1="18" y1="10" x2="18.01" y2="10"/><line x1="7" y1="14" x2="17" y2="14"/>`), hint: "Ctrl+/" },
-      { id: "advanced", label: "Experimental", color: "#636366", icon: ic(`<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>`) },
       { id: "plugins", label: "Plugins", color: "#BF5AF2", icon: ic(`<path d="M10 3h4v3a2 2 0 1 0 4 0V3h3v7h-3a2 2 0 1 0 0 4h3v7h-7v-3a2 2 0 1 0-4 0v3H3v-7h3a2 2 0 1 0 0-4H3V3h7z"/>`) },
       { id: "music", label: "Music", color: "#FF2D55", icon: ic(`<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>`) },
     ],
   ];
   /** Sections for experienced users: shown under "Advanced settings". */
-  const ADVANCED = new Set<string>(["ghost", "power", "window", "network", "host", "bots", "shortcuts", "advanced", "plugins"]);
+  const ADVANCED = new Set<string>(["ghost", "window", "network", "host", "bots", "shortcuts", "advanced", "plugins"]);
   /** Reached from another section only: Music (Navidrome) lives under Plugins. */
   const HIDDEN = new Set<string>(["music"]);
   // Computer-only sections never show on a phone (and nothing phone-only on a PC).
   const shown = (x: Item) => !((x.id === "shortcuts" || x.id === "window") && IS_MOBILE);
   // Plugins: their own panel at the very bottom, under everything else.
-  const BASIC_GROUPS = GROUPS.map((g) => g.filter((x) => !ADVANCED.has(x.id) && !HIDDEN.has(x.id))).filter((g) => g.length);
+  const SETTINGS_GROUPS = [
+    { label: "Profile and privacy", ids: ["devices", "privacy", "backups"] },
+    { label: "Chats and calls", ids: ["notifications", "behaviour", "stickers", "voice", "storage", "power"] },
+    { label: "Appearance and language", ids: ["appearance", "language"] },
+    { label: "Account and services", ids: ["account", "updates", "nearby", "about"] },
+  ].map((group) => ({
+    label: group.label,
+    items: group.ids.flatMap((id) => GROUPS.flat().filter((item) => item.id === id)),
+  }));
+  const BASIC_GROUPS = GROUPS.map((items, i) => ({
+    label: ["Profile and privacy", "App preferences", "Account and services"][i],
+    items: items.filter((item) => !ADVANCED.has(item.id) && !HIDDEN.has(item.id)),
+  }));
   const PLUGINS_ITEM = GROUPS.flat().find((x) => x.id === "plugins")!;
   const ADVANCED_ITEMS = GROUPS.flat().filter((x) => ADVANCED.has(x.id) && x.id !== "plugins");
   const SECTIONS = GROUPS.flat().filter((x) => x.id !== "profile" && x.id !== "shortcuts") as (Item & { id: Sec })[];
@@ -216,13 +241,15 @@
     phoneSearch = false;
     openItem(it);
     const want = tr(text).trim();
-    for (let i = 0; i < 20; i++) {
+    const tabs = it.id === "appearance" ? appearanceTabs.map(([tab]) => tab) : [];
+    for (let i = 0; i < (tabs.length || 20); i++) {
+      if (tabs.length) appearanceTab = tabs[i];
       await new Promise((r) => setTimeout(r, 50));
       const el = [...document.querySelectorAll<HTMLElement>(".sheet .label, .sheet .tr-title, .sheet .row-label")]
         .find((e) => (e.textContent ?? "").trim().startsWith(want));
       if (!el) continue;
       const row = (el.closest(".toggle-row, .row, .group") as HTMLElement | null) ?? el;
-      row.scrollIntoView({ block: "center", behavior: "smooth" });
+      row.scrollIntoView({ block: "center", behavior: compositedMotionMs(100) ? "smooth" : "instant" });
       row.classList.add("set-flash");
       setTimeout(() => row.classList.remove("set-flash"), 1800);
       return;
@@ -259,7 +286,7 @@
   }
   /** A plugin's `// @connect` hosts: the user says yes or no at install. */
   const askConnect = (hosts: string[], name: string) =>
-    confirm(tr("The plugin “{n}” wants to connect to: {h}. It could send there what you give it. Allow?", { n: name, h: hosts.join(", ") }));
+    askConfirm({ title: name, text: tr("The plugin “{n}” wants to connect to: {h}. It could send there what you give it. Allow?", { n: name, h: hosts.join(", ") }), ok: tr("Allow") });
   /** Settings → Experimental → Plugins: code being pasted (null: closed). */
   let pluginPaste = $state<string | null>(null);
   let plCat = $state<PluginCat | "all">("all");
@@ -271,55 +298,35 @@
   });
   const TOUCH = typeof navigator !== "undefined" && /android|iphone|ipad/i.test(navigator.userAgent);
   function enterDetail() {
-    if (!isPhone() || detail) return;
-    detail = true;
-    try { history.pushState({ aquaSettings: "detail" }, ""); } catch { /* ignore */ }
+    if ($settingsOpen && isPhone()) detail = true;
   }
-  function backToList() {
-    if (history.state?.aquaSettings === "detail") history.back(); // popstate handler clears `detail`
-    else detail = false;
-  }
-  /** Close settings, then open something else. On a phone closing pops
-   *  settings' history entries asynchronously; that popstate used to land
-   *  after the new window registered its Back and closed it at once — "My
-   *  profile" just dropped back to the chat list. Open it once the pop is in. */
+  function backToList() { detail = false; }
   function closeThen(open: () => void) {
-    const depth = history.state?.aquaSettings === "detail" ? 2 : history.state?.aquaSettings === "list" ? 1 : 0;
     closeAll();
-    if (!depth) { open(); return; }
-    let done = false;
-    const go = () => { if (done) return; done = true; window.removeEventListener("popstate", go); setTimeout(open, 0); };
-    window.addEventListener("popstate", go);
-    setTimeout(go, 450);
+    open();
   }
+  let settingsSheet = $state<HTMLElement | null>(null);
   function closeAll() {
-    const depth = history.state?.aquaSettings === "detail" ? 2 : history.state?.aquaSettings === "list" ? 1 : 0;
     detail = false;
     closeSettings();
-    if (depth) { try { history.go(-depth); } catch { /* ignore */ } }
   }
   $effect(() => {
-    if (!$settingsOpen) { detail = false; return; }
-    if (isPhone() && !history.state?.aquaSettings) {
-      try { history.pushState({ aquaSettings: "list" }, ""); } catch { /* ignore */ }
-    }
+    if (!$settingsOpen) { detail = false; pvFull = qrSheetOpen = qrActions = navMenu = phoneSearch = false; return; }
+    return onScreenBack(() => settingsSheet, closeAll);
   });
-  // Mark the body so App's chat Back handler leaves the chat alone while
-  // settings are on top (set/cleared in an effect, i.e. after this event).
   $effect(() => {
-    const on = $settingsOpen;
-    document.body.classList.toggle("settings-open", on);
-    return () => document.body.classList.remove("settings-open");
+    if ($settingsOpen && detail) return onScreenBack(() => settingsSheet?.querySelector<HTMLElement>(".content") ?? null, backToList);
   });
-  onMount(() => {
-    const onPop = () => {
-      if (!$settingsOpen) return;
-      const st = history.state?.aquaSettings;
-      if (st === "list") detail = false;
-      else if (!st) { detail = false; closeSettings(); }
-    };
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
+  $effect(() => {
+    if (pvFull) return onScreenBack(() => previewScreen, () => (pvFull = false));
+    if (qrActions || navMenu || phoneSearch) return onBack(() => {
+      qrActions = navMenu = phoneSearch = false;
+      navQuery = "";
+    });
+  });
+  $effect(() => {
+    document.body.classList.toggle("settings-open", $settingsOpen);
+    return () => document.body.classList.remove("settings-open");
   });
 
   function openItem(it: Item) {
@@ -384,28 +391,51 @@
     finally { rpBusy = false; }
   }
 
+  const appearanceTabs = [
+    ["themes", "Themes"], ["interface", "Interface"], ["chat-list", "Chat list"],
+    ["wallpaper", "Wallpaper"], ["colours", "Colours"], ["theme", "Theme editor"], ["ace", "Theme files"],
+  ] as const;
+  import { DRAWER_ITEMS, drawerHidden, toggleDrawerItem } from "../drawerPrefs";
+  let appearanceTab = $state<typeof appearanceTabs[number][0]>("themes");
+  let appearanceNav: HTMLElement | undefined = $state();
+  let contentHeaderHeight = $state(0);
+  function chooseAppearanceTab(tab: typeof appearanceTab) {
+    appearanceTab = tab;
+    requestAnimationFrame(() => {
+      const nav = appearanceNav;
+      const button = nav?.querySelector('[aria-pressed="true"]');
+      if (!nav || !button) return;
+      const strip = nav.getBoundingClientRect();
+      const target = button.getBoundingClientRect();
+      if (target.left < strip.left || target.right > strip.right) {
+        nav.scrollLeft += target.left - strip.left - (strip.width - target.width) / 2;
+      }
+    });
+  }
+
   $effect(() => {
+    if (!$settingsOpen) return;
     const want = $settingsSection;
     // The look-related pages were merged into Appearance: jump to their part.
+    if (want === "drawer") {
+      section = "behaviour";
+      settingsSection.set(null);
+      queueMicrotask(() => { enterDetail(); requestAnimationFrame(() => document.getElementById("drawer-settings")?.scrollIntoView({ block: "center" })); });
+      return;
+    }
     const sub = want === "wallpaper" || want === "accent" || want === "theme" ? want : null;
     if (sub || (want && SECTIONS.some((x) => x.id === want))) {
       section = (sub ? "appearance" : want) as Sec;
       settingsSection.set(null);
       queueMicrotask(enterDetail);
-      if (sub) setTimeout(() => document.getElementById(`ap-${sub}`)?.scrollIntoView({ block: "start", behavior: "smooth" }), 60);
+      if (sub) chooseAppearanceTab(sub === "accent" ? "colours" : sub);
     }
   });
 
   // ---- Theme editor ----
   // Effective hex for a slot: the user's override, else the mode default.
-  function effMode(): "dark" | "light" {
-    if ($settings.mode === "auto") {
-      return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
-    }
-    return $settings.mode;
-  }
   function colorValue(key: string, dark: string, light: string): string {
-    return $settings.customColors?.[key] ?? (effMode() === "light" ? light : dark);
+    return themeColor($settings,key,dark,light);
   }
   function setColor(key: string, value: string) {
     settings.update((s) => ({ ...s, customColors: { ...(s.customColors ?? {}), [key]: value } }));
@@ -417,13 +447,20 @@
       ...s,
       mode: DEFAULTS.mode, palette: DEFAULTS.palette, wallpaper: DEFAULTS.wallpaper,
       bubbleRadius: DEFAULTS.bubbleRadius, fontScale: DEFAULTS.fontScale, density: DEFAULTS.density,
-      themePreset: DEFAULTS.themePreset, customColors: {}, bubbleOut: undefined, bubbleIn: undefined,
+      themePreset: DEFAULTS.themePreset, customColors: {}, bubbleOut: undefined, bubbleIn: undefined, autoBase: undefined, dayNight: undefined, alphas: {},
     }));
     showToast(tr("Theme reset to defaults"));
   }
   function clearColors() {
     settings.update((s) => ({ ...s, customColors: {} }));
     showToast(tr("Custom colours cleared"));
+  }
+  function resetColor(key: string) {
+    settings.update((s) => {
+      const customColors = { ...s.customColors };
+      delete customColors[key];
+      return { ...s, customColors };
+    });
   }
   const COLOR_GROUPS = ["Accent", "Surfaces", "Text"] as const;
 
@@ -499,7 +536,7 @@
   // After `invoke` exists (it is a const: earlier, opening Settings threw).
   $effect(() => {
     if (IS_ANDROID && $settingsOpen && section === "notifications") {
-      void invoke<PushState>("push_unifiedpush_state").then((v) => (push = v)).catch(() => {});
+      void invoke<PushState | null>("push_unifiedpush_state").then((v) => (push = v ?? {})).catch(() => {});
     }
   });
   // ---- Data and storage (Telegram's "Download path" + "Local storage") ----
@@ -533,13 +570,27 @@
   }
   const hostOf = (u: string) => u.replace(/^[a-z]+:\/\//i, "").replace(/\/+$/, "");
   $effect(() => { if (section === "account") void loadAccounts(); });
-  let stt = $state<{ supported: boolean; ready: boolean; size: number } | null>(null);
-  async function sttLoad() { try { stt = await api.sttStatus(); } catch { stt = null; } }
+  let stt = $state<Awaited<ReturnType<typeof api.sttStatus>> | null>(null);
+  let sttBusy = $state(false);
+  async function sttLoad() {
+    const model = $settings.sttModel;
+    void refreshSpeech();
+    try {
+      const data = await speechStatus(model);
+      if (selectedSpeechModel($settings.sttModel) === selectedSpeechModel(model)) stt = data;
+    } catch { stt = null; }
+  }
+  async function sttInstall() {
+    if (sttBusy || $sttProgress !== null) return;
+    sttBusy = true;
+    try { await downloadModel(); } catch (e) { showToast(String(e)); }
+    finally { sttBusy = false; await sttLoad(); }
+  }
   async function sttRemove() {
     if (!stt) return;
-    const ok = await askConfirm({ title: tr("Delete the speech recognition model?"), text: tr("It frees {size}. Texts already made stay; for new ones it's downloaded again.", { size: fmtBytes(stt.size) }), ok: tr("Delete"), danger: true });
+    const ok = await askConfirm({ title: tr("Delete the speech recognition model?"), text: tr("Existing transcripts stay. To make new ones, download a model again."), ok: tr("Delete"), danger: true });
     if (!ok) return;
-    try { await api.sttDelete(); } catch (e) { showToast(String(e)); }
+    try { await api.sttDelete("gigaam"); } catch (e) { showToast(String(e)); }
     await sttLoad();
   }
   async function stPickFolder() {
@@ -598,6 +649,18 @@
   }
   function setAutoDl(k: "private" | "groups" | "channels" | "limitMb", v: boolean | number) {
     settings.update((x) => ({ ...x, autoDl: { ...AUTODL_DEFAULT, ...(x.autoDl ?? {}), [k]: v } }));
+  }
+  // Reset only this media policy; never enable downloads if the user switched them off.
+  async function resetAutoDl() {
+    const account = JSON.stringify([$info?.server_url, $info?.username, $info?.data_dir]);
+    const ok = await askConfirm({
+      title: tr("Reset auto-download settings?"),
+      text: tr("Restore the default chat types and 25 MB limit. Existing files and the auto-download switch stay unchanged."),
+      ok: tr("Reset"),
+    });
+    if (ok && account === JSON.stringify([$info?.server_url, $info?.username, $info?.data_dir])) {
+      settings.update(x => ({ ...x, autoDl: { ...AUTODL_DEFAULT } }));
+    }
   }
   const pw = $derived({ ...POWER_DEFAULT, ...($settings.power ?? {}) });
   const pwMode = $derived(powerMode($settings));
@@ -685,24 +748,47 @@
     } finally { proxyBusy = false; }
   }
 
+  // The old settings entry uses the same strict create/reset contract.
+  // Legacy network registration remains compatible for older clients, but
+  // a new client must never silently rotate when the user chose Create.
+  function botAccount() {
+    const i = $info;
+    return i?.registered && i.connected && i.username && i.data_dir && i.server_url
+      ? { username: i.username, data_dir: i.data_dir, server_url: i.server_url } : null;
+  }
+  function botOwnerMatches(a: ReturnType<typeof botAccount>) {
+    const b = botAccount();
+    return !!a && !!b && a.username===b.username && a.data_dir===b.data_dir && a.server_url===b.server_url;
+  }
+  function botErrorText(e: unknown) {
+    return String(e).includes("bot manager needs a relay update")
+      ? tr("This relay needs an update for safe bot creation and token reset.") : tr("Bot operation failed");
+  }
   async function loadBots() {
-    if (!$info?.connected) return;
-    try { bots = await api.listBots(); } catch { bots = []; }
+    const owner=botAccount();
+    if (!owner) { bots=[];botShown=new Set();return; }
+    try { const rows=await api.listBots();if(botOwnerMatches(owner))bots=rows; }
+    catch { if(botOwnerMatches(owner))bots=[]; }
   }
 
   async function createBot() {
     botError = null;
     const u = botUsername.trim().toLowerCase().replace(/^@/, "");
     if (!/^[a-z0-9_.]{3,32}$/.test(u)) { botError = tr("Username: 3–32 chars, a-z 0-9 _ ."); return; }
+    const owner=botAccount();
+    if(!owner||botBusy)return;
+    if(bots.some(b=>b.username===u)){botError=tr("This bot already exists. Open it to reset its token.");return;}
     botBusy = true;
     try {
-      const made = await api.createBot(u, botDisplay.trim() || u);
+      const made = await api.botManagerRegister(owner,u,botDisplay.trim() || u,"create");
+      if(!botOwnerMatches(owner))return;
       botUsername = ""; botDisplay = "";
       await loadBots();
+      if(!botOwnerMatches(owner))return;
       botShown = new Set([...botShown, made.username]);
       showToast(tr("Bot @{u} created", { u }));
     } catch (e) {
-      botError = String(e);
+      if(botOwnerMatches(owner)) botError = botErrorText(e);
     } finally {
       botBusy = false;
     }
@@ -734,34 +820,43 @@
   const tgBase = $derived(($info?.server_url || "http://127.0.0.1:7777").replace(/\/+$/, ""));
 
   async function resetBotToken(b: BotInfo) {
+    const owner=botAccount(); if(!owner||botBusy)return;
     const ok = await askConfirm({
       title: tr("Reset the token of @{u}?", { u: b.username }),
       text: tr("The old token stops working at once — programs using it must get the new one."),
       ok: tr("Reset token"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !botOwnerMatches(owner) || botBusy) return;
+    botBusy=true;
     try {
-      await api.createBot(b.username, b.display_name || b.username);
+      await api.botManagerRegister(owner,b.username,"","rotate");
+      if(!botOwnerMatches(owner))return;
       await loadBots();
+      if(!botOwnerMatches(owner))return;
       botShown = new Set([...botShown, b.username]);
       showToast(tr("New token issued"));
-    } catch (e) { showToast(String(e)); }
+    } catch (e) { if(botOwnerMatches(owner))showToast(botErrorText(e)); }
+    finally { botBusy=false; }
   }
 
   async function deleteBot(b: BotInfo) {
+    const owner=botAccount();if(!owner||botBusy)return;
     const ok = await askConfirm({
       title: tr("Delete @{u}?", { u: b.username }),
       text: tr("The bot disappears from the directory and its token stops working. The username becomes free."),
       ok: tr("Delete"),
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !botOwnerMatches(owner) || botBusy) return;
+    botBusy=true;
     try {
-      await api.deleteBot(b.username);
+      await api.botManagerDelete(owner,b.username);
+      if(!botOwnerMatches(owner))return;
       bots = bots.filter((x) => x.username !== b.username);
       showToast(tr("Bot deleted"));
-    } catch (e) { showToast(String(e)); }
+    } catch (e) { if(botOwnerMatches(owner))showToast(botErrorText(e)); }
+    finally {botBusy=false;}
   }
 
   async function openBotChat(b: BotInfo) {
@@ -836,8 +931,15 @@
     if ($settingsOpen) void loadBots();
   });
 
-  function setMode(m: Mode) { settings.update((s) => ({ ...s, mode: m })); }
-  function setPalette(id: string) { settings.update((s) => ({ ...s, palette: id })); }
+  function setMode(m: Mode) { setThemeMode(m); }
+  function setPalette(id: string) {
+    const color = PALETTES.find(p => p.id === id);
+    if (!color) return;
+    settings.update(s => ({ ...s, palette: id, customColors: { ...s.customColors,
+      "--accent": color.accent, "--accent-2": color.accent2,
+      "--accent-glow": color.accent+"55", "--accent-soft": color.accent+"22"
+    }}));
+  }
   function setDensity(d: Density) { settings.update((s) => ({ ...s, density: d })); }
   function setFontScale(v: number) { settings.update((s) => ({ ...s, fontScale: Math.max(0.85, Math.min(1.4, v)) })); }
   let uiScalePreview = $state<number | null>(null);
@@ -942,23 +1044,39 @@
   }
 
   // ---- app icon ----
-  let iconMode = $derived($settings.appIcon?.mode === "custom" ? "custom" : "default");
-  async function pickCustomIcon() {
+  let iconMode = $derived($settings.appIcon?.mode === "preset" && waveIcons.includes($settings.appIcon.preset ?? "") ? $settings.appIcon.preset : $settings.appIcon?.mode === "custom" ? "custom" : "default");
+  let iconBusy=$state(false);
+  async function applySelectedIcon(a:Parameters<typeof setAppIcon>[0]) {
+    if(iconBusy)return;
+    iconBusy=true;
     try {
-      const result = await openFileDialog({ multiple: false, directory: false, title: tr("Pick an icon"), filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp"] }] });
-      const path = Array.isArray(result) ? (result[0] ?? null) : result;
-      if (!path) return;
-      const raw = await api.readUserImage(path);
-      const src = URL.createObjectURL(new Blob([new Uint8Array(raw)]));
-      const blob = await cropImage(src, { aspect: 1, outWidth: 256, title: tr("Position the icon") });
-      URL.revokeObjectURL(src);
-      if (!blob) return;
-      const url = bytesToDataUrl(Array.from(new Uint8Array(await blob.arrayBuffer())), blob.type || "image/webp");
-      setAppIcon({ mode: "custom", custom: url });
-      showToast(tr("App icon changed"));
-    } catch (e) {
-      showToast(`${e}`);
-    }
+      const status=await setAppIcon(a);
+      const note=status==="launcher-updated" ? "Launcher icon updated; the home screen may refresh later."
+        : status==="custom-shortcut-requested" ? "Confirm the new home-screen shortcut in Android. The app drawer icon stays unchanged."
+        : status==="custom-shortcut-updated" ? "Custom home-screen shortcut updated. The app drawer icon stays unchanged."
+        : status==="window-and-shortcuts-requested" ? "Window icon updated; Windows may refresh shortcuts later."
+        : "In-app icon updated; the system launcher could not be changed.";
+      showToast(tr(note));
+    } catch(e) {showToast(`${e}`);} finally{iconBusy=false;}
+  }
+  async function pickCustomIcon() {
+    if(iconBusy)return;
+    let src="";
+    try {
+      const result=await openFileDialog({multiple:false,directory:false,title:tr("Pick an icon"),filters:[{name:"Images",extensions:["png","jpg","jpeg","webp"]}]});
+      const path=Array.isArray(result)?(result[0]??null):result;
+      if(!path)return;
+      const raw=new Uint8Array(await api.readUserImage(path));
+      if(!validPickedIcon(raw))throw new Error(tr("Invalid icon image"));
+      src=URL.createObjectURL(new Blob([raw]));
+      // Decode before the cropper opens; reject malformed or oversized pictures.
+      const probe=new Image();probe.src=src;await probe.decode();
+      if(!probe.naturalWidth||!probe.naturalHeight||probe.naturalWidth>8192||probe.naturalHeight>8192||probe.naturalWidth*probe.naturalHeight>32_000_000)throw new Error(tr("Invalid icon image"));
+      const blob=await cropImage(src,{aspect:1,outWidth:256,title:tr("Position the icon")});
+      if(!blob)return;
+      const url=bytesToDataUrl(Array.from(new Uint8Array(await blob.arrayBuffer())),blob.type||"image/webp");
+      await applySelectedIcon({mode:"custom",custom:url});
+    }catch(e){showToast(`${e}`);}finally{if(src)URL.revokeObjectURL(src);}
   }
 
   function setWallpaper(id: string) { settings.update((s) => ({ ...s, wallpaper: id })); }
@@ -1034,26 +1152,15 @@
   }
 
   // ---- Themes / customisation / sounds ----
-  function pickTheme(id: string) {
-    // CeZeOs's day and night looks are one theme that follows the mode.
-    if (id.startsWith("cezeos")) {
-      settings.update((s) => ({ ...s, themePreset: "cezeos", mode: id === "cezeos-light" ? "light" : "dark", customColors: {} }));
-      return;
-    }
-    settings.update((s) => ({ ...s, themePreset: id || undefined, ...(id ? { customColors: {} } : {}) }));
-  }
-  /** Which card is lit: CeZeOs by the mode in effect. */
-  function themeOn(id: string, s: typeof $settings): boolean {
-    if (id.startsWith("cezeos") && s.themePreset?.startsWith("cezeos")) return (id === "cezeos-light") === (shownMode(s) === "light");
-    return s.themePreset === id;
-  }
+  function pickTheme(id: string) { selectTheme(id); }
+  function themeOn(id: string, s: typeof $settings): boolean { return activeTheme(s)?.id === id; }
   function setNum(key: "stickerSize" | "mediaMaxWidth" | "bubbleRadius" | "soundVolume", v: number) {
     settings.update((s) => ({ ...s, [key]: v }));
   }
   function setFlag(key: "autoplayGifs" | "autoplayStickers" | "autoplayVideos") {
     settings.update((s) => ({ ...s, [key]: !s[key] }));
   }
-  function setAlpha(key: "bubbles" | "panels" | "inputs", v: number) {
+  function setAlpha(key: "bubbles" | "panels" | "inputs" | "buttons", v: number) {
     settings.update((s) => ({ ...s, alphas: { ...(s.alphas ?? {}), [key]: v } }));
   }
   let themeName = $state("My theme");
@@ -1067,6 +1174,45 @@
     if (!chat) { showToast(tr("Open a chat first")); return; }
     try { await sendThemeToChat(chat.id, themeName); showToast(tr("Theme sent to {name}", { name: chat.name })); }
     catch (e) { showToast(String(e), 6000); }
+  }
+  let aceBusy = $state(false);
+  let aceDraft = $state.raw<Awaited<ReturnType<typeof pickAceProfile>>>(null);
+  let aceRequest = 0;
+  function cancelAce() {
+    aceRequest++;
+    aceDraft = null;
+    previewAppearance(null);
+  }
+  $effect(() => {
+    if (!$settingsOpen || section !== "appearance" || (isPhone() && !detail)) cancelAce();
+  });
+  async function openAce() {
+    const request = ++aceRequest;
+    aceBusy = true;
+    try {
+      const draft = await pickAceProfile();
+      if (draft && request === aceRequest) {
+        aceDraft = draft;
+        previewAppearance(draft.changes);
+      }
+    } catch (err) { showToast(String(err)); }
+    finally { aceBusy = false; }
+  }
+  async function applyAce() {
+    if (!aceDraft || aceBusy) return;
+    aceBusy = true;
+    try {
+      const name = await applyAceProfile(aceDraft);
+      cancelAce();
+      showToast(tr("Theme “{name}” applied", { name }));
+    } catch (err) { showToast(String(err)); }
+    finally { aceBusy = false; }
+  }
+  async function saveAce() {
+    aceBusy = true;
+    try { if (await exportAceProfile(themeName)) showToast(tr("Theme saved")); }
+    catch (err) { showToast(String(err)); }
+    finally { aceBusy = false; }
   }
   async function openTheme() {
     try { const n = await pickAndApplyTheme(); if (n) showToast(tr("Theme “{name}” applied", { name: n })); }
@@ -1114,7 +1260,9 @@
   }
 
   onMount(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") closeSettings(); };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isTrusted && !e.defaultPrevented && e.key === "Escape" && $settingsOpen) closeAll();
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
@@ -1145,6 +1293,20 @@
   }
 </script>
 
+{#snippet previewTime(time: string, read = false, overlay = false)}
+  <span class="pv-t" class:pv-on={overlay}>
+    {time}
+    {#if read}<span class="pv-receipt" aria-hidden="true">{@html icons.checkDouble}</span>{/if}
+  </span>
+{/snippet}
+
+{#snippet searchBar()}
+<label class="nav-search" class:open={phoneSearch || !!navQuery}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input placeholder={$t("Search settings")} bind:value={navQuery} bind:this={navSearchEl} />
+            {#if navQuery}<button onclick={() => (navQuery = "")} aria-label={$t("Clear")}>×</button>{/if}
+          </label>
+{/snippet}
 {#if $settingsOpen}
   <div
     class="backdrop"
@@ -1154,19 +1316,20 @@
     onclick={(e) => { if ((e.target as HTMLElement).classList.contains("backdrop")) closeAll(); }}
     onkeydown={(e) => { if (e.target === e.currentTarget && (e.key === "Escape" || e.key === "Enter")) closeAll(); }}
   >
-    <div class="sheet" data-own-back data-phone-full class:detail class:wide={section === "appearance"} class:sized={!!sheetSize} role="dialog" aria-modal="true" tabindex="-1"
+    <div class="sheet" class:previewing={pvFull} bind:this={settingsSheet} data-own-back data-phone-full class:detail class:wide={section === "appearance"} class:sized={!!sheetSize} role="dialog" aria-modal="true" tabindex="-1"
       style:width={sheetSize ? `min(${sheetSize.w}px, 98vw)` : undefined} style:height={sheetSize ? `min(${sheetSize.h}px, 96vh)` : undefined}>
       <!-- Drag the corner to resize (remembered); double-click — back to the default. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="sz-grip" onpointerdown={startSheetResize} ondblclick={() => setSheetSize(null)} title={$t("Drag to resize the window · double-click to reset")}></div>
       <div class="layout">
-        <nav class="nav">
+        <nav class="nav" inert={IS_MOBILE && detail}>
           <!-- Phones: Telegram's top bar — my QR on the left, search and ⋮ in
                a pill on the right; no title (the profile below is the title). -->
           <div class="list-head phone-only">
-            <button class="tg-round" onclick={() => meetOpen.set(true)} aria-label={$t("My QR code")}>
+            <button class="tg-round" aria-expanded={qrSheetOpen} disabled={!$info?.username} onclick={() => { navMenu = false; qrActions = false; qrSheetOpen = true; }} aria-label={$t("My QR code")}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><path d="M14 14h3v3M21 14v.01M14 21h.01M17.5 21H21v-3.5"/></svg>
             </button>
+            {#if IS_MOBILE && (phoneSearch || navQuery)}{@render searchBar()}{/if}
             <div class="tg-pill">
               <button onclick={() => { phoneSearch = !phoneSearch; if (phoneSearch) setTimeout(() => navSearchEl?.focus(), 30); else navQuery = ""; }} aria-label={$t("Search settings")} aria-pressed={phoneSearch}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
@@ -1187,21 +1350,26 @@
           <button class="me-card" onclick={() => closeThen(() => openProfile())} title={$t("Edit profile")}>
             {#if $profile.banner_url}<span class="me-banner" style:background-image={`url("${$profile.banner_url}")`} aria-hidden="true"></span>{/if}
             <span class="me-ava" style:background={`linear-gradient(135deg, ${$profile.banner_a}, ${$profile.banner_b})`}>
-              {#if $profile.avatar_url}<img src={$profile.avatar_url} alt="" />{:else}{($profile.display_name !== "You" ? $profile.display_name : $info?.username ?? "?").charAt(0).toUpperCase()}{/if}
+              {#if $ownAvatar}<img src={$ownAvatar} alt="" />{:else}{($profile.display_name !== "You" ? $profile.display_name : $info?.username ?? "?").charAt(0).toUpperCase()}{/if}
             </span>
-            <!-- Phones: a camera on the avatar, like Telegram (opens the profile to change it). -->
-            <span class="me-cam phone-only" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg></span>
             <span class="me-text">
               <span class="me-name">{$profile.display_name !== "You" ? $profile.display_name : ($info?.username ?? "")}</span>
-              <span class="me-sub">{$profile.phone && !$settings.hidePhone ? `${$profile.phone} • ` : ""}@{$info?.username ?? "—"}</span>
+              <span class="me-sub">{!IS_MOBILE && $profile.phone && !$settings.hidePhone ? `${$profile.phone} • ` : ""}@{$info?.username ?? "—"}</span>
               <span class="me-online" class:off={!$info?.connected}>{$info?.connected ? ($myOnline === "invisible" ? "invisible" : $myOnline === "dnd" ? "do not disturb" : $myOnline) : "offline"}</span>
             </span>
           </button>
-          <label class="nav-search" class:open={phoneSearch || !!navQuery}>
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-            <input placeholder={$t("Search settings")} bind:value={navQuery} bind:this={navSearchEl} />
-            {#if navQuery}<button onclick={() => (navQuery = "")} aria-label={$t("Clear")}>×</button>{/if}
-          </label>
+          {#if IS_MOBILE && !navQuery.trim()}
+            <div class="profile-details">
+              {#if $profile.phone && !$settings.hidePhone}
+                <button onclick={() => closeThen(() => openProfile())}><small>{$t("Phone number")}</small><span>{$profile.phone}</span></button>
+              {/if}
+              {#if $profile.birthday}
+                <button onclick={() => closeThen(() => openProfile())}><small>{$t("Birthday")}</small><span>{$profile.birthday}</span></button>
+              {/if}
+              <button onclick={() => closeThen(() => openProfile())}><small>{$t("Bio")}</small><span>{$profile.about || $t("Edit profile")}</span></button>
+            </div>
+          {/if}
+          {#if !IS_MOBILE}{@render searchBar()}{/if}
           {#snippet navItem(it: Item)}
             <button class="nav-item" class:active={section === it.id} onclick={() => { navQuery = ""; openItem(it); }}>
               <span class="tile" style:background={it.color}>{@html it.icon}</span>
@@ -1223,9 +1391,12 @@
               {#if !navHits.length && !deepHits.length}<div class="nav-none">{$t("Nothing found")}</div>{/if}
             </div>
           {:else}
-          {#each BASIC_GROUPS as g, gi (gi)}
-            <div class="nav-group">
-              {#each g.filter(shown) as it (it.id)}{@render navItem(it)}{/each}
+          {#each (IS_MOBILE ? SETTINGS_GROUPS : BASIC_GROUPS) as g (g.label)}
+            <div class="nav-section">
+              <h3 class="nav-caption">{$t(g.label)}</h3>
+              <div class="nav-group">
+                {#each g.items.filter(shown) as it (it.id)}{@render navItem(it)}{/each}
+              </div>
             </div>
           {/each}
           <div class="nav-group">
@@ -1244,8 +1415,8 @@
           {/if}
         </nav>
 
-        <div class="content">
-          <div class="head">
+        <div class="content" style:--settings-head={`${contentHeaderHeight}px`}>
+          <div class="head" bind:clientHeight={contentHeaderHeight}>
             <button class="back phone-only" onclick={backToList} aria-label={$t("Back")}>
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
             </button>
@@ -1263,12 +1434,12 @@
           ["noReadReceipts", "Don't send read receipts", "People won't see that you've read their messages"],
           ["noTyping", "Don't send “typing…”", "Nobody sees when you're writing"],
         ] as const) as [k, title, sub] (k)}
-          <button class="toggle-row" onclick={() => ghost.update((g) => ({ ...g, [k]: !g[k] }))}>
+          <button class="toggle-row" role="switch" aria-checked={$ghost[k]} onclick={() => ghost.update((g) => ({ ...g, [k]: !g[k] }))}>
             <div class="tr-text"><div class="tr-title">{$t(title)}</div><div class="tr-sub">{$t(sub)}</div></div>
             <span class="switch" class:on={$ghost[k]}></span>
           </button>
         {/each}
-        <button class="toggle-row" onclick={() => myOnline.set($myOnline === "invisible" ? "online" : "invisible")}>
+        <button class="toggle-row" role="switch" aria-checked={$myOnline === "invisible"} onclick={() => myOnline.set($myOnline === "invisible" ? "online" : "invisible")}>
           <div class="tr-text"><div class="tr-title">{$t("Don't send online status")}</div><div class="tr-sub">{$t("You look offline but can keep chatting")}</div></div>
           <span class="switch" class:on={$myOnline === "invisible"}></span>
         </button>
@@ -1278,7 +1449,7 @@
         {#each ([
           ["keepEdits", "Keep edit history", "Edited messages show “edited”; hover to see earlier versions"],
         ] as const) as [k, title, sub] (k)}
-          <button class="toggle-row" onclick={() => ghost.update((g) => ({ ...g, [k]: !g[k] }))}>
+          <button class="toggle-row" role="switch" aria-checked={$ghost[k]} onclick={() => ghost.update((g) => ({ ...g, [k]: !g[k] }))}>
             <div class="tr-text"><div class="tr-title">{$t(title)}</div><div class="tr-sub">{$t(sub)}</div></div>
             <span class="switch" class:on={$ghost[k]}></span>
           </button>
@@ -1398,11 +1569,42 @@
 
       {#if section === "stickers"}
       <section class="group">
+        <div class="label">{$t("Emoji pack")}</div>
+        <div class="pack-options" role="group" aria-label={$t("Emoji pack")}>
+          <button class="emoji-font-option" aria-pressed={$emojiStyle === "system"} onclick={() => void chooseEmojiStyle("system")}>
+            <span class="emoji-font-name">{$t("System default")}</span>
+            <span class="emoji-font-sample">{EMOJI_FONT_SAMPLE}</span><span class="emoji-font-radio" aria-hidden="true"></span>
+          </button>
+          {#each emojiFontPacks as pack (pack.id)}
+            <button class="emoji-font-option" data-emoji-font={pack.id} aria-pressed={$emojiStyle === pack.id} disabled={$emojiPreviewStatus[pack.id] !== "ready"} onclick={() => void chooseEmojiStyle(pack.id)}>
+              <span class="emoji-font-name">{pack.label}
+                {#if $emojiFontStatus.pending === pack.id}<small>{$t("Loading…")}</small>
+                {:else if $emojiFontStatus.error === pack.id}<small>{ruUI ? "Не удалось загрузить. Повторить" : "Could not load. Retry"}</small>
+                {:else if $emojiPreviewStatus[pack.id] === "unavailable"}<small>{ruUI ? "Не поддерживается на устройстве" : "Unavailable on this device"}</small>{/if}
+              </span>
+              {#if $emojiPreviewStatus[pack.id] === "ready"}<span class="emoji-font-sample" style:font-family={'"' + pack.preview + '"'}>{EMOJI_FONT_SAMPLE}</span>
+              {:else if $emojiPreviewStatus[pack.id] !== "unavailable"}<small>{$t("Loading…")}</small>{/if}
+              <span class="emoji-font-radio" aria-hidden="true"></span>
+            </button>
+          {/each}
+          {#each visibleEmojiPackPreviews({name: REACTION_PACK,title:"El Taller",items:$reactionPack.items}, $emojiPacks) as pack (pack.name)}
+            <button aria-pressed={$emojiStyle === "pack:"+pack.name} onclick={() => void chooseEmojiStyle("pack:"+pack.name)}>
+              {pack.title}
+              <span>{#each pack.items.slice(0,3) as item}
+                <AnimatedMedia src={item.url} mime={item.mime} alt={item.emoji} play="auto" emoji />
+              {/each}</span>
+            </button>
+          {/each}
+        </div>
+        <div class="foot-note">{ruUI ? "Сначала загружаются шесть образцов, полный набор — только при выборе. Google может совпадать с системным. SwiftKey использует системные эмодзи; Apple и Microsoft не встроены. Для отсутствующих символов используется система." : "Six samples load first; the full font loads only when selected. Google may match your system. SwiftKey uses system emoji; Apple and Microsoft are not bundled. Missing symbols use system emoji."}</div>
+        <div class="foot-note"><a href="https://github.com/googlefonts/noto-emoji" target="_blank" rel="noopener">Noto Emoji · OFL 1.1</a> · <a href="https://github.com/mozilla/twemoji-colr" target="_blank" rel="noopener">Twemoji / Mozilla · CC BY 4.0</a></div>
+      </section>
+      <section class="group">
         <div class="label">{$t("Reactions")}</div>
         <div class="rp-row">
           {#each [...new Set(quickReactions($reactionPack.items))] as r (r)}
-            {@const ru = reactionUrl(r, $reactionPack.items)}
-            <span class="rp-cell">{#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="auto" />{:else}{r}{/if}</span>
+            {@const ru = reactionUrl(r, $reactionPack.items, $emojiStyle)}
+            <span class="rp-cell" style:font-family={emojiFonts[$emojiStyle] ?? undefined}>{#if ru}<AnimatedMedia src={ru.url} mime={ru.mime} alt={parseReaction(r).emoji} play="auto" />{:else}{r}{/if}</span>
           {/each}
         </div>
         {#if $reactionPack.source === "bundled"}
@@ -1514,23 +1716,44 @@
 
       {#if section === "appearance"}
       <div class="ap-split">
-      <div class="ap-controls" use:accordion>
-      <section class="group">
+      <nav class="ap-tabs" inert={pvFull} bind:this={appearanceNav} aria-label={$t("Appearance sections")}>
+        {#each appearanceTabs as [id, label] (id)}
+          <button type="button" aria-pressed={appearanceTab === id} disabled={!!aceDraft && id !== "ace"} onclick={() => chooseAppearanceTab(id)}>{$t(label)}</button>
+        {/each}
+      </nav>
+      <div class="ap-controls" inert={pvFull} use:accordion>
+      {#if appearanceTab === "themes"}
+      <section class="group" id="ap-themes">
         <div class="label">{$t("Themes")}</div>
-        <div class="themes">
-          <button class="theme-card" class:active={!$settings.themePreset} onclick={() => pickTheme("")}>
-            <span class="tc-prev" style="--s:#0C0F17;--l:#0A0D15;--b:#141825;--a:#00E5C7;--f:#E5EAF2">
+        <div class="theme-pages" bind:this={themeStrip} onscroll={(e) => {
+            const el = e.currentTarget;
+            if (el.clientWidth) themePage = Math.min(pagesOfThemes.length - 1, Math.round(Math.abs(el.scrollLeft)/el.clientWidth));
+          }}>
+          {#each pagesOfThemes as group}
+            <div class="themes">
+              {#each group as th}
+              {#if !th}
+          <button class="theme-card" class:active={!activeTheme($settings)} aria-pressed={!activeTheme($settings)} data-theme-id="builtin" onclick={() => pickTheme("")} title={$t("Built-in palette")}>
+            <span class="tc-prev" style={shownMode($settings)==="light"?"--s:#F7F8FB;--l:#F2F3F8;--b:#FFFFFF;--a:#00B59E;--f:#15181F":"--s:#0C0F17;--l:#0A0D15;--b:#141825;--a:#00E5C7;--f:#E5EAF2"}>
               <i class="tc-l"></i><i class="tc-in"></i><i class="tc-out"></i>
             </span>
-            <span class="tc-name">Aquamarine</span>
+            <span class="tc-name">{$t("Built-in palette")}</span>
           </button>
-          {#each THEMES as th (th.id)}
-            <button class="theme-card" class:active={themeOn(th.id, $settings)} onclick={() => pickTheme(th.id)} title={th.name}>
+          {:else}
+            <button class="theme-card" class:active={themeOn(th.id, $settings)} aria-pressed={themeOn(th.id,$settings)} data-theme-id={th.id} onclick={() => pickTheme(th.id)} title={th.name}>
               <span class="tc-prev" style={`--s:${th.colors["--bg-shell"]};--l:${th.colors["--bg-list"]};--b:${th.colors["--bg-bubble-in"]};--a:${th.colors["--accent"]};--f:${th.colors["--fg"]}`}>
                 <i class="tc-l"></i><i class="tc-in"></i><i class="tc-out"></i>
               </span>
               <span class="tc-name">{th.name}</span>
             </button>
+              {/if}
+              {/each}
+            </div>
+          {/each}
+        </div>
+        <div class="theme-dots">
+          {#each pagesOfThemes as _, i}
+            <button aria-label={($t("Themes") + " " + (i+1))} aria-pressed={i===themePage} onclick={() => themeStrip?.children[i]?.scrollIntoView({block:"nearest", inline:"start", behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant":"smooth"})}></button>
           {/each}
         </div>
         <div class="row">
@@ -1541,13 +1764,14 @@
         <!-- Telegram: the accent right under the themes, as a row of circles. -->
         <div class="acc-row" role="radiogroup" aria-label={$t("Accent colour")}>
           {#each PALETTES as p (p.id)}
-            <button class="acc-dot" class:on={$settings.palette === p.id} role="radio" aria-checked={$settings.palette === p.id} title={p.name} aria-label={p.name}
+            <button class="acc-dot" class:on={selectedPalette($settings,p.id)} role="radio" aria-checked={selectedPalette($settings,p.id)} title={p.name} aria-label={p.name}
               style={`--pa:${p.accent}; --pb:${p.accent2};`} onclick={() => setPalette(p.id)}></button>
           {/each}
         </div>
         <div class="foot-note">{$t("A theme sets every colour; the accent, theme editor and transparency still work on top. Share the whole look in Theme editor → Share.")}</div>
       </section>
-      <section class="group">
+      {:else if appearanceTab === "interface"}
+      <section class="group" id="ap-interface">
         <div class="label">{$t("Appearance")}</div>
         <div class="row">
           <span class="row-label">{$t("Shape")}</span>
@@ -1566,7 +1790,7 @@
           <div class="row">
             <span class="row-label">{$t("Transparency")}</span>
             <div class="range">
-              <input type="range" min="5" max="65" step="5" value={Math.round((1 - ($settings.menuAlpha ?? MENU_ALPHA)) * 100)}
+              <input type="range" aria-label={$t("Menu transparency")} min="5" max="65" step="5" value={Math.round((1 - ($settings.menuAlpha ?? MENU_ALPHA)) * 100)}
                 oninput={(e) => settings.update((x) => ({ ...x, menuAlpha: 1 - +(e.target as HTMLInputElement).value / 100 }))} />
               <span class="range-val">{Math.round((1 - ($settings.menuAlpha ?? MENU_ALPHA)) * 100)}%</span>
             </div>
@@ -1612,6 +1836,51 @@
         </div>
       </section>
       <section class="group">
+        <div class="label">{$t("Avatar corners")}</div>
+        {#each [["avatarRadius", "People", "ava-p"], ["avatarRadiusGroup", "Groups and servers", "ava-g"], ["avatarRadiusChannel", "Channels", "ava-c"]] as [k, l, cls] (k)}
+          {@const v = (($settings as unknown as Record<string, number | undefined>)[k] ?? (k === "avatarRadius" ? undefined : $settings.avatarRadius)) ?? 50}
+          <div class="ava-row">
+            <span class="ava-demo {cls}" style:border-radius="{v}%">{l === "People" ? ($info?.username ?? "A").slice(0, 2).toUpperCase() : l === "Channels" ? "📢" : "👥"}</span>
+            <div class="ava-ctl">
+              <div class="ava-head"><b>{$t(l)}</b><span class="pill-tag">{v >= 50 ? $t("Circle") : v <= 0 ? $t("Square") : `${v}%`}</span></div>
+              <div class="range"><input type="range" min="0" max="50" step="1" value={v}
+                oninput={(e) => settings.update((x) => {
+                  // Groups and channels used to follow "People" until moved
+                  // themselves: each slider is on its own — the ones never
+                  // touched keep what they show now.
+                  const base = x.avatarRadius ?? 50;
+                  return { ...x, avatarRadius: base, avatarRadiusGroup: x.avatarRadiusGroup ?? base, avatarRadiusChannel: x.avatarRadiusChannel ?? base, [k]: parseInt((e.target as HTMLInputElement).value) };
+                })} /></div>
+            </div>
+          </div>
+        {/each}
+      </section>
+      {#if IS_MOBILE}
+      <section class="group">
+        <div class="label">{$t("Glass panels")}</div>
+        <button class="toggle-row" onclick={() => settings.update((x) => ({ ...x, glass: !(x.glass ?? true) }))}>
+          <div class="tr-text"><div class="tr-title">{$t("See-through floating panels")}</div><div class="tr-sub">{$t("The chat header, the message field and the tab bar float over the chat, like in the new Telegram")}</div></div>
+          <span class="switch" class:on={$settings.glass ?? true}></span>
+        </button>
+        <div class="row">
+          <span class="row-label">{$t("Panel shape")}</span>
+          <SegFit label={$t("Panel shape")} value={$settings.panelShape ?? "round"} onpick={(v) => settings.update((x) => ({ ...x, panelShape: v }))}
+            options={[{ id: "round" as const, label: $t("Rounded") }, { id: "square" as const, label: $t("Square") }]} />
+        </div>
+        {#if $settings.glass ?? true}
+          {@const ga = $settings.glassAlpha ?? 55}
+          <div class="ava-row">
+            <div class="ava-ctl">
+              <div class="ava-head"><b>{$t("Transparency")}</b><span class="pill-tag">{ga === 0 ? $t("Outline only") : `${100 - ga}%`}</span></div>
+              <div class="range"><input type="range" aria-label={$t("Floating panel transparency")} min="0" max="100" step="5" value={100 - ga}
+                oninput={(e) => settings.update((x) => ({ ...x, glassAlpha: 100 - parseInt((e.target as HTMLInputElement).value) }))} /></div>
+            </div>
+          </div>
+        {/if}
+      </section>
+      {/if}
+      {:else if appearanceTab === "chat-list"}
+      <section class="group" id="ap-chat-list">
         <div class="label">{$t("Chat list")}</div>
         <div class="row">
           <span class="row-label">{$t("Title")}</span>
@@ -1651,30 +1920,7 @@
           <span class="switch" class:on={!!$settings.snow}></span>
         </button>
       </section>
-      <section class="group">
-        <div class="label">{$t("Bubbles & media size")}</div>
-        <div class="row">
-          <span class="row-label">{$t("Stickers")}</span>
-          <div class="range">
-            <input type="range" min="80" max="256" step="8" value={$settings.stickerSize} oninput={(e) => setNum("stickerSize", +(e.target as HTMLInputElement).value)} />
-            <span class="range-val">{$settings.stickerSize}px</span>
-          </div>
-        </div>
-        <div class="row">
-          <span class="row-label">{$t("Photos & GIFs")}</span>
-          <div class="range">
-            <input type="range" min="220" max="560" step="10" value={$settings.mediaMaxWidth} oninput={(e) => setNum("mediaMaxWidth", +(e.target as HTMLInputElement).value)} />
-            <span class="range-val">{$settings.mediaMaxWidth}px</span>
-          </div>
-        </div>
-        <div class="row">
-          <span class="row-label">{$t("Bubble corners")}</span>
-          <div class="range">
-            <input type="range" min="2" max="24" step="1" value={$settings.bubbleRadius} oninput={(e) => setNum("bubbleRadius", +(e.target as HTMLInputElement).value)} />
-            <span class="range-val">{$settings.bubbleRadius}px</span>
-          </div>
-        </div>
-      </section>
+      {:else if appearanceTab === "wallpaper"}
       <div class="ap-div" id="ap-wallpaper"><span>{$t("Chat wallpaper")}</span></div>
       <section class="group">
         <div class="label">{$t("Message colours")}</div>
@@ -1731,6 +1977,31 @@
         {/if}
         <div class="foot-note">{$t("Pictures are kept in the app's data folder; switch between them any time.")}</div>
       </section>
+      {:else if appearanceTab === "colours"}
+      <section class="group" id="ap-colours">
+        <div class="label">{$t("Bubbles & media size")}</div>
+        <div class="row">
+          <span class="row-label">{$t("Stickers")}</span>
+          <div class="range">
+            <input type="range" min="80" max="256" step="8" value={$settings.stickerSize} oninput={(e) => setNum("stickerSize", +(e.target as HTMLInputElement).value)} />
+            <span class="range-val">{$settings.stickerSize}px</span>
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-label">{$t("Photos & GIFs")}</span>
+          <div class="range">
+            <input type="range" min="220" max="560" step="10" value={$settings.mediaMaxWidth} oninput={(e) => setNum("mediaMaxWidth", +(e.target as HTMLInputElement).value)} />
+            <span class="range-val">{$settings.mediaMaxWidth}px</span>
+          </div>
+        </div>
+        <div class="row">
+          <span class="row-label">{$t("Bubble corners")}</span>
+          <div class="range">
+            <input type="range" min="2" max="24" step="1" value={$settings.bubbleRadius} oninput={(e) => setNum("bubbleRadius", +(e.target as HTMLInputElement).value)} />
+            <span class="range-val">{$settings.bubbleRadius}px</span>
+          </div>
+        </div>
+      </section>
       <div class="ap-div" id="ap-accent"><span>{$t("Colours & icon")}</span></div>
       <section class="group">
         <div class="label">{$t("Accent colour")}</div>
@@ -1755,17 +2026,38 @@
       <section class="group">
         <div class="label">{$t("App icon")}</div>
         <div class="icons-row">
-          <button class="app-ic" class:active={iconMode === "default"} onclick={() => setAppIcon({ mode: "default" })} title="Aquamarine">
+          <button class="app-ic" class:active={iconMode === "default"} disabled={iconBusy} onclick={() => applySelectedIcon({ mode: "default" })} title="Aquamarine">
             <img src={DEFAULT_ICON} alt="" /><span>Aquamarine</span>
           </button>
-          <button class="app-ic" class:active={iconMode === "custom"} onclick={pickCustomIcon} title={$t("Your own picture")}>
+          {#each waveIcons as preset, i}
+            <button class="app-ic" class:active={iconMode === preset} disabled={iconBusy} onclick={() => applySelectedIcon({ mode: "preset", preset })}>
+              <img src={"/" + preset + ".webp"} alt="" /><span>{["Pearl","Tide","Crystal","Bubbles"][i]}</span>
+            </button>
+          {/each}
+          <button class="app-ic" class:active={iconMode === "custom"} disabled={iconBusy} onclick={pickCustomIcon} title={$t("Your own picture")}>
             {#if $settings.appIcon?.custom}<img src={$settings.appIcon.custom} alt="" />{:else}<span class="plus">＋</span>{/if}<span>{$t("Custom…")}</span>
           </button>
         </div>
-        <div class="foot-note">{$t("Shown in the title bar, the sidebar and the taskbar. On Wayland the taskbar uses the installed icon.")}</div>
+        <div class="foot-note">{$t("Built-in icons can change the launcher. On Android, a custom picture is a separate home-screen shortcut.")}</div>
       </section>
-      <div class="ap-div" id="ap-theme"><span>{$t("Theme editor")}</span></div>
+      <div class="ap-div" id="ap-dock"><span>{$t("Attachment bar colours")}</span></div>
       <section class="group">
+        <div class="label">{$t("Attachment bar colours")}</div>
+        <div class="te-colors">
+          {#each ATTACH_ITEMS as { id, label } (id)}
+            {@const key = attachColorKey(id)}
+            <div class="te-color">
+              <ColorInput value={colorValue(key, "#00E5C7", "#008575")} oninput={(v) => setColor(key, v)} size={28} title={$t(label)} />
+              <span class="te-name">{$t(label)}</span>
+              {#if $settings.customColors?.[key]}
+                <button class="mini-btn" onclick={() => resetColor(key)} aria-label={`${$t("Reset")} · ${$t(label)}`}>{$t("Reset")}</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </section>
+      {:else if appearanceTab === "theme"}
+      <section class="group" id="ap-theme">
         <div class="label">{$t("Theme editor")}</div>
         <div class="te-intro">{$t("Override any colour. Changes apply live and are saved to this device.")}</div>
 
@@ -1796,13 +2088,14 @@
         </div>
 
         <div class="te-group-title">{$t("Transparency")}</div>
-        {#each ([["bubbles", "Message bubbles"], ["panels", "Chat list & rail"], ["inputs", "Fields & cards"]] as const) as [k, lbl] (k)}
+        {#each ([["bubbles", "Message bubbles"], ["panels", "Chat list & rail"], ["inputs", "Fields & cards"], ["buttons", "Button fills"]] as const) as [k, lbl] (k)}
+          {@const opacity = k==="buttons" ? ($settings.alphas?.buttons ?? $settings.alphas?.inputs ?? 1) : ($settings.alphas?.[k] ?? 1)}
           <div class="row">
             <span class="row-label">{$t(lbl)}</span>
             <div class="range">
               <!-- Shown as transparency (0 % = solid, 100 % = see-through); stored as opacity. -->
-              <input type="range" min="0" max="100" step="2" value={Math.round((1 - ($settings.alphas?.[k] ?? 1)) * 100)} oninput={(e) => setAlpha(k, 1 - +(e.target as HTMLInputElement).value / 100)} />
-              <span class="range-val">{Math.round((1 - ($settings.alphas?.[k] ?? 1)) * 100)}%</span>
+              <input type="range" min="0" max="100" step="2" aria-label={$t(lbl)} value={Math.round((1-opacity)*100)} oninput={(e) => setAlpha(k, 1 - +(e.target as HTMLInputElement).value / 100)} />
+              <span class="range-val">{Math.round((1-opacity)*100)}%</span>
             </div>
           </div>
         {/each}
@@ -1820,9 +2113,26 @@
         </div>
         <button class="mini-btn" style="margin-top:10px" onclick={openTheme}>{$t("Open a theme file…")}</button>
       </section>
+      {:else}
+      <section class="group">
+        <div class="label">{$t("Share themes")}</div>
+        <div class="share-row">
+          <input class="txt" bind:value={themeName} placeholder={$t("Theme name")} />
+          <button class="mini-btn primary" disabled={aceBusy || !!aceDraft} onclick={saveAce}>{$t("Export theme profile")}</button>
+          <button class="mini-btn" disabled={aceBusy} onclick={openAce}>{$t("Open theme profile")}</button>
+        </div>
+        {#if aceDraft}
+          <div class="foot-note">{aceDraft.name}</div>
+          <div class="share-row">
+            <button class="mini-btn primary" disabled={aceBusy} onclick={applyAce}>{$t("Apply theme")}</button>
+            <button class="mini-btn" disabled={aceBusy} onclick={cancelAce}>{$t("Cancel")}</button>
+          </div>
+        {/if}
+      </section>
+      {/if}
       </div>
       <aside class="ap-preview" aria-label={$t("Preview")}>
-        <div class="pv-card" class:full={pvFull} use:portal={pvFull} role={pvFull ? "dialog" : undefined} aria-modal={pvFull ? "true" : undefined} aria-label={pvFull ? $t("Preview") : undefined}>
+        <div class="pv-card" bind:this={previewScreen} class:full={pvFull} role={pvFull ? "region" : undefined} aria-label={$t("Preview")}>
           <div class="pv-head">
             {#if pvFull}<button class="pv-x" data-x data-keep-x onclick={() => (pvFull = false)} aria-label={$t("Close")}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg></button>{/if}
             <span class="pv-ava">A</span>
@@ -1838,77 +2148,42 @@
             <div class="pv-msgs">
               <!-- Everything a chat can hold (seen whole in full screen; the small card shows the end). -->
               <span class="pv-date">{$t("Yesterday")}</span>
-              <div class="pv-media in"><div class="pv-photo"></div><span class="pv-t pv-on">21:03</span></div>
-              <div class="pv-b in">{$t("Look what I found 📸")}<span class="pv-t">21:03</span></div>
-              <div class="pv-media out"><div class="pv-photo pv-video"><span class="pv-play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span><span class="pv-dur">0:42</span></div><span class="pv-t pv-on">21:05 ✓✓</span></div>
+              <div class="pv-media in"><div class="pv-photo"></div>{@render previewTime("21:03", false, true)}</div>
+              <div class="pv-b in">{$t("Look what I found 📸")}{@render previewTime("21:03")}</div>
+              <div class="pv-media out"><div class="pv-photo pv-video"><span class="pv-play"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span><span class="pv-dur">0:42</span></div>{@render previewTime("21:05", true, true)}</div>
               <div class="pv-media in"><div class="pv-photo pv-gif"><span class="pv-dur">GIF</span></div></div>
               <div class="pv-emoji">😂🔥</div>
-              <div class="pv-b out pv-voice"><span class="pv-vplay"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span><span class="pv-wave">{#each [4,8,12,7,14,10,5,11,15,9,6,12,8,4,10,13,7,5] as h, i (i)}<i style:height="{h}px"></i>{/each}</span><span class="pv-t">0:12 · 21:06 ✓✓</span></div>
-              <div class="pv-b in">{$t("Haha, send it to the group")}<span class="pv-t">21:07</span><span class="pv-reacts"><span class="pv-react">❤️ 2</span><span class="pv-react mine">👍 1</span></span></div>
-              <div class="pv-b out pv-file"><span class="pv-fic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></span><span class="pv-fn"><b>trip-plan.pdf</b><small>1.2 MB</small></span><span class="pv-t">21:08 ✓✓</span></div>
-              <span class="pv-date">{$t("Today")}</span>
-              <div class="pv-b in first">{$t("Hi! How does the new theme look?")}<span class="pv-t">12:40</span></div>
-              <div class="pv-b in">{$t("The wallpaper shows through here 🌊")}<span class="pv-t">12:40</span></div>
-              <div class="pv-b out first"><span class="pv-reply"><b>{$t("Alice")}</b>{$t("How does the new theme look?")}</span>{$t("Looks great — every change shows up right here.")}<span class="pv-t">12:41 ✓✓</span></div>
-              <div class="pv-b out">{$t("Bold")} <b>{$t("text")}</b>, <a href="#top" onclick={(e) => e.preventDefault()}>{$t("a link")}</a> {$t("and")} <code>code</code><span class="pv-t">12:41 ✓✓</span></div>
+              <div class="pv-b out pv-voice"><span class="pv-vplay"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></span><span class="pv-wave">{#each [4,8,12,7,14,10,5,11,15,9,6,12,8,4,10,13,7,5] as h, i (i)}<i style:height="{h}px"></i>{/each}</span>{@render previewTime("0:12 · 21:06", true)}</div>
+              <div class="pv-b in">{$t("Haha, send it to the group")}{@render previewTime("21:07")}<span class="pv-reacts"><span class="pv-react">❤️ 2</span><span class="pv-react mine">👍 1</span></span></div>
+              <div class="pv-b out pv-file"><span class="pv-fic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg></span><span class="pv-fn"><b>trip-plan.pdf</b><small>1.2 MB</small></span>{@render previewTime("21:08", true)}</div>
+              <span class="pv-date compact-sample">{$t("Today")}</span>
+              <div class="pv-b in first compact-sample">{$t("Hi! How does the new theme look?")}{@render previewTime("12:40")}</div>
+              <div class="pv-b in">{$t("The wallpaper shows through here 🌊")}{@render previewTime("12:40")}</div>
+              <div class="pv-b out first compact-sample"><span class="pv-reply"><b>{$t("Alice")}</b>{$t("How does the new theme look?")}</span>{$t("Looks great — every change shows up right here.")}{@render previewTime("12:41", true)}</div>
+              <div class="pv-b out">{$t("Bold")} <b>{$t("text")}</b>, <a href="#top" onclick={(e) => e.preventDefault()}>{$t("a link")}</a> {$t("and")} <code>code</code>{@render previewTime("12:41", true)}</div>
               <div class="pv-sticker">🐬</div>
             </div>
           </div>
           <div class="pv-foot">
             <span class="pv-field">{$t("Write a message…")}</span>
-            <span class="pv-send"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg></span>
+
           </div>
         </div>
         <div class="pv-note">{$t("Live preview — every change applies at once")}</div>
       </aside>
       </div>
-      <section class="group">
-        <div class="label">{$t("Avatar corners")}</div>
-        {#each [["avatarRadius", "People", "ava-p"], ["avatarRadiusGroup", "Groups and servers", "ava-g"], ["avatarRadiusChannel", "Channels", "ava-c"]] as [k, l, cls] (k)}
-          {@const v = (($settings as unknown as Record<string, number | undefined>)[k] ?? (k === "avatarRadius" ? undefined : $settings.avatarRadius)) ?? 50}
-          <div class="ava-row">
-            <span class="ava-demo {cls}" style:border-radius="{v}%">{l === "People" ? ($info?.username ?? "A").slice(0, 2).toUpperCase() : l === "Channels" ? "📢" : "👥"}</span>
-            <div class="ava-ctl">
-              <div class="ava-head"><b>{$t(l)}</b><span class="pill-tag">{v >= 50 ? $t("Circle") : v <= 0 ? $t("Square") : `${v}%`}</span></div>
-              <div class="range"><input type="range" min="0" max="50" step="1" value={v}
-                oninput={(e) => settings.update((x) => {
-                  // Groups and channels used to follow "People" until moved
-                  // themselves: each slider is on its own — the ones never
-                  // touched keep what they show now.
-                  const base = x.avatarRadius ?? 50;
-                  return { ...x, avatarRadius: base, avatarRadiusGroup: x.avatarRadiusGroup ?? base, avatarRadiusChannel: x.avatarRadiusChannel ?? base, [k]: parseInt((e.target as HTMLInputElement).value) };
-                })} /></div>
-            </div>
-          </div>
-        {/each}
-      </section>
-      {#if IS_MOBILE}
-      <section class="group">
-        <div class="label">{$t("Glass panels")}</div>
-        <button class="toggle-row" onclick={() => settings.update((x) => ({ ...x, glass: !(x.glass ?? true) }))}>
-          <div class="tr-text"><div class="tr-title">{$t("See-through floating panels")}</div><div class="tr-sub">{$t("The chat header, the message field and the tab bar float over the chat, like in the new Telegram")}</div></div>
-          <span class="switch" class:on={$settings.glass ?? true}></span>
-        </button>
-        <div class="row">
-          <span class="row-label">{$t("Panel shape")}</span>
-          <SegFit label={$t("Panel shape")} value={$settings.panelShape ?? "round"} onpick={(v) => settings.update((x) => ({ ...x, panelShape: v }))}
-            options={[{ id: "round" as const, label: $t("Rounded") }, { id: "square" as const, label: $t("Square") }]} />
-        </div>
-        {#if $settings.glass ?? true}
-          {@const ga = $settings.glassAlpha ?? 55}
-          <div class="ava-row">
-            <div class="ava-ctl">
-              <div class="ava-head"><b>{$t("Transparency")}</b><span class="pill-tag">{ga === 0 ? $t("Outline only") : `${100 - ga}%`}</span></div>
-              <div class="range"><input type="range" min="0" max="100" step="5" value={100 - ga}
-                oninput={(e) => settings.update((x) => ({ ...x, glassAlpha: 100 - parseInt((e.target as HTMLInputElement).value) }))} /></div>
-            </div>
-          </div>
-        {/if}
-      </section>
-      {/if}
       {/if}
 
       {#if section === "behaviour"}
+      <section class="group" id="drawer-settings">
+        <div class="label">{$t("Customize sidebar")}</div>
+        {#each DRAWER_ITEMS as [id, label] (id)}
+          <button type="button" class="toggle-row" role="switch" aria-checked={!$drawerHidden.includes(id)} onclick={() => toggleDrawerItem(id)}>
+            <span class="tr-title">{$t(label)}</span><span class="switch" class:on={!$drawerHidden.includes(id)}></span>
+          </button>
+        {/each}
+        <button class="mini-btn" onclick={() => drawerHidden.set([])}>{$t("Reset")}</button>
+      </section>
       <section class="group">
         <div class="label">{$t("Stories")}</div>
         <button class="toggle-row" onclick={() => void setStoriesOff(!$storiesOff)}>
@@ -1973,33 +2248,44 @@
           </button>
         {/if}
       </section>
+      {#if IS_MOBILE}
+      <section class="group">
+        <div class="label">{$t("Attachment layout")}</div>
+          <button class="toggle-row" role="switch" aria-checked={$attachFullscreen} onclick={() => attachFullscreen.update((v) => !v)}>
+            <div class="tr-text"><div class="tr-title">{$t("Open attachments full screen")}</div></div>
+            <span class="switch" class:on={$attachFullscreen}></span>
+          </button>
+          <button class="toggle-row" role="switch" aria-checked={$attachDock} onclick={() => attachDock.update((v) => !v)}>
+            <div class="tr-text"><div class="tr-title">{$t("Floating action bar")}</div><div class="tr-sub">{$t("Show the attachment shortcuts in a rounded bar")}</div></div>
+            <span class="switch" class:on={$attachDock}></span>
+          </button>
+      </section>
+      {/if}
       <section class="group">
         <div class="label">{$t("Attach menu")}</div>
-        <div class="foot-note" style="margin:0 0 8px">{$t("What the 📎 button shows right away and in what order. The rest waits under “More”; hidden ones aren't shown at all.")}</div>
+        <div class="foot-note am-hint">{$t(IS_MOBILE
+          ? "Arrange the attachment carousel. The shortcuts marked First appear before the other visible items."
+          : "What the 📎 button shows right away and in what order. The rest waits under “More”; hidden ones aren't shown at all.")}</div>
         {#each [...$attachFront.map((id) => ATTACH_ITEMS.find((x) => x.id === id)).filter((x) => !!x), ...ATTACH_ITEMS.filter((x) => !$attachFront.includes(x.id))] as it, i (it.id)}
           {@const front = $attachFront.includes(it.id)}
           {@const hid = $attachHidden.includes(it.id)}
           <div class="toggle-row am-row" class:off={hid}>
             <div class="tr-text"><div class="tr-title">{$t(it.label)}</div>
-              <div class="tr-sub">{hid ? $t("Hidden") : front ? $t("Right away") : $t("Under “More”")}</div></div>
+              <div class="tr-sub">{hid ? $t("Hidden") : front ? $t(IS_MOBILE ? "First" : "Right away") : $t(IS_MOBILE ? "In carousel" : "Under “More”")}</div></div>
             {#if front}
               <button class="am-btn" disabled={i === 0} onclick={() => moveAttach(it.id, -1)} aria-label={$t("Move up")}>↑</button>
               <button class="am-btn" disabled={i === $attachFront.length - 1} onclick={() => moveAttach(it.id, 1)} aria-label={$t("Move down")}>↓</button>
             {/if}
-            <button class="am-btn" onclick={() => toggleAttachHidden(it.id)} title={$t(hid ? "Show" : "Hide")} aria-label={$t(hid ? "Show" : "Hide")}>
+            <button class="am-btn" onclick={() => toggleAttachHidden(it.id)} title={$t(hid ? "Show" : "Hide")} aria-pressed={!hid} aria-label={`${$t(hid ? "Show" : "Hide")} · ${$t(it.label)}`}>
               {#if hid}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l18 18M10.6 10.6a2 2 0 0 0 2.8 2.8M9.9 5.1A9.8 9.8 0 0 1 12 5c5 0 9 4.5 10 7-.4 1-1.2 2.3-2.4 3.5M6.2 6.2C4.3 7.5 2.9 9.4 2 12c1 2.5 5 7 10 7 1.7 0 3.3-.5 4.6-1.3"/></svg>
               {:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 12c1-2.5 5-7 10-7s9 4.5 10 7c-1 2.5-5 7-10 7S3 14.5 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>{/if}
             </button>
-            <button class="switch-btn" onclick={() => toggleAttachFront(it.id)} aria-label={$t("Right away")}><span class="switch" class:on={front}></span></button>
+            <button class="switch-btn" onclick={() => toggleAttachFront(it.id)} disabled={hid} aria-pressed={front} aria-label={`${$t(IS_MOBILE ? "First" : "Right away")} · ${$t(it.label)}`}><span class="switch" class:on={front}></span></button>
           </div>
         {/each}
-        {#if IS_MOBILE}
-          <button class="toggle-row" onclick={() => attachDock.update((v) => !v)}>
-            <div class="tr-text"><div class="tr-title">{$t("Floating action bar")}</div><div class="tr-sub">{$t("On phones the actions float at the bottom; off — they sit in the sheet under the gallery")}</div></div>
-            <span class="switch" class:on={$attachDock}></span>
-          </button>
-        {/if}
-        <div class="label" style="margin-top:12px">{$t("Bots in the attach menu")}</div>
+      </section>
+      <section class="group">
+        <div class="label">{$t("Bots in the attach menu")}</div>
         {#each $attachBots as b (b.bot)}
           <div class="toggle-row am-row">
             <div class="tr-text"><div class="tr-title">{b.title}</div><div class="tr-sub">@{b.bot}</div></div>
@@ -2015,7 +2301,7 @@
         <div class="row">
           <span class="row-label">{$t("Save-to-favourites reaction")}</span>
           <SegFit label={$t("Save-to-favourites reaction")} value={$settings.favReaction ?? "⭐"} onpick={(e) => settings.update((x) => ({ ...x, favReaction: e }))}
-            options={["⭐", "🔖", "📌", "💾", ""].map((e) => ({ id: e, label: e || $t("Off"), img: e ? pixelEmoji(e) : null }))} />
+            options={["⭐", "🔖", "📌", "💾", ""].map((e) => ({ id: e, label: e || $t("Off"), img: null }))} />
         </div>
         <div class="foot-note" style="margin:0 0 8px">{$t("React with it and the message is copied to Saved Messages. Only you see this reaction.")}</div>
         <button class="toggle-row" onclick={() => setFlag("autoplayGifs")}>
@@ -2377,6 +2663,9 @@
             <SegFit label={$t("Up to")} value={ad.limitMb} onpick={(v) => setAutoDl("limitMb", v)}
               options={[1, 5, 25, 100, 500].map((v) => ({ id: v, label: `${v} ${$t("MB")}` }))} />
           </div>
+          <button class="toggle-row" onclick={resetAutoDl} disabled={ad.private && ad.groups && ad.channels && ad.limitMb === AUTODL_DEFAULT.limitMb}>
+            <div class="tr-text"><div class="tr-title">{$t("Reset auto-download settings")}</div><div class="tr-sub">{$t("Restore default media download preferences")}</div></div>
+          </button>
         {/if}
       </section>
       <section class="group">
@@ -2441,14 +2730,45 @@
         <div class="foot-note">{$t("When files take more, the ones unused the longest go first.")}</div>
       </section>
       {/if}
-      {#if stt?.supported}
+      {#if stt && (stt.supported || $speechServices.speech || $settings.sttModel)}
       <section class="group">
         <div class="label">{$t("Speech recognition")}</div>
         <div class="row">
-          <span class="row-label">{$t(stt.ready ? "Model on this device" : "Model not downloaded")}<small class="st-sub">{fmtBytes(stt.size)}</small></span>
-          {#if stt.ready}<button class="mini-btn danger" onclick={sttRemove}>{$t("Delete")}</button>{/if}
+          <span class="row-label">{$t("Speech recognition")}</span>
+          <Select class="sel" value={selectedSpeechModel($settings.sttModel)}
+            options={[{value:"tinyasr",label:"TinyASR · RU / EN / UK"},{value:"gigaam",label:"GigaAM v3 · RU"},
+              ...($speechServices.speech || $settings.sttModel === "server" ? [{value:"server",label:$t("Transcribe on server") + " ★"}] : [])]}
+            onchange={(v) => { settings.update(x => ({...x, sttModel: v as SpeechModel})); void sttLoad(); }} />
+        </div>
+        {#if selectedSpeechModel($settings.sttModel) === "server"}
+          <div class="foot-note">{$t($speechServices.speech ? "The selected content will be sent to your Aquamarine server for processing." : "Voice-to-text isn't available on this device yet.")}</div>
+        {:else if selectedSpeechModel($settings.sttModel) === "tinyasr"}
+          <div class="row"><span class="row-label st-model">TinyASR · 31.9 MiB + VAD / LID
+            <small class="st-sub">{$t(stt.ready ? "Local speech provider installed" : "Local speech provider not installed")}</small></span>
+            <button class="mini-btn" onclick={sttLoad}>{$t("Refresh")}</button></div>
+          {#if !stt.ready}<div class="foot-note">{$t("Install the separate TinyASR local speech provider signed by Aquamarine.")}</div>{/if}
+          <div class="row"><span class="row-label">{$t("Speech language")}</span>
+            <Select class="sel" value={$settings.sttLanguage ?? defaultSpeechLanguage()}
+              options={[{value:"auto",label:$t("Auto")},{value:"ru",label:"Русский"},{value:"en",label:"English"},{value:"uk",label:"Українська"}]}
+              onchange={(v)=>settings.update(x=>({...x,sttLanguage:v as "auto"|"ru"|"en"|"uk"}))} />
+          </div>
+          <div class="foot-note">{$t("TinyASR shows preliminary text during recognition, and then corrects it locally. No speech is sent to a server.")}</div>
+        {:else if stt.supported}
+        <div class="row">
+          <span class="row-label st-model">{"GigaAM v3 · RU"}
+            <small class="st-sub">{$t(stt.legacy ? "GigaAM is installed" : stt.ready ? "Model on this device" : "Model not downloaded")} · {(stt.size / 1_000_000).toFixed(1)} MB</small>
+          </span>
+          {#if !stt.ready}
+            <button class="mini-btn" onclick={sttInstall} disabled={sttBusy || $sttProgress !== null || stt.downloading}>
+              {$sttProgress === null ? $t("Download") : `${Math.round($sttProgress * 100)}%`}
+            </button>
+          {/if}
+          {#if stt.ready}<button class="mini-btn danger" onclick={sttRemove} disabled={sttBusy || $sttProgress !== null || stt.downloading}>{$t("Delete")}</button>{/if}
         </div>
         <div class="foot-note">{$t("Voice messages and circles turn into text right on this device — it's downloaded the first time you tap “to text”.")}</div>
+        {:else}
+          <div class="foot-note">{$t("Voice-to-text isn't available on this device yet.")}</div>
+        {/if}
       </section>
       {/if}
       <section class="group">
@@ -2460,7 +2780,7 @@
 
       {#if section === "advanced"}
       <section class="group">
-        <div class="label">{$t("Experimental")}</div>
+        <div class="label">{$t("Advanced")}</div>
         <div class="bots-note">{$t("Features that are still being tried out. They may change, break or disappear in the next versions.")}</div>
       </section>
       <section class="group">
@@ -2506,7 +2826,7 @@
                 <div class="toggle-row am-row" class:off={!pl.enabled}>
                   <div class="tr-text"><div class="tr-title">{pl.name} <span class="pill-tag">{pl.version}</span></div>
                     <div class="tr-sub">{pl.description || "—"}{pl.author ? ` · ${pl.author}` : ""}</div></div>
-                  <button class="mini-btn" onclick={() => { if (confirm(tr("Remove the plugin “{n}”?", { n: pl.name }))) removePlugin(pl.id); }}>{$t("Remove")}</button>
+                  <button class="mini-btn" onclick={async () => { if (await askConfirm({ title: tr("Remove the plugin “{n}”?", { n: pl.name }), danger: true, ok: tr("Remove") })) removePlugin(pl.id); }}>{$t("Remove")}</button>
                   <button class="switch-btn" onclick={() => togglePlugin(pl.id)} aria-label={$t("On")}><span class="switch" class:on={pl.enabled}></span></button>
                 </div>
               {/each}
@@ -2521,16 +2841,16 @@
               <input type="file" accept=".js,.mjs,.txt,text/javascript" hidden onchange={async (e) => {
                 const f = (e.currentTarget as HTMLInputElement).files?.[0];
                 if (!f) return;
-                try { const p = installPlugin(await f.text(), askConnect); showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); }
+                try { const p = await installPlugin(await f.text(), askConnect); showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); }
                 (e.currentTarget as HTMLInputElement).value = "";
               }} />
             </label>
             <button class="mini-btn" onclick={() => (pluginPaste = pluginPaste == null ? "" : null)}>{$t("Paste code")}</button>
-            <button class="mini-btn" onclick={() => { const p = installPlugin(EXAMPLE_PLUGIN); showToast(tr("Plugin “{n}” installed", { n: p.name })); }}>{$t("Example plugin")}</button>
+            <button class="mini-btn" onclick={async () => { const p = await installPlugin(EXAMPLE_PLUGIN); showToast(tr("Plugin “{n}” installed", { n: p.name })); }}>{$t("Example plugin")}</button>
           </div>
           {#if pluginPaste != null}
             <textarea class="pl-code" rows="8" spellcheck="false" placeholder={"// @name My plugin\naqua.command(\"hi\", \"Say hi\", () => \"Hi!\");"} bind:value={pluginPaste}></textarea>
-            <button class="mini-btn" disabled={!pluginPaste.trim()} onclick={() => { try { const p = installPlugin(pluginPaste ?? "", askConnect); pluginPaste = null; showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); } }}>{$t("Install")}</button>
+            <button class="mini-btn" disabled={!pluginPaste.trim()} onclick={async () => { try { const p = await installPlugin(pluginPaste ?? "", askConnect); pluginPaste = null; showToast(tr("Plugin “{n}” installed", { n: p.name })); } catch (err) { showToast(String(err)); } }}>{$t("Install")}</button>
           {/if}
         {/if}
       </section>
@@ -2615,6 +2935,10 @@
       </section>
       <section class="group" class:pw-dim={$powerActive}>
         <div class="label">{$t("Power saving options")}</div>
+        <button class="toggle-row" role="switch" aria-checked={pw.avatars} onclick={() => setPower("avatars", !pw.avatars)}>
+          <div class="tr-text"><div class="tr-title">{$t("Animated avatars")}</div><div class="tr-sub">{$t("Show the first frame when avatar animation is off.")}</div></div>
+          <span class="switch" class:on={pw.avatars}></span>
+        </button>
         {#each [["stickers", "Animated stickers"], ["emoji", "Animated emoji"], ["chat", "Effects in chats"], ["calls", "Animations in calls"]] as [k, l] (k)}
           <button class="toggle-row" onclick={() => setPower(k as "ui", !pw[k as "ui"])}>
             <div class="tr-text"><div class="tr-title">{$t(l)}</div></div>
@@ -2682,9 +3006,9 @@
           <span class="switch" class:on={!!$settings.tray}></span>
         </button>
         {#if $settings.tray}
-          <button class="toggle-row" onclick={() => settings.update((x) => ({ ...x, trayMono: !x.trayMono }))}>
+          <button class="toggle-row" onclick={() => settings.update((x) => ({ ...x, trayMono: x.trayMono === false }))}>
             <div class="tr-text"><div class="tr-title">{$t("Use monochrome icon")}</div></div>
-            <span class="switch" class:on={!!$settings.trayMono}></span>
+            <span class="switch" class:on={$settings.trayMono !== false}></span>
           </button>
         {/if}
         <button class="toggle-row" onclick={toggleAutostart}>
@@ -2997,11 +3321,11 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
       <div class="foot">
         <button class="done" onclick={closeAll}>{$t("Done")}</button>
       </div>
-      {#if IS_MOBILE}
-        <NavRail settingsActions={{ go: (tab) => closeThen(() => { closeChat(); activeTab.set(tab); }), home: backToList }} />
-      {/if}
     </div>
   </div>
+{/if}
+{#if $settingsOpen && qrSheetOpen && $info?.username}
+  <MyQrSheet username={$info.username} uid={$info.uid ?? ""} server={$info.server_url ?? ""} name={$profile.display_name} onClose={() => (qrSheetOpen = false)} />
 {/if}
 
 <style>
@@ -3071,6 +3395,8 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     overflow: hidden;
     animation: slide-up 0.22s ease-out;
   }
+  :global(html.phone.wk-lowfx) .backdrop { animation: aq-fade var(--motion-quick) var(--ease-out); }
+  :global(html.phone.wk-lowfx) .sheet { animation: aq-reveal var(--motion-screen) var(--ease-out); }
   .layout { flex: 1; display: grid; grid-template-columns: 290px 1fr; min-height: 0; }
   /* Telegram-mobile look: a profile card, then grouped rounded lists of
      rows with coloured icon tiles and chevrons. */
@@ -3140,21 +3466,20 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .tg-pill button svg { width: 21px; height: 21px; }
   .tg-pill button[aria-pressed="true"] { color: var(--accent); }
   :global(html.phone) .nav-search:not(.open) { display: none; }
-  :global(html.phone) .me-card { position: relative; flex-direction: column; align-items: center; text-align: center; gap: 6px; padding: 4px 12px 14px;
-    background: transparent; margin-top: -40px; overflow: visible; }
-  :global(html.phone) .me-card:hover, :global(html.phone) .me-card:active { background: transparent; }
-  .me-banner { position: absolute; inset: -60px -12px 30% -12px; z-index: 0; background-size: cover; background-position: center; opacity: .35; pointer-events: none;
-    -webkit-mask-image: linear-gradient(180deg, #000 30%, transparent); mask-image: linear-gradient(180deg, #000 30%, transparent); }
+  :global(html.phone) .me-card { position: relative; gap: 12px; padding: 14px 16px; overflow: hidden; text-align: left; }
+  .me-banner { position: absolute; inset: 0; background-size: cover; background-position: center; opacity: .2; pointer-events: none; }
   :global(html:not(.phone)) .me-banner { display: none; }
-  :global(html.phone) .me-card > :not(.me-banner) { position: relative; z-index: 1; }
-  :global(html.phone) .me-card .me-ava { width: 108px; height: 108px; font-size: 40px; box-shadow: 0 12px 34px -14px rgba(0,0,0,.8); }
-  .me-cam { position: absolute !important; top: 78px; left: calc(50% + 24px); width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; align-items: center; justify-content: center;
-    background: var(--accent); color: #06070c; border: 3px solid var(--bg-shell); }
-  .me-cam svg { width: 17px; height: 17px; }
-  :global(html.phone) .me-card .me-text { align-items: center; margin-top: 4px; }
-  :global(html.phone) .me-card .me-name { font-size: 26px; font-weight: 700; }
-  :global(html.phone) .me-card .me-sub { font-size: 14.5px; color: var(--fg-dim); }
-  :global(html.phone) .me-card .me-online { display: none; }
+  :global(html.phone) .me-card > :not(.me-banner) { position: relative; }
+  :global(html.phone) .me-card .me-ava { width: 60px; height: 60px; font-size: 24px; }
+  :global(html.phone) .me-card .me-name { font-size: 19px; font-weight: 700; }
+  .profile-details { background: var(--bg-surface); overflow: hidden; border-radius: calc(12px * var(--rk, 1)); }
+  .profile-details button { display: grid; gap: 3px; padding: 10px 16px; width: 100%; color: var(--fg); background: transparent; border: 0; text-align: left; font: inherit; }
+  .profile-details button + button { border-top: 1px solid var(--border); }
+  .profile-details small { color: var(--fg-muted); font-size: 12px; }
+  .profile-details span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  :global(html.phone) .nav-item { min-height: 50px; }
+  :global(html.phone) .nav-item + .nav-item { border-top: 1px solid var(--border); }
+  :global(html.phone) .nav-item .tile { color: var(--accent); background: var(--accent-soft) !important; }
   :global(html.phone) .nav-sub { display: block; }
   :global(html.phone) .nav-lbl { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
   .me-ava {
@@ -3169,6 +3494,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .me-online.off { color: var(--fg-dim); }
   .warn-note { color: #ffb454; }
   .pass-code { display: block; font-family: var(--font-mono, ui-monospace, monospace); font-size: 11.5px; word-break: break-all; user-select: all; margin-bottom: 6px; }
+  .nav-caption { margin: 4px 10px 6px; color: var(--fg-muted); font-size: 12px; font-weight: 650; }
   .nav-group { background: var(--bg-surface); border-radius: calc(14px * var(--rk, 1)); overflow: hidden; }
   .adv-toggle .nav-lbl { display: flex; flex-direction: column; gap: 1px; }
   .adv-sub { font-size: 11.5px; color: var(--fg-dim); font-weight: 400; }
@@ -3186,7 +3512,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     position: relative;
   }
   .nav-item { transition: background-color 140ms ease; }
-  .nav-item:hover { background: var(--bg-hover); }
+  .nav-item:hover, .nav-item:active { background: var(--bg-hover); }
   .nav-item.active { background: var(--accent-soft); }
   .nav-item.active .nav-lbl { color: var(--accent); font-weight: 700; }
   .tile {
@@ -3252,14 +3578,16 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
 
   /* ---- Phone: one screen at a time (list, or the open section) ---- */
   @media (max-width: 720px) {
-    .backdrop { padding: 0; background: var(--bg-shell); backdrop-filter: none; }
+    .backdrop { padding: 0; background: transparent; backdrop-filter: none; }
     .sheet {
       width: 100vw !important; height: 100% !important; border: none; border-radius: 0; box-shadow: none;
       padding: var(--sat, env(safe-area-inset-top, 0px)) var(--sar, env(safe-area-inset-right, 0px))
                var(--sab, env(safe-area-inset-bottom, 0px)) var(--sal, env(safe-area-inset-left, 0px));
       box-sizing: border-box;
     }
-    .layout { grid-template-columns: 1fr; }
+    .layout { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(0,1fr); position: relative; overflow: hidden; }
+    .layout > :is(.nav,.content) { grid-area: 1 / 1; min-width: 0; min-height: 0; }
+    .layout > .content { position: relative; z-index: 1; background: var(--bg-shell); }
     .nav { border-right: none; padding: 12px 12px 20px; }
     .nav-item { padding: 9px 12px; font-size: 14.5px; }
     .nav-item.active { background: transparent; }
@@ -3267,13 +3595,42 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     .tile { width: 28px; height: 28px; }
     .phone-only { display: flex; }
     .sheet:not(.detail) .content { display: none; }
-    .sheet.detail .nav { display: none; }
+    /* Keep the actual prior page laid out underneath. During Back the
+       content slides over its sibling instead of exposing an empty surface. */
+    .sheet.detail .nav { position: relative; z-index: 0; pointer-events: none; }
+    :global(html.phone.wk-lowfx) .sheet.detail .content {
+      animation: aq-reveal var(--motion-quick) var(--ease-out);
+    }
     .sheet .foot { display: none; }
     .head { padding: 10px 12px; gap: 6px; }
-    .head h2 { font-size: 17px; }
-    .head .close { display: none; }
-    .content { padding-bottom: 76px; }
-    .nav { padding-bottom: 76px; }
+    .head h2 { font-size: 16px; font-weight: 650; }
+    .content .head { min-height: 52px; box-sizing: border-box; background: var(--bg-surface); }
+    .content .head-title .tile, .content .head > .close { display: none; }
+    .content > :global(.group) {
+      margin: 0 0 7px;
+      padding: 0 16px 7px;
+      border-radius: 0;
+    }
+    .content > :global(.group > .label) {
+      min-height: 35px;
+      box-sizing: border-box;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 0 -16px;
+      padding: 7px 16px;
+      background: var(--bg-shell);
+      color: var(--fg-muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .content > :global(.group > .toggle-row) { min-height: 48px; border-radius: 0; }
+    .content > :global(.group > .toggle-row + .toggle-row) {
+      border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+    }
+    .content > :global(.group > .foot-note) { color: var(--fg-muted); }
+    .content { padding-bottom: max(16px, env(safe-area-inset-bottom, 0px)); }
+    .nav { padding-bottom: max(20px, env(safe-area-inset-bottom, 0px)); }
   }
   .close {
     width: 30px; height: 30px;
@@ -3288,9 +3645,14 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   @media (min-width: 721px) {
     .sheet.wide:not(.sized) { width: min(1220px, 97vw); height: min(800px, 93vh); }
   }
-  .ap-split { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 4px; align-items: start; padding-right: 16px; }
-  .ap-controls { min-width: 0; overflow-anchor: none; }
-  .ap-preview { position: sticky; top: 64px; margin-top: 12px; display: flex; flex-direction: column; gap: 8px; }
+  .ap-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 330px); grid-template-areas: "tabs preview" "controls preview";
+    grid-template-rows: auto 1fr; gap: 8px 16px; align-items: start; padding: 12px 16px 0; box-sizing: border-box; }
+  .ap-split .group { margin-inline: 0; min-width: 0; }
+  .ap-tabs { grid-area: tabs; min-width: 0; position: sticky; top: var(--settings-head, 0px); z-index: 1; display: flex; gap: 6px; overflow-x: auto; padding: 8px 4px; margin: 0 0 8px; background: var(--bg-shell); scrollbar-width: none; }
+  .ap-tabs button { flex: 0 0 auto; padding: 7px 11px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg-surface); color: var(--fg); font-size: 12px; text-decoration: none; }
+  .ap-tabs button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+  .ap-controls { grid-area: controls; min-width: 0; overflow-anchor: none; }
+  .ap-preview { grid-area: preview; min-width: 0; position: sticky; top: var(--settings-head, 0px); display: flex; flex-direction: column; gap: 8px; }
   .mesh-ways { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 0; }
   .mesh-way { display: inline-flex; align-items: center; gap: 7px; padding: 6px 11px; border-radius: 999px; font-size: 12.5px; color: var(--fg-muted); background: var(--bg-input); border: 1px solid var(--border); }
   .mesh-way.on { color: var(--fg); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
@@ -3361,20 +3723,29 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .pv-b.out.first { border-top-right-radius: 4px; margin-top: 6px; }
   .pv-b a { color: var(--accent); }
   .pv-b code { font-family: var(--font-mono, monospace); font-size: 0.9em; background: var(--bg-hover); padding: 0 4px; border-radius: calc(4px * var(--rk, 1)); }
-  .pv-t { float: right; margin: 5px 0 0 10px; font-size: 10px; color: var(--fg-dim); }
+  .pv-t {
+    display: inline-flex; align-items: center; gap: 2px; flex: none; float: right;
+    margin: 4px 0 0 8px; color: var(--fg-dim); font-size: 10px;
+    line-height: 15px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .pv-receipt { display: flex; align-items: center; color: var(--accent); }
+  .pv-receipt :global(svg) { display: block; width: 21px; height: 15px; }
+  .pv-t.pv-on .pv-receipt { color: inherit; }
   .pv-b.out .pv-t { color: var(--accent); opacity: 0.85; }
   .pv-reply { display: block; border-left: 3px solid var(--accent); padding: 2px 8px; margin-bottom: 4px; border-radius: calc(4px * var(--rk, 1)); background: var(--accent-soft); font-size: 0.9em; color: var(--fg-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pv-reply b { display: block; color: var(--accent); font-size: 0.92em; }
   .pv-sticker { align-self: flex-start; font-size: calc(var(--sticker-size, 128px) * 0.42); line-height: 1; margin-top: 4px; }
   .pv-foot { display: flex; align-items: center; gap: 8px; padding: 9px 10px; border-top: 1px solid var(--border); background: var(--bg-list); }
-  .pv-field { flex: 1; font-size: 12px; color: var(--fg-dim); background: var(--bg-input); border: 1px solid var(--border); border-radius: calc(10px * var(--rk, 1)); padding: 7px 10px; }
-  .pv-send { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: #06070C; background: linear-gradient(135deg, var(--accent), var(--accent-2)); flex-shrink: 0; }
-  .pv-send svg { width: 14px; height: 14px; }
+  .pv-field { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--fg-dim); background: var(--bg-input); border: 1px solid var(--border); border-radius: calc(10px * var(--rk, 1)); padding: 7px 10px; }
   .pv-note { text-align: center; font-size: 11.5px; color: var(--fg-dim); }
   @media (max-width: 1080px) {
-    .ap-split { grid-template-columns: 1fr; padding-right: 0; }
-    .ap-preview { order: -1; top: 56px; z-index: 1; margin: 10px 16px 0; padding-bottom: 6px; background: var(--bg-shell); }
-    .pv-card { height: min(380px, 52dvh); }
+    .ap-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto 1fr; grid-template-areas: "preview" "tabs" "controls"; }
+    .ap-preview { position: static; margin: 0; }
+    .pv-card { height: min(240px, 38dvh); }
+    .pv-card:not(.full) .pv-msgs > :not(.compact-sample) { display: none; }
+    .pv-card:not(.full) .pv-reply { display: none; }
+    .pv-card:not(.full) .pv-msgs { justify-content: center; padding-block: 6px; }
+    .pv-card:not(.full) .pv-b.out.first { margin-top: 0; }
     .pv-note { display: none; }
   }
   .ap-controls :global(.acc.open > :nth-child(2)) { animation: sec-in 160ms var(--ease-out); }
@@ -3409,6 +3780,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
 
   .row { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; }
   .row:last-child { margin-bottom: 0; }
+  .row-label.st-model { flex: 1; min-width: 0; }
   .row-label { flex: 0 0 90px; color: var(--fg-muted); font-size: 13px; }
 
   .range { display: flex; align-items: center; gap: 10px; flex: 1; }
@@ -3460,10 +3832,28 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     text-align: center;
   }
 
-  .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
-  /* Phone (Telegram): themes in one swipeable row of small cards. */
-  :global(html.phone) .themes { display: flex; overflow-x: auto; scrollbar-width: none; scroll-snap-type: x proximity; margin: 0 -4px; padding: 2px 4px 4px; }
-  :global(html.phone) .theme-card { flex: 0 0 92px; scroll-snap-align: start; }
+  .theme-pages { display:flex; overflow-x:auto; scroll-snap-type:x mandatory; overscroll-behavior-x:contain; scrollbar-width:none; }
+  .themes { display:grid; flex:0 0 100%; grid-template-columns:repeat(3,minmax(0,1fr)); grid-template-rows:repeat(2,1fr); gap:8px; scroll-snap-align:start; scroll-snap-stop:always; }
+  .themes .theme-card { min-width:0; width:100%; }
+  .themes .tc-name { max-width:100%; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
+  .theme-dots { display:flex; justify-content:center; }
+  .theme-dots button { display:grid; place-items:center; width:28px; height:32px; border:0; background:transparent; }
+  .theme-dots button::after { content:""; width:7px; height:7px; border-radius:50%; background:var(--fg-dim); }
+  .theme-dots button[aria-pressed=true]::after { background:var(--accent); transform:scale(1.3); }
+  .pack-options { display:grid; gap:6px; }
+  .pack-options button { display:flex; justify-content:space-between; align-items:center; min-height:46px; border-radius:14px; padding:8px 12px; color:var(--fg); background:var(--bg-surface); border:1px solid var(--border); }
+  .pack-options button[aria-pressed=true] { border-color:var(--accent); background:var(--accent-soft); }
+  .pack-options span { display:flex; gap:6px; font-size:20px; }
+  .pack-options .emoji-font-option { gap:8px; text-align:left; min-height:58px; }
+  .pack-options .emoji-font-name { display:flex; flex-direction:column; font-size:14px; flex:1; min-width:0; gap:3px; }
+  .emoji-font-name small { color:var(--fg-muted); font-size:11px; font-weight:400; }
+  .pack-options .emoji-font-sample { font-size:18px; white-space:nowrap; flex-shrink:0; display:block; }
+  .pack-options .emoji-font-radio { width:18px; height:18px; border:2px solid var(--fg-dim); border-radius:50%; flex:0 0 18px; box-sizing:border-box; display:grid; place-items:center; }
+  .emoji-font-option[aria-pressed="true"] .emoji-font-radio { border-color:var(--accent); }
+  .emoji-font-option[aria-pressed="true"] .emoji-font-radio:after { content:""; width:8px; height:8px; border-radius:50%; background:var(--accent); }
+  .emoji-font-option:disabled { opacity:.6; cursor:default; }
+  @media (max-width:390px) { .pack-options .emoji-font-sample {font-size:15px; word-spacing:-1px;} }
+  .pack-options :global(.am) { width:24px; height:24px; flex:0 0 24px; }
   :global(html.phone) .tc-prev { height: 70px; }
   .acc-row { display: flex; flex-wrap: wrap; gap: 10px; padding: 12px 2px 4px; }
   .acc-dot { width: 32px; height: 32px; border-radius: 50%; border: none; padding: 0; cursor: pointer; background: linear-gradient(135deg, var(--pa), var(--pb));
@@ -3564,6 +3954,11 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   /* Attach menu / nav bar rows: name, then small controls on the right. */
   .am-row { cursor: default; gap: 6px; }
   .am-row .tr-text { flex: 1; }
+  .am-hint { margin: 5px 0 9px; }
+  @media (max-width: 720px) {
+    .am-row .am-btn { width: 36px; height: 38px; }
+    .am-row .switch-btn { min-height: 42px; align-items: center; }
+  }
   .am-row.off .tr-title { color: var(--fg-dim); }
   .am-btn { width: 30px; height: 30px; flex-shrink: 0; display: grid; place-items: center; border-radius: calc(8px * var(--rk, 1));
     border: 1px solid var(--border); background: var(--bg-input); color: var(--fg-muted); cursor: pointer; font: 700 14px var(--font-ui); }
@@ -3728,11 +4123,16 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     text-transform: uppercase; letter-spacing: 0.06em;
     margin: 14px 0 8px;
   }
-  .te-colors { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .te-colors { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 480px) {
+    .te-colors { grid-template-columns: minmax(0, 1fr); }
+    .ap-split .row { flex-wrap: wrap; gap: 8px; }
+    .ap-split .row-label { flex-basis: auto; }
+  }
   .te-color {
     position: relative;
     display: flex; align-items: center; gap: 9px;
-    padding: 7px 10px;
+    min-width: 0; padding: 7px 10px;
     background: var(--bg-input); border: 1px solid var(--border);
     border-radius: calc(9px * var(--rk, 1)); cursor: pointer;
   }
@@ -3763,7 +4163,7 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
     width: 22px; height: 22px; border-radius: calc(6px * var(--rk, 1));
     border: 1px solid var(--border-strong); flex-shrink: 0;
   }
-  .te-name { font-size: 12.5px; color: var(--fg); font-weight: 600; }
+  .te-name { min-width: 0; overflow-wrap: anywhere; font-size: 12.5px; color: var(--fg); font-weight: 600; }
 
   .te-font { margin-top: 2px; }
   .te-font-cur {
@@ -3877,4 +4277,17 @@ POST /v1/bot/send   {"{"} "to": "alice", "text": "hi" {"}"}
   .q-bar { height: 6px; border-radius: calc(3px * var(--rk, 1)); background: color-mix(in srgb, var(--fg) 12%, transparent); overflow: hidden; }
   .q-bar span { display: block; height: 100%; border-radius: calc(3px * var(--rk, 1)); background: var(--accent); }
   .q-bar span.over { background: var(--danger); }
+  .nm.qr-actions { left:8px; right:auto; transform-origin:top left; }
+  .nm { transform-origin:top right; }
+  .nm-veil { border:0; background:transparent; }
+  .tg-round[aria-expanded=true], .tg-pill button[aria-expanded=true] { color:var(--accent); }
+  :global(html.phone) .nm:not(.qr-actions) { top:4px; min-width:120px; }
+  :global(html.phone) .nav-search.open { position:static; min-width:0; flex:1; height:44px; margin:0 8px; align-self:center; pointer-events:auto; }
+  .sheet.previewing { width:100%; height:100%; max-width:none; max-height:none; border-radius:0; }
+  @media (min-width:721px) { .sheet.previewing :is(.ap-controls,.list-head,.nav-search,.me-card) { display:none; } }
+  .sheet.previewing .ap-preview { position:static; }
+  @media (prefers-reduced-motion:no-preference) {
+    .nm, .nav-search.open, .pv-card.full { animation:aq-enter 160ms ease-out; }
+    @keyframes aq-enter { from { opacity:0; transform:translateY(-4px) scale(.97); } }
+  }
 </style>

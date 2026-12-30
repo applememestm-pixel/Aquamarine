@@ -10,6 +10,8 @@
 //! On start the server imports `AQUA_DEFAULT_PACKS` (default: the
 //! `eltaller47` reaction pack) in the background, if a token is set.
 
+pub mod owned;
+
 use std::path::{Path, PathBuf};
 
 use axum::{
@@ -97,6 +99,41 @@ impl Scan {
     }
 }
 
+/// Publish a complete manifest without exposing a truncated JSON file to
+/// concurrent unlocked readers. The caller holds the per-pack lock for
+/// existing packs.
+fn save_live_manifest(dir: &Path, manifest: &Manifest) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(manifest).map_err(std::io::Error::other)?;
+    let tmp = dir.join(format!(".manifest-{}.part", uuid::Uuid::new_v4()));
+    let mut out = std::fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let written = out.write_all(&bytes).and_then(|_| out.sync_all());
+    drop(out);
+    let result = written.and_then(|_| std::fs::rename(&tmp, dir.join("manifest.json")));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Commit detector metadata only if the scanned content is still current.
+/// Caller holds the existing per-pack lock; never recreate a removed pack.
+fn commit_scan(dir: &Path, original: &Manifest, result: Scan) -> std::io::Result<bool> {
+    let Some(mut now) = std::fs::read(dir.join("manifest.json")).ok()
+        .and_then(|b| serde_json::from_slice::<Manifest>(&b).ok()) else { return Ok(false) };
+    if now.name != original.name || now.rev != original.rev || result.rev != now.rev
+        || now.updated != original.updated
+        || now.files.len() != original.files.len()
+        || now.files.iter().zip(&original.files)
+            .any(|(a, b)| a.file != b.file || a.id != b.id || a.mime != b.mime)
+    {
+        return Ok(false);
+    }
+    now.scan = Some(result);
+    save_live_manifest(dir, &now)?;
+    Ok(true)
+}
+
 /// At most this many stickers of a pack are looked at (evenly spread):
 /// enough to tell, and a 120-sticker pack costs ~2 s of one core, not 8.
 const SCAN_SAMPLE: usize = 32;
@@ -137,9 +174,14 @@ pub async fn scan(name: &str) {
     let lock = pack_lock(&m.name.to_ascii_lowercase());
     let _g = lock.lock().await;
     // Changed while we looked: the next pass looks again.
-    let Some(mut now) = load_manifest(&m.name).filter(|x| x.rev == m.rev) else { return };
-    now.scan = Some(Scan { rev: m.rev, checked, explicit, suggestive, v: SCAN_V });
-    let _ = std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&now).unwrap_or_default());
+    match commit_scan(&dir, &m, Scan { rev: m.rev, checked, explicit, suggestive, v: SCAN_V }) {
+        Ok(true) => {},
+        Ok(false) => return,
+        Err(err) => {
+            tracing::warn!(pack = %m.name, %err, "could not save sticker pack scan");
+            return;
+        }
+    }
     tracing::info!(pack = %m.name, checked, explicit, suggestive, ms = started.elapsed().as_millis() as u64, "sticker pack scanned");
 }
 
@@ -738,6 +780,79 @@ pub fn prompt_for_token_if_missing() {
 
 #[cfg(test)]
 mod tests {
+    fn scan_test_manifest() -> super::Manifest {
+        super::Manifest {
+            name: "u_test".into(), title: "Test".into(), kind: "regular".into(),
+            files: (0..200).map(|i| super::PackFile {
+                file: format!("{i}.png"), emoji: "🙂".into(),
+                mime: "image/png".into(), id: format!("item-{i}"),
+            }).collect(),
+            updated: 1, rev: 1, local: true, adult: false, teen: false, scan: None,
+        }
+    }
+
+    #[test]
+    fn scan_manifest_publication_is_atomic_under_concurrent_reads() {
+        use std::sync::{Barrier, atomic::{AtomicBool, Ordering}};
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let old = scan_test_manifest();
+        super::save_live_manifest(dir, &old).unwrap();
+        let ready = Barrier::new(2);
+        let done = AtomicBool::new(false);
+        let reads = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                ready.wait();
+                let mut reads = 0;
+                loop {
+                    let bytes = std::fs::read(dir.join("manifest.json")).unwrap();
+                    let now: super::Manifest = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(now.name, old.name);
+                    assert_eq!(now.rev, old.rev);
+                    assert_eq!(now.files.len(), old.files.len());
+                    reads += 1;
+                    if done.load(Ordering::Acquire) { return reads; }
+                }
+            });
+            ready.wait();
+            for i in 0..128 {
+                assert!(super::commit_scan(dir, &old, super::Scan {
+                    rev: old.rev, checked: i, v: super::SCAN_V, ..Default::default()
+                }).unwrap());
+            }
+            done.store(true, Ordering::Release);
+            reader.join().unwrap()
+        });
+        assert!(reads > 1);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn stale_scan_cannot_overwrite_new_revision_or_recreate_deleted_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("pack");
+        std::fs::create_dir(&dir).unwrap();
+        let old = scan_test_manifest();
+        let result = super::Scan { rev: old.rev, checked: 1, ..Default::default() };
+        let mut newer = old.clone();
+        newer.rev += 1;
+        newer.files.pop();
+        super::save_live_manifest(&dir, &newer).unwrap();
+        let before = std::fs::read(dir.join("manifest.json")).unwrap();
+        assert!(!super::commit_scan(&dir, &old, result).unwrap());
+        assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), before);
+        // Even if a legacy writer reused a revision, changed contents reject
+        // the scan result.
+        newer.rev = old.rev;
+        super::save_live_manifest(&dir, &newer).unwrap();
+        let before = std::fs::read(dir.join("manifest.json")).unwrap();
+        assert!(!super::commit_scan(&dir, &old, result).unwrap());
+        assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!super::commit_scan(&dir, &old, result).unwrap());
+        assert!(!dir.exists());
+    }
+
     use super::*;
     #[test]
     fn names() {
@@ -819,8 +934,14 @@ pub async fn admin_upload(State(state): State<AppState>, headers: axum::http::He
     if b.files.is_empty() {
         return Err(bad("no files"));
     }
-    let mut m = match b.to.as_deref().map(short_name).filter(|n| !n.is_empty()) {
-        Some(n) => load_manifest(&n).filter(|m| m.local).ok_or_else(|| bad("no such uploaded pack"))?,
+    let append_name = b.to.as_deref().map(short_name).filter(|n| !n.is_empty());
+    let append_lock = append_name.as_ref().map(|n| pack_lock(&n.to_ascii_lowercase()));
+    let _append_guard = match append_lock.as_ref() {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
+    let mut m = match append_name {
+        Some(n) => { if owned::is_owned(&n) { return Err(bad("personal pack: use owner revision API")); } load_manifest(&n).filter(|m| m.local).ok_or_else(|| bad("no such uploaded pack"))? },
         None => {
             let title = b.title.trim();
             if title.is_empty() {
@@ -866,8 +987,7 @@ pub async fn admin_upload(State(state): State<AppState>, headers: axum::http::He
     }
     m.rev += 1;
     m.updated = now_secs();
-    let json = serde_json::to_vec_pretty(&m).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    std::fs::write(dir.join("manifest.json"), json).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    save_live_manifest(&dir, &m).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     spawn_scan(&m.name);
     Ok(Json(m))
 }
@@ -945,7 +1065,7 @@ pub async fn admin_remove_file(
     let dir = pack_dir(&m.name);
     let _ = std::fs::remove_file(dir.join(&f.file));
     m.rev += 1;
-    std::fs::write(dir.join("manifest.json"), serde_json::to_vec(&m).unwrap_or_default())
+    save_live_manifest(&dir, &m)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     spawn_scan(&m.name);
     Ok(Json(served(m, &r)))
@@ -955,6 +1075,8 @@ pub async fn admin_remove_file(
 pub async fn admin_delete(State(state): State<AppState>, headers: axum::http::HeaderMap, UrlPath(name): UrlPath<String>) -> Result<StatusCode, StatusCode> {
     admin_authed(&state, &headers)?;
     let name = short_name(&name);
+    let lock = pack_lock(&name.to_ascii_lowercase());
+    let _guard = lock.lock().await;
     if name.is_empty() || load_manifest(&name).is_none() {
         return Err(StatusCode::NOT_FOUND);
     }

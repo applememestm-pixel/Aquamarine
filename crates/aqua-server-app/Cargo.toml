@@ -1,6 +1,6 @@
 [package]
 name        = "aqua-server-app"
-version     = "1.21.0-30"
+version     = "2.0.0"
 edition     = "2021"
 license     = "MIT OR Apache-2.0"
 description = "Aquamarine Server — the relay as its own app (Windows, macOS, Linux, Android)."
@@ -49,3 +49,8 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+# RUSTSEC-2024-0429: exact upstream GLib 0.18.5 source with the upstream
+# VariantStrIter mutability fix; GTK3 cannot use glib 0.20 yet.
+[patch.crates-io]
+glib = { path = "../../vendor/glib-0.18.5" }

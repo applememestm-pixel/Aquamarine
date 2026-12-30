@@ -2,9 +2,9 @@
   import { writable } from "svelte/store";
   import type { DirProfile } from "../types";
   /** null = closed; a string = the search prefilled; a profile = straight to "write to them". */
-  const req = writable<{ q: string; who: DirProfile | null } | null>(null);
-  export function openNewChat(prefill: string | DirProfile = "") {
-    req.set(typeof prefill === "string" ? { q: prefill, who: null } : { q: "", who: prefill });
+  const req = writable<{ q: string; who: DirProfile | null; owner: string } | null>(null);
+  export function openNewChat(prefill: string | DirProfile = "", owner = "") {
+    req.set(typeof prefill === "string" ? { q: prefill, who: null, owner } : { q: "", who: prefill, owner });
   }
 </script>
 
@@ -20,14 +20,21 @@
   import { api } from "../tauri";
   import { chats, info, selectChat, startChat, activeTab } from "../stores";
   import { avatars, refreshPeer } from "../people";
-  import { saveContact } from "../contacts";
+  import { contacts, saveContact, removeContact } from "../contacts";
+  import { requestIds } from "../privacy";
+  import { localContactMatches } from "../contactSearch";
+  import { copyContactInvitation } from "../inviteContact";
+  import { showToast } from "./Toast.svelte";
   import { onBack } from "../back";
   import { openNewGroup } from "./NewGroupWizard.svelte";
   import { scanQr } from "./QrScanner.svelte";
   import { parseQr } from "../qr";
+  import { looksLikeProfileLink } from "../profileLink";
+  import { lookupLinkedProfile, profileAccountKey } from "../profileOpen";
   import { meetOpen, acceptMeet } from "./MeetSheet.svelte";
 
   let q = $state("");
+  let linkedOwner = $state("");
   let who = $state<DirProfile | null>(null);
   let first = $state("");
   let results = $state<DirProfile[]>([]);
@@ -42,45 +49,72 @@
   $effect(() => {
     const r = $req;
     if (!r) return;
-    q = r.q; who = r.who; err = ""; results = []; searched = "";
+    q = r.q; who = r.who; linkedOwner = r.owner || (r.who ? profileAccountKey() : ""); err = ""; results = []; searched = "";
     first = tr("Hi! 👋");
     void tick().then(() => (who ? msgEl : inputEl)?.focus());
   });
   $effect(() => { if (open) return onBack(back); });
+  $effect(() => { void $info; if (linkedOwner && profileAccountKey() !== linkedOwner) close(); });
 
   function close() { req.set(null); }
-  function back() { if (who && !$req?.who) { who = null; err = ""; void tick().then(() => inputEl?.focus()); } else close(); }
+  function back() { if (who && !$req?.who) { who = null; linkedOwner = ""; err = ""; void tick().then(() => inputEl?.focus()); } else close(); }
 
-  const clean = (s: string) => s.trim().replace(/^aqua:/i, "").replace(/\?.*$/, "").replace(/^@+/, "").toLowerCase();
+  const isProfileInput = (s: string) => looksLikeProfileLink(s) || /^aqua:@/i.test(s.trim());
+  const clean = (s: string) => isProfileInput(s) ? "" : s.trim().replace(/^aqua:/i, "").replace(/\?.*$/, "").replace(/^@+/, "").toLowerCase();
   // People you already talk to (1:1, not groups / channels / service chats).
   const mine = $derived.by(() => {
     const s = clean(q);
-    return $chats.filter((c) => !c.id.startsWith("grp_") && !c.id.startsWith("__") && !c.channel && c.id !== "welcome")
-      .filter((c) => !s || c.id.includes(s) || c.name.toLowerCase().includes(s))
+    if (isProfileInput(q)) return [];
+    return $chats.filter((c) => !c.id.startsWith("grp_") && !c.id.startsWith("__") && !c.channel && c.id !== "welcome" && !$requestIds.has(c.id))
+      .filter((c) => !s || localContactMatches(c.id,$contacts[c.id]?.full_name??c.name,$contacts[c.id]?.phone??"",s,!!$contacts[c.id]))
       .slice(0, 30);
   });
 
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let searchEpoch=0;
   $effect(() => {
-    const s = clean(q);
+    const original=q, s=clean(original), epoch=++searchEpoch;
+    void $info;
+    const owner=profileAccountKey();
+    const current=()=>epoch===searchEpoch&&open&&!who&&q===original&&profileAccountKey()===owner;
     if (timer) clearTimeout(timer);
-    if (!open || who || s.length < 2) { results = []; searched = ""; return; }
-    timer = setTimeout(async () => {
-      if (!get(info)?.connected) { err = tr("Not connected to a server"); return; }
-      searching = true; err = "";
-      try {
-        let r = await api.searchDirectory(s);
-        // An exact @name the search didn't list (search shows only some).
-        if (/^[a-z0-9_]{3,32}$/.test(s) && !r.some((p) => p.username === s)) {
-          const exact = await api.fetchDirectoryProfile(s).catch(() => null);
-          if (exact) r = [exact, ...r];
+    searching=false;
+    if (!open || who) { results=[]; searched=""; return; }
+    if (isProfileInput(original)) {
+      results=[]; searched="";
+      timer=setTimeout(async()=>{
+        if(!current())return;
+        const target=parseQr(original);
+        if(!target||target.kind!=="user"){err=tr("Invalid Aquamarine profile link");return;}
+        searching=true;err="";
+        const result=await lookupLinkedProfile(target);
+        if(!current())return;
+        searching=false;
+        if(result.profile&&profileAccountKey()===result.owner){
+          linkedOwner=result.owner;who=result.profile;void tick().then(()=>msgEl?.focus());
+        }else err=result.error;
+      },260);
+      return ()=>{if(timer)clearTimeout(timer);};
+    }
+    if(s.length<2){results=[];searched="";return;}
+    timer=setTimeout(async()=>{
+      if(!current())return;
+      if(!get(info)?.connected){err=tr("Not connected to a server");return;}
+      searching=true;err="";
+      try{
+        let r=await api.searchDirectory(s);
+        if(!current())return;
+        if(/^[a-z0-9_]{3,32}$/.test(s)&&!r.some(p=>p.username===s)){
+          const exact=await api.fetchDirectoryProfile(s).catch(()=>null);
+          if(!current())return;
+          if(exact)r=[exact,...r];
         }
-        const have = new Set(mine.map((c) => c.id));
-        results = r.filter((p) => p.username !== get(info)?.username && !have.has(p.username)).slice(0, 30);
-        for (const p of results.slice(0, 12)) void refreshPeer(p.username);
-      } catch (e) { results = []; err = String(e); }
-      finally { searching = false; searched = s; }
-    }, 260);
+        const have=new Set(mine.map(c=>c.id));
+        results=r.filter(p=>p.username!==get(info)?.username&&!have.has(p.username)).slice(0,30);
+      }catch(e){if(current()){results=[];err=String(e);}}
+      finally{if(current()){searching=false;searched=s;}}
+    },260);
+    return ()=>{if(timer)clearTimeout(timer);};
   });
 
   async function openChat(id: string) {
@@ -97,24 +131,24 @@
     if (/^(aqua:meet\?|AQUA:M2:)/i.test(text)) { try { close(); await acceptMeet(text); } catch (e) { err = String(e); } return; }
     const r = parseQr(text);
     if (!r || r.kind !== "user") { err = tr("That QR code isn't an Aquamarine profile"); return; }
-    const p = await api.fetchDirectoryProfile(r.username).catch(() => null);
-    if (!p) { err = tr("No user @{u} on this server", { u: r.username }); q = "@" + r.username; return; }
-    pick(p);
+    const result = await lookupLinkedProfile(r);
+    if (!result.profile) { err = result.error; return; }
+    if (profileAccountKey() !== result.owner) return; linkedOwner = result.owner; who = result.profile; err = ""; void tick().then(() => msgEl?.focus());
   }
 
   function pick(p: DirProfile) {
     // Already a chat: just open it.
     if ($chats.some((c) => c.id === p.username)) { void openChat(p.username); return; }
-    who = p; err = "";
+    linkedOwner=profileAccountKey(); who = p; err = "";
     void tick().then(() => { msgEl?.focus(); msgEl?.select(); });
   }
 
   async function send() {
     const p = who, text = first.trim();
     if (!p || !text || busy) return;
+    if(linkedOwner&&profileAccountKey()!==linkedOwner){close();return;}
     busy = true; err = "";
     try {
-      if (p.display_name || p.phone) saveContact(p.username, { full_name: p.display_name || undefined, phone: p.phone || undefined });
       if (p.is_bot) {
         await api.startBotChat(p.username, text.startsWith("/") ? text : "/start");
         chats.set(await api.listChats());
@@ -170,6 +204,7 @@
         </button>
       </form>
       {#if err}<div class="nc-err">{err}</div>{/if}
+      {#if !p.is_bot}<button class="nc-row act" onclick={()=>{if(!linkedOwner||profileAccountKey()===linkedOwner){Object.hasOwn($contacts,p.username)?removeContact(p.username):saveContact(p.username,{full_name:p.display_name||undefined});}else close();}}><span class="nc-main"><b>{$t($contacts[p.username]?"Remove contact":"Add contact")}</b></span></button>{/if}
       <p class="nc-note">{$t(p.is_bot ? "The bot gets /start." : "The chat appears once the first message is sent — end-to-end encrypted.")}</p>
     {:else}
       <div class="nc-search">
@@ -179,6 +214,9 @@
       </div>
       <div class="nc-list">
         {#if !q.trim()}
+          <button class="nc-row act" onclick={async()=>{const current=get(info), me=current?.username;if(me)showToast(tr(await copyContactInvitation(me,current?.server_url??"",current?.uid??"")?"Invitation copied — send it to a friend":"Copy blocked"));}}>
+            <span class="nc-ava ic">＋</span><span class="nc-main"><b>{$t("Invite friends")}</b></span>
+          </button>
           <button class="nc-row act" onclick={() => { close(); openNewGroup("group"); }}>
             <span class="nc-ava ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg></span>
             <span class="nc-main"><b>{$t("New group")}</b></span>
@@ -266,6 +304,7 @@
   .nc-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: nc-rot .7s linear infinite; }
   @keyframes nc-rot { to { transform: rotate(360deg); } }
   @media (max-width: 720px) {
+    .nc-veil { background: transparent; }
     .nc { left: 0; top: 0; transform: none; width: 100vw; height: 100%; border-radius: 0; border: none; padding-top: var(--sat, env(safe-area-inset-top, 0px)); animation: nc-up .26s cubic-bezier(.22,1,.36,1); }
     @keyframes nc-up { from { transform: translateY(24px); opacity: 0; } }
   }

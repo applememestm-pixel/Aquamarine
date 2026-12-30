@@ -1,8 +1,8 @@
 <script module lang="ts">
   import { writable } from "svelte/store";
   /** Create an event or a checklist in a chat. `day` preselects a date. */
-  export const plannerComposer = writable<{ kind: "event" | "tasks"; chat: string; day?: number } | null>(null);
-  export function openPlanner(kind: "event" | "tasks", chat: string, day?: number) { plannerComposer.set({ kind, chat, day }); }
+  export const plannerComposer = writable<{ kind: "event" | "tasks"; chat: string; day?: number; daily?: boolean } | null>(null);
+  export function openPlanner(kind: "event" | "tasks", chat: string, day?: number, daily=false) { plannerComposer.set({ kind, chat, day, daily }); }
 </script>
 
 <script lang="ts">
@@ -13,7 +13,15 @@
   import { showToast } from "./Toast.svelte";
   import { newId, remember, REMIND_PRESETS, remindLabel, type EventMsg, type TasksMsg } from "../planner";
   import MonthGrid from "./MonthGrid.svelte";
+  import { dateKey, dateRange, validDays, monthMark } from "../daily";
+  import { rememberDaily } from "../planner";
   import { get } from "svelte/store";
+
+  let { embedded, onclose }: {
+    embedded?: { kind: "event" | "tasks"; chat: string; day?: number; daily?: boolean };
+    onclose?: () => void;
+  } = $props();
+  const composer = $derived(embedded ?? $plannerComposer);
 
   // Event
   let title = $state("");
@@ -31,16 +39,32 @@
   let seq = $state(false);
   let open = $state(true);
   let busy = $state(false);
+  let daily = $state(false);
+  let dailyMode = $state<"range"|"pick">("range");
+  let dailyEnd = $state(new Date());
+  let dailyPicking = $state<"start"|"end">("start");
+  let pickedDays = $state<string[]>([]);
+  let dailyDays = $derived(dailyMode==="range" ? dateRange(dateKey(date),dateKey(dailyEnd)) : validDays(pickedDays));
+  let marks = $derived(new Set((dailyDays ?? pickedDays).map(monthMark)));
+  function pickDaily(d:Date){
+    if(dailyMode==="range"){if(dailyPicking==="start"){date=d;dailyPicking="end";}else dailyEnd=d;}
+    else {const k=dateKey(d);pickedDays=pickedDays.includes(k)?pickedDays.filter(x=>x!==k):[...pickedDays,k];date=d;}
+  }
+  function setDailyMode(mode:"range"|"pick"){
+    const previous=dailyDays;dailyMode=mode;if(mode==="pick")pickedDays=[...(previous??[dateKey(date)])];
+    else {const start=new Date(date);dailyEnd=new Date(start.getFullYear(),start.getMonth(),start.getDate()+2);dailyPicking="start";}
+  }
 
   $effect(() => {
-    const p = $plannerComposer;
+    const p = composer;
     if (!p) return;
     title = ""; place = ""; note = ""; items = ["", ""]; mode = "all"; n = 2; seq = false; open = true; remind = [60, 5]; dur = 60;
-    const base = p.day ? new Date(p.day) : new Date(Date.now() + 86400_000);
-    date = base; hh = p.day ? 19 : 19; mm = 0;
+    const day = p.day;
+    const seed = day != null ? new Date(day) : new Date(Date.now() + 86400_000); date = seed; hh = 19; mm = 0;
+    daily=!!p.daily;dailyMode="range";dailyPicking="start";dailyEnd=new Date(seed.getFullYear(),seed.getMonth(),seed.getDate()+2);pickedDays=[dateKey(seed)];
   });
 
-  function close() { plannerComposer.set(null); }
+  function close() { if (embedded) onclose?.(); else plannerComposer.set(null); }
 
   async function sendText(chat: string, text: string) {
     if (chat.startsWith("grp_")) await api.groupSend(chat, text);
@@ -50,7 +74,7 @@
   }
 
   async function submit() {
-    const p = $plannerComposer;
+    const p = composer;
     if (!p || busy) return;
     if (!title.trim()) { showToast(tr("Give it a title")); return; }
     busy = true;
@@ -60,6 +84,11 @@
         const ev: EventMsg = { id: newId(), title: title.trim().slice(0, 120), at, dur: dur || undefined, place: place.trim() || undefined, note: note.trim() || undefined, remind };
         await sendText(p.chat, "[event:v1]" + JSON.stringify(ev));
         remember(p.chat, ev);
+      } else if(daily) {
+        if(!dailyDays?.length){showToast(tr("Choose 1–30 days within a 30-day period."));return;}
+        const plan={id:newId(),title:title.trim().slice(0,120),days:dailyDays};
+        await sendText(p.chat,"[daily:v1]"+JSON.stringify(plan));
+        rememberDaily(p.chat,plan);
       } else {
         const list = items.map((x) => x.trim()).filter(Boolean);
         if (!list.length) { showToast(tr("Add at least one task")); busy = false; return; }
@@ -74,7 +103,9 @@
   const pad = (x: number) => String(x).padStart(2, "0");
 </script>
 
-{#if $plannerComposer}
+{#if embedded}
+  <div class="pc-inline">{@render fields()}</div>
+{:else if $plannerComposer}
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
   <div class="pc-veil" onclick={(e) => { if (e.target === e.currentTarget) close(); }}>
     <div class="pc" role="dialog" aria-modal="true" aria-label={$t($plannerComposer.kind === "event" ? "New event" : "New checklist")}>
@@ -82,9 +113,15 @@
         <b>{$plannerComposer.kind === "event" ? "📅 " + $t("New event") : "☑️ " + $t("New checklist")}</b>
         <button data-x class="pc-x" onclick={close} aria-label={$t("Close")}>✕</button>
       </header>
+      {@render fields()}
+    </div>
+  </div>
+{/if}
+
+{#snippet fields()}
       <div class="pc-body">
-        <input class="pc-title" placeholder={$plannerComposer.kind === "event" ? $t("What's happening?") : $t("Checklist title")} bind:value={title} maxlength="120" />
-        {#if $plannerComposer.kind === "event"}
+        <input class="pc-title" placeholder={composer?.kind === "event" ? $t("What's happening?") : $t("Checklist title")} bind:value={title} maxlength="120" />
+        {#if composer?.kind === "event"}
           <div class="pc-cols">
             <MonthGrid bind:selected={date} />
             <div class="pc-side">
@@ -108,6 +145,25 @@
           <textarea rows="2" placeholder={$t("Details (optional)")} bind:value={note} maxlength="1000"></textarea>
           <div class="pc-note">{$t("Everyone in the chat gets reminders at these times (each person can change theirs) — a pop-up with its own sound.")}</div>
         {:else}
+          <div class="pc-seg pc-task-kind">
+            <button class:on={!daily} aria-pressed={!daily} onclick={()=>daily=false}>{$t("Checklist")}</button>
+            <button class:on={daily} aria-pressed={daily} onclick={()=>daily=true}>{$t("Daily tasks")}</button>
+          </div>
+          {#if daily}
+            <div class="pc-seg pc-daily-mode">
+              <button class:on={dailyMode==="range"} onclick={()=>setDailyMode("range")}>{$t("Every day in period")}</button>
+              <button class:on={dailyMode==="pick"} onclick={()=>setDailyMode("pick")}>{$t("Choose separate days")}</button>
+            </div>
+            {#if dailyMode==="range"}
+              <div class="pc-seg pc-daily-picks">
+                <button class:on={dailyPicking==="start"} onclick={()=>dailyPicking="start"}>{ $t("Period start")}<br/>{date.toLocaleDateString()}</button>
+                <button class:on={dailyPicking==="end"} onclick={()=>dailyPicking="end"}>{ $t("Period end")}<br/>{dailyEnd.toLocaleDateString()}</button>
+              </div>
+            {/if}
+            {#key dailyMode==="range" ? dailyPicking : "pick"}<MonthGrid selected={dailyMode==="range"&&dailyPicking==="end"?dailyEnd:date} {marks} onpick={pickDaily}/>{/key}
+            {#if dailyDays?.length}<div class="pc-note" aria-live="polite">{tr("{n} days selected", {n:dailyDays.length})} · {$t("Each participant ticks each day separately.")}</div>
+            {:else}<div class="pc-note" role="alert">{$t("Choose 1–30 days within a 30-day period.")}</div>{/if}
+          {:else}
           <div class="pc-items">
             {#each items as _, i (i)}
               <div class="pc-item">
@@ -139,17 +195,17 @@
             <span><b>{$t("Others can add tasks")}</b><i>{$t("Everyone in the chat may extend the list")}</i></span>
             <span class="pc-sw" class:on={open}></span>
           </button>
+          {/if}
         {/if}
       </div>
       <footer class="pc-foot">
         <button class="pc-btn ghost" onclick={close}>{$t("Cancel")}</button>
-        <button class="pc-btn" onclick={submit} disabled={busy}>{busy ? "…" : $t("Send")}</button>
+        <button class="pc-btn" onclick={submit} disabled={busy || (composer?.kind==="tasks" && daily && !dailyDays?.length)}>{busy ? "…" : $t("Send")}</button>
       </footer>
-    </div>
-  </div>
-{/if}
+{/snippet}
 
 <style>
+  .pc-inline .pc-body { overflow: visible; }
   .pc-veil { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; background: rgba(4, 6, 12, 0.5); animation: pc-fade 0.14s ease-out; }
   .pc { width: min(560px, calc(100vw - 20px)); max-height: calc(100dvh - 24px); display: flex; flex-direction: column; background: var(--bg-shell); border: 1px solid var(--border-strong); border-radius: calc(18px * var(--rk, 1)); overflow: hidden; animation: pc-pop 0.18s cubic-bezier(.2,.9,.3,1.15); }
   .pc-head { display: flex; align-items: center; padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }

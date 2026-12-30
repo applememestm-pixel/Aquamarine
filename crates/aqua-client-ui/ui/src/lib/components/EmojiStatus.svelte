@@ -7,9 +7,9 @@
   import { t } from "../i18n";
 
   let { token = "", size = 18, zoom = false }: { token?: string | null; size?: number; zoom?: boolean } = $props();
-  const tok = $derived((token ?? "").trim());
+  const tok = $derived((token ?? "").trim().replace(/^\[(ce:[^\]]+)\]$/, "$1"));
   const media = $derived(tok && tok !== "-" ? ((void $reactionPack), reactionUrl(tok)) : null);
-  const plain = $derived(tok && tok !== "-" ? parseReaction(tok).emoji : "");
+  const plain = $derived(tok.startsWith("[ce:") ? "★" : tok && tok !== "-" ? parseReaction(tok).emoji : "");
   const source = $derived(tok && tok !== "-" ? reactionSource(tok) : null);
   let big = $state(false);
 

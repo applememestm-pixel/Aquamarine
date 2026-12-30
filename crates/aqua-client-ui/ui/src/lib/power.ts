@@ -48,7 +48,7 @@ export const power: Readable<typeof POWER_DEFAULT & { videos: boolean; gifs: boo
   const p = { ...POWER_DEFAULT, ...(s.power ?? {}) };
   const videos = s.autoplayVideos !== false;
   const gifs = s.autoplayGifs !== false;
-  if (on) return { stickers: false, emoji: false, chat: false, calls: false, ui: false, particles: false, videos: false, gifs: false };
+  if (on) return { avatars: false, stickers: false, emoji: false, chat: false, calls: false, ui: false, particles: false, videos: false, gifs: false };
   return { ...p, videos, gifs };
 });
 

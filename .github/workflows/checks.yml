@@ -28,6 +28,9 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-audit
@@ -35,10 +38,18 @@ jobs:
         run: cargo audit
       - name: cargo audit (app)
         if: always()
-        run: cargo audit --file crates/aqua-client-ui/Cargo.lock
+        run: |
+          # The local crate is the exact upstream security backport; fail
+          # closed if any vendored file differs. Audit all other advisories.
+          python3 tools/verify_glib_backport.py
+          cargo audit --file crates/aqua-client-ui/Cargo.lock --ignore RUSTSEC-2024-0429
       - name: cargo audit (server app)
         if: always()
-        run: cargo audit --file crates/aqua-server-app/Cargo.lock
+        run: |
+          # The local crate is the exact upstream security backport; fail
+          # closed if any vendored file differs. Audit all other advisories.
+          python3 tools/verify_glib_backport.py
+          cargo audit --file crates/aqua-server-app/Cargo.lock --ignore RUSTSEC-2024-0429
       - uses: actions/setup-node@v4
         if: always()
         with:

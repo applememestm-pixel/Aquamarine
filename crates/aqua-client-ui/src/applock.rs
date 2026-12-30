@@ -11,7 +11,7 @@
 //! The passcode itself never reaches this side: the UI derives a PBKDF2 hash
 //! (lock.ts) with the salt kept here and sends that.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex as StdMutex;
 
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,10 @@ use crate::state::AppState;
 
 pub(crate) const KEY: &str = "lock:conf";
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static CALL_GENERATION: AtomicU64 = AtomicU64::new(0);
+pub(crate) fn call_generation() -> u64 { CALL_GENERATION.load(Ordering::SeqCst) }
+// Caller holds AppState lock: permanently invalidate in-flight call scopes.
+pub(crate) fn revoke_call_scopes() { CALL_GENERATION.fetch_add(1, Ordering::SeqCst); }
 /// Wrong tries in a row, and when the next try is allowed (unix ms).
 static FAILS: StdMutex<(u32, u64)> = StdMutex::new((0, 0));
 
@@ -144,6 +148,8 @@ pub async fn applock_lock(app: tauri::AppHandle, state: State<'_, StdMutex<AppSt
     {
         let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if conf_of(&s).is_none() { return Ok(()); }
+        revoke_call_scopes();
+        if let Some(t)=&s.transport{t.revoke_ephemeral();}
         LOCKED.store(true, Ordering::SeqCst);
     }
     crate::bgnotify::hide_on_lock(&app);

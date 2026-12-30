@@ -34,8 +34,10 @@
   import { startRecorder, VIDEO_TYPES, extFor } from "../recorder";
   import { onMount, onDestroy } from "svelte";
   import { api } from "../tauri";
-  import { loadActiveMessages } from "../stores";
+  import { loadActiveMessages, info } from "../stores";
+  import { transcribeCircleLocal } from "../stt";
   import { showToast } from "./Toast.svelte";
+  import type { UnlistenFn } from "@tauri-apps/api/event";
 
   const MAX_SECONDS = 60;
   /** Side of the recorded square (the circle is cut from it on playback). */
@@ -62,9 +64,56 @@
   let recordedUrl = $state<string | null>(null);
   let recordedBlob: Blob | null = null;
   let sending = $state(false);
+  let transcript = $state<string | null>(null);
+  let transcriptBusy = $state(false);
+  let transcriptPartial = $state<string|null>(null);
+  let transcriptAbort:AbortController|null = null;
+  let transcriptRequested = $state(false);
+  let transcriptGeneration = 0;
+  let recordOwner: string | null = null;
+  function currentOwner() { return JSON.stringify([$info?.username, $info?.data_dir]); }
+  function resetTranscript() {
+    transcriptGeneration++;
+    transcriptAbort?.abort();transcriptAbort=null;transcriptPartial=null;
+    transcript = null;
+    transcriptBusy = false;
+    transcriptRequested = false;
+  }
+  async function requestTranscript() {
+    if (transcriptRequested) { resetTranscript(); return; }
+    const blob = recordedBlob;
+    const owner = currentOwner();
+    const rec = $circleState;
+    if (!blob || !rec || recordOwner !== owner || !$info?.username || !$info?.data_dir) return;
+    const generation = ++transcriptGeneration;
+    const owns = () => generation === transcriptGeneration && recordedBlob === blob &&
+      $circleState === rec && currentOwner() === owner;
+    transcriptRequested = true;
+    transcriptBusy = true;
+    const abort=new AbortController();transcriptAbort=abort;
+    try {
+      const result = await transcribeCircleLocal(blob, owns,p=>{if(owns()) transcriptPartial=p.text},abort.signal);
+      if (owns()) {
+        transcript = result;
+        if (!result) {
+          resetTranscript();
+          showToast(tr("No local transcript available. Check the on-device model in Settings."));
+        }
+      }
+    } catch (error) {
+      if (owns()) {
+        resetTranscript();
+        const incomplete=tr("Incomplete transcript — not attached. Recognize again.");
+        showToast(error instanceof Error && error.message===incomplete ? incomplete : tr("No local transcript available. Check the on-device model in Settings."));
+      }
+    } finally { if (owns()) {transcriptBusy = false; transcriptPartial=null;transcriptAbort=null;} }
+  }
   let errorMsg = $state<string | null>(null);
   let reviewVid = $state<HTMLVideoElement | null>(null);
   let reviewPaused = $state(false);
+  type CircleTransfer = { token: string; id: string | null; peerId: string; name: string; mime: string; size: number; staged: number; phase: "staging" | "sending" | "error"; sent: number; total: number; blob: Blob | null; error: string | null; transcript: string | null; account?: string; dataDir?: string };
+  let transfer = $state<CircleTransfer | null>(null);
+  let stopProgress: UnlistenFn | null = null;
 
   function videoConstraints(f: "user" | "environment"): MediaTrackConstraints {
     return { width: { ideal: 720 }, height: { ideal: 720 }, facingMode: f };
@@ -72,6 +121,7 @@
 
   async function openCamera() {
     const want = $circleState;
+    recordOwner = currentOwner();
     try {
       const s = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(facing), audio: true });
       // Closed while the camera was coming up: before, it stayed on.
@@ -197,6 +247,7 @@
     if (recordedUrl) URL.revokeObjectURL(recordedUrl);
     recordedUrl = null;
     recordedBlob = null;
+    resetTranscript();
     phase = "preview";
     elapsedMs = 0;
     attach();
@@ -204,19 +255,58 @@
 
   async function sendCircle() {
     const s = $circleState;
-    if (!s || !recordedBlob || sending) return;
+    if (!s || !recordedBlob || sending || transfer) return;
+    if (recordOwner !== currentOwner()) { close(); return; }
     sending = true;
+    const blob = recordedBlob;
+    const name = `circle-${new Date().toISOString().replace(/[:.]/g, "-")}.${extFor(blob.type, "webm")}`;
+    const token = `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    transfer = { token, id: null, peerId: s.peerId, name, mime: blob.type || "video/webm", size: blob.size, staged: 0, phase: "staging", sent: 0, total: 0, blob, error: null, transcript: transcriptRequested ? transcript : null, account: $info?.username ?? undefined, dataDir: $info?.data_dir ?? undefined };
+    // Return to the chat immediately. Only bounded chunks cross IPC.
+    close();
+    void runCircleTransfer(token);
+  }
+
+  async function runCircleTransfer(token: string) {
+    const job = transfer;
+    if (!job || job.token !== token) return;
     try {
-      const buf = await recordedBlob.arrayBuffer();
-      const bytes = Array.from(new Uint8Array(buf));
-      const name = `circle-${new Date().toISOString().replace(/[:.]/g, "-")}.${extFor(recordedBlob.type, "webm")}`;
-      await api.sendCircleVideo(s.peerId, name, recordedBlob.type || "video/webm", bytes);
+      if (job.account !== ($info?.username ?? undefined) || job.dataDir !== ($info?.data_dir ?? undefined)) throw new Error("circle account changed");
+      const id = job.id ?? await api.beginCircleVideoUpload();
+      if (transfer?.token !== token) { await api.cancelCircleVideoUpload(id).catch(() => {}); return; }
+      transfer = { ...transfer, id, error: null };
+      const blob = transfer.blob;
+      if (blob) {
+        let offset = transfer.staged;
+        const chunkSize = 512 * 1024;
+        while (offset < blob.size) {
+          if (transfer?.token !== token) { await api.cancelCircleVideoUpload(id).catch(() => {}); return; }
+          const end = Math.min(blob.size, offset + chunkSize);
+          const bytes = Array.from(new Uint8Array(await blob.slice(offset, end).arrayBuffer()));
+          offset = await api.appendCircleVideoUploadChunk(id, job.name, offset, bytes);
+          if (transfer?.token === token) transfer = { ...transfer, staged: offset };
+        }
+      }
+      if (transfer?.token !== token) return;
+      transfer = { ...transfer, phase: "sending", blob: null, sent: 0, total: 0, error: null };
+      if (job.account !== ($info?.username ?? undefined) || job.dataDir !== ($info?.data_dir ?? undefined)) throw new Error("circle account changed");
+      await api.finishCircleVideoUpload(job.peerId, id, job.name, job.mime, job.size, job.transcript, job.account, job.dataDir);
+      if (transfer?.token === token) transfer = null;
       await loadActiveMessages();
-      close();
-    } catch (e) {
-      showToast(`${tr("Send failed")}: ${e}`);
-      sending = false;
+      showToast(tr("Video message sent"));
+    } catch (error) {
+      if (transfer?.token === token) transfer = { ...transfer, phase: "error", error: String(error) };
     }
+  }
+
+  function retryCircleTransfer() {
+    if (transfer) { const token = transfer.token; transfer = { ...transfer, phase: transfer.blob ? "staging" : "sending", error: null }; void runCircleTransfer(token); }
+  }
+
+  async function cancelCircleTransfer() {
+    const id = transfer?.id;
+    transfer = null;
+    if (id) await api.cancelCircleVideoUpload(id).catch(() => {});
   }
 
   function close() {
@@ -230,6 +320,7 @@
     if (recordedUrl) URL.revokeObjectURL(recordedUrl);
     recordedUrl = null;
     recordedBlob = null;
+    resetTranscript();
     phase = "preview";
     elapsedMs = 0;
     errorMsg = null;
@@ -259,12 +350,16 @@
     cancelAnimationFrame(raf);
     stream?.getTracks().forEach((x) => x.stop());
     if (recordedUrl) URL.revokeObjectURL(recordedUrl);
+    stopProgress?.();
   });
 
   onMount(() => {
+    void import("@tauri-apps/api/event").then(({ listen }) => listen<{ id: string; sent: number; total: number }>("aqua://circle-upload-progress", (event) => {
+      if (transfer?.id === event.payload.id) transfer = { ...transfer, sent: event.payload.sent, total: event.payload.total };
+    })).then((off) => { stopProgress = off; }).catch(() => {});
     const h = (e: KeyboardEvent) => { if (e.key === "Escape" && $circleState) close(); };
     window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
+    return () => { window.removeEventListener("keydown", h); stopProgress?.(); };
   });
 
   /** 0:07,4 — Telegram's timer, with tenths. */
@@ -337,6 +432,15 @@
       </div>
     {/if}
 
+    {#if phase === "review"}
+      <div class="cr-transcript">
+        <button class="cr-text" class:approved={transcriptRequested} type="button" onclick={requestTranscript} aria-pressed={transcriptRequested}>
+          {transcriptBusy ? $t("Recognizing on device…") : transcriptRequested ? $t("Remove transcript") : $t("Include transcript (on device)")}
+        </button>
+        {#if transcript}<span class="cr-transcript-text">{transcript}</span>{:else if transcriptBusy&&transcriptPartial}<span class="cr-transcript-text"><small>{$t("Preliminary transcript…")}</small> {transcriptPartial}</span>{/if}
+        {#if transcriptBusy}<span class="cr-transcript-hint">{$t("Send now without waiting for transcript")}</span>{/if}
+      </div>
+    {/if}
     <div class="cr-bar">
       {#if phase === "review"}
         <button class="cr-ic danger" onclick={close} disabled={sending} title={$t("Delete")} aria-label={$t("Delete")}>
@@ -380,7 +484,39 @@
   </div>
 {/if}
 
+{#if transfer}
+  <div class="cr-upload" role="status" aria-live="polite">
+    <div class="cr-upload-head">
+      <span class="cr-upload-title">{$t("Video message")}</span>
+      {#if transfer.phase === "staging"}
+        <span>{Math.floor(transfer.staged / Math.max(1, transfer.size) * 100)}%</span>
+      {:else if transfer.phase === "sending" && transfer.total > 0}
+        <span>{Math.floor(transfer.sent / transfer.total * 100)}%</span>
+      {/if}
+    </div>
+    <div class="cr-upload-track"><div class="cr-upload-fill"
+      class:indeterminate={transfer.phase === "sending" && transfer.total === 0}
+      style:width={transfer.phase === "staging" ? `${Math.min(100, transfer.staged / Math.max(1, transfer.size) * 100)}%` : transfer.total > 0 ? `${Math.min(100, transfer.sent / transfer.total * 100)}%` : "28%"}></div></div>
+    <div class="cr-upload-foot">
+      <span>{transfer.error ?? (transfer.phase === "staging" ? $t("Preparing video") : $t("Sending securely"))}</span>
+      {#if transfer.phase === "error"}
+        <button class="cr-upload-action" onclick={retryCircleTransfer}>{$t("Retry")}</button>
+        <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
+      {:else if transfer.phase === "staging"}
+        <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
+      {:else if transfer.phase === "sending"}
+        <button class="cr-upload-action muted" onclick={cancelCircleTransfer}>{$t("Cancel")}</button>
+      {/if}
+    </div>
+  </div>
+{/if}
+
 <style>
+  .cr-transcript { position: relative; z-index: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; width: min(90vw, 352px); align-self: center; flex-shrink: 0; color: #fff; }
+  .cr-transcript .approved { background: var(--accent-soft); color: var(--accent); }
+  .cr-transcript-text { max-height: 64px; overflow: auto; overflow-wrap: anywhere; padding: 4px 12px; border-radius: 8px; background: #161616b0; font-size: 13px; }
+  .cr-transcript-hint { font-size: 11px; color: #ddd; }
+
   .cr {
     position: fixed; inset: 0; z-index: 125;
     display: flex; flex-direction: column;
@@ -509,5 +645,23 @@
     animation: cr-rot 0.8s linear infinite;
   }
   @keyframes cr-rot { to { transform: rotate(360deg); } }
+  .cr-upload {
+    position: fixed; z-index: 124; right: 16px; bottom: calc(16px + env(safe-area-inset-bottom));
+    width: min(360px, calc(100vw - 32px)); padding: 12px 14px; border-radius: 16px;
+    background: var(--bg-shell); color: var(--fg); border: 1px solid var(--border);
+    box-shadow: 0 8px 32px #0005; animation: cr-in .16s ease-out;
+  }
+  .cr-upload-head,.cr-upload-foot { display:flex; align-items:center; gap:8px; }
+  .cr-upload-head { justify-content:space-between; font-size:13px; font-variant-numeric:tabular-nums; }
+  .cr-upload-title { font-weight:650; }
+  .cr-upload-track { height:5px; overflow:hidden; margin:9px 0 7px; border-radius:99px; background:color-mix(in srgb,var(--fg) 12%,transparent); }
+  .cr-upload-fill { height:100%; border-radius:inherit; background:var(--accent); transition:width .12s linear; }
+  .cr-upload-fill.indeterminate { animation:cr-upload-sweep 1.2s ease-in-out infinite alternate; }
+  @keyframes cr-upload-sweep { from { transform:translateX(-45%); } to { transform:translateX(260%); } }
+  .cr-upload-foot { min-height:24px; color:var(--fg-dim); font-size:12px; }
+  .cr-upload-foot > span { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .cr-upload-action { border:0; border-radius:8px; padding:5px 8px; background:color-mix(in srgb,var(--accent) 18%,var(--bg-shell)); color:var(--accent); font:inherit; cursor:pointer; }
+  .cr-upload-action.muted { color:var(--fg-dim); background:transparent; }
+  @media (prefers-reduced-motion: reduce) { .cr-upload,.cr-upload-fill { animation:none; transition:none; } }
   button:disabled { opacity: 0.5; cursor: default; }
 </style>

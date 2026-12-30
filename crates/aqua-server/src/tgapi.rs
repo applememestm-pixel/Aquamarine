@@ -1119,6 +1119,28 @@ async fn set_webhook(state: &AppState, bot: &str, p: &Map<String, Value>) -> Res
     ok(json!(true))
 }
 
+/// Drop name-keyed metadata and old queue consumers before a reusable bot
+/// name can be granted again. Caller holds the bot lifecycle stripe.
+pub(crate) fn retire_bot(state:&AppState,bot:&str){
+    stop_pusher(state,bot);
+    let changed=state.tg.webhooks.write().unwrap().remove(bot).is_some();
+    if changed{state.tg.save_webhooks();}
+    state.tg.commands.remove(bot);
+    state.tg.about.remove(bot);
+    state.tg.menus.remove(bot);
+    state.tg.webapp_keys.remove(bot);
+    state.tg.counters.remove(bot);
+    state.tg.keyboards.retain(|(name,_),_|name.as_str()!=bot);
+    state.tg.queries.retain(|_,(name,_,_)|name.as_str()!=bot);
+}
+pub(crate) fn retire_all_bots(state:&AppState){
+    let names:Vec<String>=state.tg.pushers.iter().map(|e|e.key().clone()).collect();
+    for name in names{stop_pusher(state,&name);}
+    state.tg.webhooks.write().unwrap().clear();state.tg.save_webhooks();
+    state.tg.commands.clear();state.tg.about.clear();state.tg.menus.clear();
+    state.tg.webapp_keys.clear();state.tg.counters.clear();state.tg.keyboards.clear();state.tg.queries.clear();
+}
+
 fn stop_pusher(state: &AppState, bot: &str) {
     if let Some((_, h)) = state.tg.pushers.remove(bot) {
         h.abort();
@@ -1179,7 +1201,8 @@ fn start_pusher(state: AppState, bot: String) {
 pub fn resume_webhooks(state: AppState) {
     let bots: Vec<String> = state.tg.webhooks.read().unwrap().keys().cloned().collect();
     for b in bots {
-        start_pusher(state.clone(), b);
+        if state.directory.is_bot(&b) {start_pusher(state.clone(), b);}
+        else {retire_bot(&state,&b);}
     }
 }
 

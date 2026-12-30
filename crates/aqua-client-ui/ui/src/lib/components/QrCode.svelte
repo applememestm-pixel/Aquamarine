@@ -22,7 +22,7 @@
 
   // `plain` (long codes — meet nearby): black on white, nothing in the
   // middle, the lowest error correction — the fewest, biggest squares.
-  const m = $derived(qrMatrix(text, plain ? "L" : tg ? "M" : "Q"));
+  const m = $derived(qrMatrix(text, plain ? "Q" : tg ? "M" : "Q"));
   const n = $derived(m.length);
   const ink = $derived(plain ? "#0b0e14" : tg && color2 ? `url(#${gid})` : color);
   const tgPath = $derived.by(() => {
@@ -32,7 +32,7 @@
     return d;
   });
   /** White margin: the standard 4 squares for camera scans of long codes. */
-  const qz = $derived(plain ? 4 : 2);
+  const qz = 4;
   // Space in the middle for the avatar (kept small: "M" survives ~15 %).
   const hole = $derived(plain || tg ? 0 : Math.floor(n * 0.2) | 1);
   const h0 = $derived(Math.floor((n - hole) / 2));

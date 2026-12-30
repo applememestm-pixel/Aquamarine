@@ -4,8 +4,9 @@
 - A Tauri plugin class without @TauriPlugin is thrown out of the shrunk
   release APK (1.21.0-23: background messages and the Keystore stopped).
 - Arguments read with parseArgs need @InvokeArg for the same reason.
-- Every service / receiver in the Kotlin sources must be declared both by the
-  release workflow and by android/patch-project.sh / .ps1 (local and CI builds).
+- Every service / receiver in the Kotlin sources must be declared by
+  android/patch-project.sh / .ps1. The release client must execute the
+  canonical shell patcher (or explicitly declare components for a legacy CI).
 - Every build excludes the whole app from Android's backup (android/backup/).
 """
 import re
@@ -14,20 +15,37 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sources = sorted((ROOT / "android").glob("*.kt")) + sorted((ROOT / "android" / "widget").glob("*.kt"))
+release_workflow = ROOT / ".github" / "workflows" / "release.yml"
 manifests = [
-    ROOT / ".github" / "workflows" / "release.yml",
     ROOT / "android" / "patch-project.sh",
     ROOT / "android" / "patch-project.ps1",
 ]
 errors = []
+release_text = release_workflow.read_text(encoding="utf-8")
+# A canonical-generation release job does not duplicate the client manifest.
+# Require the actual invocation and the separate generated manifest assertions.
+canonical_ci = "bash ../../android/patch-project.sh" in release_text
+if not canonical_ci:
+    manifests.append(release_workflow)
+elif 'assert app.get(A+"allowBackup") == "false"' not in release_text:
+    errors.append("release.yml: canonical generation must check the generated Android manifest")
 
 
 def annotations(lines, i):
     """Annotations directly above line i (comments and blank lines allowed)."""
     found = []
     i -= 1
+    depth = 0
     while i >= 0:
-        line = lines[i].strip()
+        # Kotlin permission annotations span multiple lines and contain
+        # nested Permission(...) calls. Ignore parentheses in strings.
+        line = re.sub(r'"(?:\\.|[^"\\])*"', '""', lines[i]).split("//", 1)[0].strip()
+        depth += line.count(")") - line.count("(")
+        if depth > 0:
+            i -= 1
+            continue
+        if depth < 0:
+            break
         if line.startswith("@"):
             found.append(line.split("(")[0])
         elif line and not line.startswith(("//", "/*", "*")):
@@ -73,7 +91,11 @@ BACKUP_ATTRS = [
     'android:dataExtractionRules="@xml/data_extraction_rules"',
 ]
 # (file, how many manifests it patches)
-patchers = [(m, 2 if m.name == "release.yml" else 1) for m in manifests]
+patchers = [(m, 2 if m == release_workflow else 1) for m in manifests]
+# The canonical client manifest is already validated above; the inline
+# server-app manifest in release.yml must still exclude all Android backups.
+if canonical_ci:
+    patchers.append((release_workflow, 1))
 patchers.append((ROOT / ".github" / "workflows" / "server-app-android.yml", 1))
 for path, count in patchers:
     # (the shell patcher writes "\@" for Perl)

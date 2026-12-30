@@ -1,0 +1,17 @@
+import assert from "node:assert/strict";
+import { savePosition,loadPosition,forgetPositions,POSITION_STORAGE } from "../src/lib/mediaPositionStore";
+const map=new Map<string,string>();
+const store={getItem:(k:string)=>map.get(k)??null,setItem:(k:string,v:string)=>map.set(k,v)} as Storage;
+const a="slot-a:relay-a:uid-a",b="slot-b:relay-b:uid-b",key=JSON.stringify(["message","chat","m"]);
+savePosition(store,a,key,8.25,20);
+assert.equal(loadPosition(store,a,key,20),8.25);
+assert.equal(loadPosition(store,b,key,20),0);
+assert.equal(loadPosition(store,a,key,120),0);
+savePosition(store,a,key,Infinity,20);assert.equal(loadPosition(store,a,key,20),8.25);
+savePosition(store,a,key,20,20,true);assert.equal(loadPosition(store,a,key,20),0);
+savePosition(store,a,key,8,20);savePosition(store,a,"other",4,20);
+forgetPositions(store,a,k=>k===key);assert.equal(loadPosition(store,a,key,20),0);assert.equal(loadPosition(store,a,"other",20),4);
+map.set(POSITION_STORAGE,"invalid");assert.equal(loadPosition(store,a,key,20),0);
+for(let i=0;i<600;i++)savePosition(store,a,"k"+i,2,20);
+assert(Object.keys(JSON.parse(map.get(POSITION_STORAGE)!).rows).length<=512);
+console.log("resume store: scoped, duration mismatch, finite bounds, completed reset, targeted privacy purge, malformed storage and size cap passed");

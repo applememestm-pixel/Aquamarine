@@ -11,6 +11,9 @@ APP="$PROJ/app"
 
 # 1. Permissions for calls (mic, camera), notifications, legacy Downloads write.
 M="$APP/src/main/AndroidManifest.xml"
+if ! grep -q 'android:enableOnBackInvokedCallback' "$M"; then
+  sed -i '0,/<application/s//<application android:enableOnBackInvokedCallback="true"/' "$M"
+fi
 if ! grep -q RECORD_AUDIO "$M"; then
   AQ_PERMS='<uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -37,10 +40,24 @@ for permission in ACCESS_NETWORK_STATE BLUETOOTH_ADVERTISE; do
     AQ_PERM="$permission" perl -0pi -e 's|<application|<uses-permission android:name="android.permission.$ENV{AQ_PERM}" />\n    <application|' "$M"
   fi
 done
+# Optional separately installed local speech provider (signature-only).
+if ! grep -q 'pw.cezeos.tinyasr.ACCESS' "$M"; then
+  perl -0pi -e 's|<application|<uses-permission android:name="pw.cezeos.tinyasr.ACCESS" />\n    <queries><package android:name="pw.cezeos.tinyasr" /></queries>\n    <application|' "$M"
+fi
+# Explicit custom-scheme browser handoff, never auto-verified HTTPS claims.
+if ! grep -q 'android:host="profile"' "$M"; then
+  perl -0pi -e 's|</activity>|<intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="aqua" android:host="profile" /></intent-filter></activity>|' "$M"
+fi
+# Exact message-link handoff (separate from profile).
+if ! grep -q 'android:host="message"' "$M"; then
+  perl -0pi -e 's|</activity>|<intent-filter><action android:name="android.intent.action.VIEW" /><category android:name="android.intent.category.DEFAULT" /><category android:name="android.intent.category.BROWSABLE" /><data android:scheme="aqua" android:host="message" /></intent-filter></activity>|' "$M"
+fi
 # 1c. MainActivity that asks for local-network access on Android 17+.
 MA="$(find "$APP/src/main/java" -name MainActivity.kt 2>/dev/null | head -1)"
 if [ -n "$MA" ]; then
   cp -f "$HERE/MainActivity.kt" "$MA"
+  cp -f "$HERE/AquaTinyAsr.kt" "$(dirname "$MA")/AquaTinyAsr.kt"
+  cp -f "$HERE/AquaProfileLinks.kt" "$(dirname "$MA")/AquaProfileLinks.kt"
   echo '[patch] MainActivity requests local network access'
 fi
 
@@ -52,6 +69,7 @@ fi
 # 1c''. Server on this device (crates/aqua-client-ui/src/relay_host.rs).
 if [ -n "$MA" ]; then
   cp -f "$HERE/AquaRelay.kt" "$(dirname "$MA")/AquaRelay.kt"
+  cp -f "$HERE/AquaFilesPlugin.java" "$(dirname "$MA")/AquaFilesPlugin.java"
   mkdir -p "$APP/src/main/res/drawable"
   cp -f "$HERE/res/drawable/ic_stat_aquamarine.xml" "$APP/src/main/res/drawable/ic_stat_aquamarine.xml"
   echo '[patch] AquaRelay.kt (server on this device)'
@@ -180,6 +198,7 @@ if ! grep -q '^abiList=' "$GP"; then
   echo '[patch] Studio builds arm64 + x86_64'
 fi
 python3 "$HERE/configure-fcm.py" "$APP"
+python3 "$HERE/configure-launcher-icons.py" "$APP"
 BG="$APP/build.gradle.kts"
 if ! grep -q aquamarine-default-variant "$BG"; then
   printf '\n// aquamarine-default-variant\nandroid {\n    productFlavors {\n        getByName("universal") { isDefault = true }\n    }\n}\n' >> "$BG"

@@ -593,7 +593,7 @@
   .mp-cover.playing .mp-glow { opacity: 0.55; animation-play-state: running; }
   @keyframes mp-spin { to { transform: rotate(360deg); } }
 
-  .mp-cover img, .mp-tile {
+  .mp-cover img {
     position: relative;
     width: 100%; height: 100%;
     border-radius: calc(18px * var(--rk, 1));
@@ -602,20 +602,6 @@
     display: block;
     user-select: none;
   }
-  .mp-tile {
-    display: grid; place-items: center;
-    background:
-      radial-gradient(circle at 28% 22%, rgba(255, 255, 255, 0.16), transparent 42%),
-      radial-gradient(circle at 80% 85%, var(--accent-glow), transparent 55%),
-      linear-gradient(140deg, var(--accent-2) 0%, var(--bg-surface) 58%, var(--accent) 135%);
-    color: rgba(255, 255, 255, 0.92);
-    overflow: hidden;
-  }
-  .mp-tile svg {
-    width: 34%; height: 34%;
-    filter: drop-shadow(0 0 14px var(--accent-glow));
-  }
-
   /* ── Meta ── */
   .mp-meta { text-align: center; min-width: 0; }
   .mp-pos {

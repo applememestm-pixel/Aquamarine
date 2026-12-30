@@ -451,6 +451,9 @@ impl FromRequestParts<AppState> for Caller {
         if state.directory.is_banned_dh(&dh_pub) {
             return Err((StatusCode::FORBIDDEN, BANNED.into()));
         }
+        if state.directory.support_blocks(&dh_pub) && !matches!(parts.uri.path(), "/v1/me/support/finish" | "/v1/users/signin") {
+            return Err((StatusCode::FORBIDDEN,"trusted device approval required".into()));
+        }
         Ok(Caller(dh_pub))
     }
 }

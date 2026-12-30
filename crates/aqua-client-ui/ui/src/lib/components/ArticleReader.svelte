@@ -26,6 +26,8 @@
   let when = $state("");
   let views = $state<number | null>(null);
   let extUrl = $state("");
+  const resumePrefix=$derived($reader?.kind==="article"?$reader.resumePrefix??false:false);
+  const restricted=$derived($reader?.kind==="article"&&!!$reader.restricted);
   let loading = $state(false);
   let error = $state("");
   let progress = $state(0);
@@ -173,8 +175,8 @@
             {#if videos > 0}<span class="sep">·</span><span>{$t("{n} videos", { n: videos })}</span>{/if}
             {#if views != null}<span class="sep">·</span><span>👁 {views}</span>{/if}
           </div>
-          {#if tracks.length}<ArticleMusic {tracks} {title} cover={cover || undefined} />{/if}
-          <Markup {blocks} {images} {media} mode="article" />
+          {#if tracks.length}<ArticleMusic {tracks} {title} {resumePrefix} {restricted} cover={cover || undefined} />{/if}
+          <Markup {blocks} {images} {media} {resumePrefix} {restricted} mode="article" />
         </article>
         <div class="end">
           <button class="btn ghost" onclick={closeReader}>{$t("Back to chat")}</button>

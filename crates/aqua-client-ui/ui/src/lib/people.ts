@@ -6,6 +6,7 @@
  * Fetched lazily, cached here (and the images on disk by the backend),
  * refreshed when a peer's presence says their profile version moved.
  */
+import { avatarDisplay } from "./avatarDisplay";
 import { writable, derived, get } from "svelte/store";
 import { api, assetUrl } from "./tauri";
 import { profile, updateProfile, type Profile } from "./profile";
@@ -53,10 +54,12 @@ peerCards.subscribe((v) => { try { localStorage.setItem(KEY, JSON.stringify(v));
 /** Avatars from elsewhere (group / channel photos), merged into `avatars`. */
 export const extraAvatars = writable<Record<string, string>>({});
 
-export const avatars = derived([peerCards, profile, info, extraAvatars], ([cards, me, i, extra]) => {
+export const ownAvatar = derived([profile, avatarDisplay], ([me, display]) => display(me.avatar_url));
+
+export const avatars = derived([peerCards, ownAvatar, info, extraAvatars, avatarDisplay], ([cards, mine, i, extra, display]) => {
   const out: Record<string, string> = { ...extra };
-  for (const [u, c] of Object.entries(cards)) if (c.avatar) out[u] = c.avatar;
-  if (i?.username && me.avatar_url) out[i.username] = me.avatar_url;
+  for (const [u, c] of Object.entries(cards)) if (c.avatar) out[u] = display(c.avatar);
+  if (i?.username && mine) out[i.username] = mine;
   return out;
 });
 
@@ -100,9 +103,37 @@ export function str(v: unknown): string { return typeof v === "string" ? v : "";
 
 const inflight = new Map<string, Promise<void>>();
 const STALE_MS = 10 * 60_000;
+const CHAT_PROFILE_CONCURRENCY = 4;
+const pendingChatProfiles = new Set<string>();
+let refreshingChatProfiles = 0;
 
 function skip(u: string): boolean {
   return !u || u.startsWith("grp_") || u.startsWith("__") || u === get(info)?.username;
+}
+
+/** Refresh chat avatars and names in the background without starting an
+ * entire sidebar's worth of directory and media requests on reconnect. */
+export function queueChatProfiles(usernames: string[]) {
+  if (!get(info)?.connected) { pendingChatProfiles.clear(); return; }
+  const cards = get(peerCards), now = Date.now();
+  for (const username of usernames) {
+    const card = cards[username];
+    if (!skip(username) && !inflight.has(username) && (!card || now - card.fetched >= STALE_MS)) pendingChatProfiles.add(username);
+  }
+  drainChatProfiles();
+}
+
+function drainChatProfiles() {
+  if (!get(info)?.connected) { pendingChatProfiles.clear(); return; }
+  for (const username of pendingChatProfiles) {
+    if (refreshingChatProfiles >= CHAT_PROFILE_CONCURRENCY) break;
+    pendingChatProfiles.delete(username);
+    refreshingChatProfiles++;
+    void refreshPeer(username).finally(() => {
+      refreshingChatProfiles--;
+      drainChatProfiles();
+    });
+  }
 }
 
 /** Fetch (or refresh) one person's public card + images. */

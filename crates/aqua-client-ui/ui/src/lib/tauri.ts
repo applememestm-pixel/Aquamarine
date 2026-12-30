@@ -1,6 +1,7 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { tr } from "./i18n";
+import { chatListSnapshots } from "./chatListSnapshots";
 import { noteWrote } from "./wrote";
 import type { MessagesDelta } from "./chatHistory";
 
@@ -91,6 +92,7 @@ export interface TelegraphPage {
 }
 
 export interface IncomingPayload {
+  account_scope?: [string,string];
   preview?: string;
   peer_id: string;
   text: string;
@@ -126,7 +128,11 @@ export const api = {
   initApp:            (): Promise<InitInfo>                                        => invoke("init_app"),
   completeRegistration: (username: string, email: string | null): Promise<InitInfo> => invoke("complete_registration", { username, email }),
   logOut:             (): Promise<InitInfo>                                        => invoke("log_out"),
-  listChats:          (): Promise<ChatSummary[]>                                   => invoke<ChatSummary[]>("list_chats").then((l) => l.map((c) => ({ ...c, time: shownTime(c.time), ...(c.id === "__replies__" ? { name: tr("Replies") } : {}), ...(c.id === "__saved__" ? { name: tr("Saved Messages"), preview: c.preview === "Note to self — only you see this" ? tr(c.preview) : c.preview } : {}) })).filter((c) => c.id !== "welcome")),
+  listChats: async (): Promise<ChatSummary[]> => {
+    const revision=chatListSnapshots.begin();
+    const rows=await invoke<ChatSummary[]>("list_chats");
+    return chatListSnapshots.tag(rows.map((c) => ({ ...c, time: shownTime(c.time), ...(c.id === "__replies__" ? { name: tr("Replies") } : {}), ...(c.id === "__saved__" ? { name: tr("Saved Messages"), preview: c.preview === "Note to self — only you see this" ? tr(c.preview) : c.preview } : {}) })).filter((c) => c.id !== "welcome"),revision);
+  },
   /** The whole history, or only its last `limit` messages. */
   getMessages:        (peer_id: string, limit?: number): Promise<ChatMessage[]>    => invoke<ChatMessage[]>("get_messages", { peerId: peer_id, limit }).then((l) => l.map(shownMessage)),
   getMessagesDelta:   (peer_id: string, since: number | null): Promise<MessagesDelta> => invoke<MessagesDelta>("get_messages_delta", { peerId: peer_id, since }).then((d) => ({ ...d, changed: d.changed.map(shownMessage) })),
@@ -136,7 +142,7 @@ export const api = {
   relayIce:           (): Promise<RTCIceServer | null> => invoke("relay_ice"),
   marksLive:          (uid: string): Promise<{ star: number | null; check: boolean | null }> => invoke("marks_live", { uid }),
   myStar:             (): Promise<{ uid: string; kind: number; exp: number; sig: string } | null> => invoke("my_star"),
-  sendMessage:        (peer_id: string, text: string): Promise<SendResult>        => { noteWrote(peer_id); return invoke("send_message", { peerId: peer_id, text }); },
+  sendMessage:        (peer_id: string, text: string): Promise<SendResult>        => invoke<SendResult>("send_message", { peerId: peer_id, text }).then(result=>{noteWrote(peer_id);return result;}),
   verifyFingerprint:  (peer_id: string): Promise<FingerprintView>                  => invoke("verify_fingerprint", { peerId: peer_id }),
   sessionFingerprint: (): Promise<string>                                          => invoke("session_fingerprint"),
   connectToServer:    (server_url: string, username: string): Promise<InitInfo>    => invoke("connect_to_server", { serverUrl: server_url, username }),
@@ -169,6 +175,10 @@ export const api = {
   deviceApprove:      (id: string): Promise<void> => invoke("device_approve", { id }),
   deviceDecline:      (id: string): Promise<void> => invoke("device_decline", { id }),
   /** Sign-in protection: two-step codes and "no new devices" (security.rs). */
+  supportFeed: (): Promise<any> => invoke("support_feed"),
+  supportPolicy: (enabled: boolean, recoveryPhrase?: string): Promise<void> => invoke("support_policy", { enabled, recoveryPhrase: recoveryPhrase || null }),
+  supportDecide: (id: string, allow: boolean): Promise<{code?:string,expires:number}> => invoke("support_decide", { id, allow }),
+  supportFinish: (serverUrl: string, id: string, code: string): Promise<string> => invoke("support_finish", { serverUrl, id, code }),
   securityGet:        (serverUrl?: string): Promise<SecurityState> => invoke("security_get", { serverUrl: serverUrl || null }),
   securitySetLock:    (lock: boolean, code?: string): Promise<SecurityState> => invoke("security_set_lock", { lock, code: code || null }),
   /** `code`: with codes already on, a current one moves them to another app. */
@@ -238,7 +248,7 @@ export const api = {
   setProfileImageBytes: (kind: "avatar" | "banner" | `avatar${2 | 3 | 4 | 5}` | `banner${2 | 3}`, mime: string, bytes: number[]): Promise<{ ver: number; path: string }> => invoke("set_profile_image_bytes", { kind, mime, bytes }),
   clearProfileImage:    (kind: "avatar" | "banner"): Promise<void> => invoke("clear_profile_image", { kind }),
   clearProfileMedia:    (kind: "avatar" | "banner" | "music" | `avatar${2 | 3 | 4 | 5}` | `banner${2 | 3}`): Promise<void> => invoke("clear_profile_image", { kind }),
-  setProfileMediaFile:  (kind: "avatar" | "banner" | "music" | `banner${2 | 3}`, path: string): Promise<{ ver: number; path: string }> => invoke("set_profile_media_file", { kind, path }),
+  setProfileMediaFile:  (kind: string, path: string): Promise<{ ver: number; path: string }> => invoke("set_profile_media_file", { kind, path }),
   profileMediaPath:     (username: string, kind: string, ver: number): Promise<string | null> => invoke("profile_media_path", { username, kind, ver }),
 
   // Media library management
@@ -246,6 +256,11 @@ export const api = {
   deleteMediaItem:    (path: string): Promise<void> => invoke("delete_media_item", { path }),
   deleteStickerPack:  (title: string): Promise<void> => invoke("delete_sticker_pack", { title }),
   deleteGif:          (name: string): Promise<void> => invoke("delete_gif", { name }),
+  listOwnedStickerPacks: (account: {username:string;data_dir:string;server_url:string}): Promise<Array<{ name: string; title: string; type: string; rev: number; files: unknown[]; share_url: string }>> => invoke("list_owned_sticker_packs", { account }),
+  publishOwnedStickerPack: (title: string, account: {username:string;data_dir:string;server_url:string}, target?: string, expectedRev?: number): Promise<{ name: string; title: string; rev: number; share_url: string }> => invoke("publish_owned_sticker_pack", { title, account, target: target ?? null, expectedRev: expectedRev ?? null }),
+  unpublishOwnedStickerPack: (name: string, expectedRev: number, account: {username:string;data_dir:string;server_url:string}): Promise<void> => invoke("unpublish_owned_sticker_pack", { name, expectedRev, account }),
+  inspectOwnedPackLink: (link: string, account: {username:string;data_dir:string;server_url:string}): Promise<{name:string;title:string;type:string;rev:number;count:number;share_url:string}> => invoke("inspect_owned_pack_link", { link, account }),
+  importOwnedPackLink: (link: string, account: {username:string;data_dir:string;server_url:string}): Promise<unknown> => invoke("import_owned_pack_link", { link, account }),
   createStickerPack:  (title: string, kind: "sticker" | "emoji"): Promise<string> => invoke("create_sticker_pack", { title, kind }),
   packAddFiles:       (title: string, paths: string[]): Promise<string[]> => invoke("pack_add_files", { title, paths }),
   packSetOrder:       (title: string, files: string[]): Promise<void> => invoke("pack_set_order", { title, files }),
@@ -263,6 +278,11 @@ export const api = {
   // Bots
   startBotChat:       (bot_username: string, first_message: string): Promise<ChatSummary> => invoke("start_bot_chat", { botUsername: bot_username, firstMessage: first_message }),
   createBot:          (username: string, display_name: string): Promise<BotInfo>       => invoke("create_bot", { username, displayName: display_name }),
+  botManagerList: (account: BotAccount): Promise<BotSummary[]> => invoke("bot_manager_list", { account }),
+  botManagerRegister: (account: BotAccount, username: string, displayName: string, operation: "create" | "rotate"): Promise<BotInfo> => invoke("bot_manager_register", { account, username, displayName, operation }),
+  botManagerToken: (account: BotAccount, username: string): Promise<string | null> => invoke("bot_manager_token", { account, username }),
+  botManagerDelete: (account: BotAccount, username: string): Promise<void> => invoke("bot_manager_delete", { account, username }),
+
   listBots:           (): Promise<BotInfo[]>                                           => invoke("list_bots"),
   gamesSearch:        (q: string): Promise<{ id: string; name: string; has_icon: boolean }[]> => invoke("games_search", { q }),
   gameIcon:           (id: string): Promise<string | null>                              => invoke("game_icon", { id }),
@@ -273,11 +293,11 @@ export const api = {
   saveTempFile:       (name: string, bytes: number[]): Promise<string>                  => invoke("save_temp_file", { name, bytes }),
   /** Raw bytes onto a file in tmp/ (a recording, piece by piece): `name` starts one, `path` appends. */
   /** Voice-to-text (stt.rs): the model is downloaded once, then works offline. */
-  sttStatus:          (): Promise<{ supported: boolean; ready: boolean; size: number; downloading: boolean }> => invoke("stt_status"),
-  sttDownload:        (): Promise<void>                                 => invoke("stt_download"),
-  sttDelete:          (): Promise<void>                                 => invoke("stt_delete"),
+  sttStatus:          (model?: string): Promise<{ supported: boolean; ready: boolean; legacy: boolean; size: number; downloading: boolean }> => invoke("stt_status", { model }),
+  sttDownload:        (model?: string): Promise<void>                                 => invoke("stt_download", { model }),
+  sttDelete:          (model?: string): Promise<void>                                 => invoke("stt_delete", { model }),
   /** 16 kHz mono s16le samples as the raw body. */
-  sttTranscribe:      (pcm: Uint8Array): Promise<string>                => invoke("stt_transcribe", { pcm: Array.from(pcm) }),
+  sttTranscribe:      (pcm: Uint8Array, language: string | null = null, model?: string): Promise<string> => invoke("stt_transcribe", { pcm: Array.from(pcm), language, model }),
   onSttProgress:      (fn: (p: { done: number; total: number }) => void) => listen<{ done: number; total: number }>("aqua://stt-progress", (e) => fn(e.payload)),
   tempAppend:         (bytes: Uint8Array, at: { name?: string; path?: string }): Promise<string> =>
     invoke("temp_append", bytes, { headers: { "x-name": at.name ?? "", "x-path": at.path ?? "" } }),
@@ -286,7 +306,7 @@ export const api = {
   /** My share of the relay (quota.rs): level, limits, use; null — no quotas there. */
   serverQuota:        (): Promise<ServerQuota | null>                     => invoke("server_quota"),
   /** Bot constructor: the bot's spec on the relay (botmaker.rs). */
-  botSpec:            (username: string, op: "get" | "put" | "delete", spec?: unknown): Promise<unknown> => invoke("bot_spec", { username, op, spec: spec ?? null }),
+  botSpec: (username: string, op: "get" | "put" | "delete", spec?: unknown, account?: BotAccount): Promise<unknown> => invoke("bot_spec", { username, op, spec: spec ?? null, account: account ?? null }),
   startChatWith:      (peer_username: string, first_message: string): Promise<ChatSummary> => invoke("start_chat_with", { peerUsername: peer_username, firstMessage: first_message }),
 
   // Groups / supergroups / channels
@@ -316,12 +336,15 @@ export const api = {
   deleteMessagesLocal: (peerId: string, ids: string[]): Promise<number> => invoke("delete_messages_local", { peerId, ids }),
   messageKeys: (peerId: string, ids: string[]): Promise<{ id: string; key: string; author: string; preview: string; at?: number | null }[]> => invoke("message_keys", { peerId, ids }),
   deleteChat:         (peerId: string): Promise<void> => invoke("delete_chat", { peerId }),
-  markChatRead:       (peerId: string): Promise<void> => invoke("mark_chat_read", { peerId }),
+  markChatRead:       (peerId: string, clearMentions = true): Promise<void> => invoke("mark_chat_read", { peerId, clearMentions }),
+  markVisibleMentions: (peerId: string, ids: string[], account: string, dataDir: string): Promise<void> => invoke("mark_visible_mentions", { peerId, ids, account, dataDir }),
   attachFile:         (peer_id: string, file_path: string, caption?: string): Promise<AttachResult>  => invoke("attach_file", { peerId: peer_id, filePath: file_path, caption: caption || null }),
   /** Re-send a file with a "Forwarded from" header (JSON). */
   forwardFile:        (peer_id: string, file_path: string, header: string | null, category?: string | null): Promise<AttachResult> => invoke("forward_file", { peerId: peer_id, filePath: file_path, header, category: category ?? null }),
   attachFileAs:       (peerId: string, filePath: string, mode: "file" | "media" | "compressed" | "live" | "live-loop" | "live-bounce" | "once", caption?: string): Promise<AttachResult> => invoke("attach_file_as", { peerId, filePath, mode, caption: caption || null }),
-  attachBytes:        (peerId: string, name: string, mime: string, bytes: number[], caption?: string): Promise<AttachResult> => invoke("attach_bytes", { peerId, name, mime, bytes, caption: caption || null }),
+  sendEditedVideo: (peerId: string, filePath: string, startMs: number, endMs: number | null, mute: boolean, rotation: number, caption?: string): Promise<AttachResult> =>
+    invoke("send_edited_video", { peerId, filePath, startMs, endMs, mute, rotation, caption: caption ?? null }),
+  attachBytes:        (peerId: string, name: string, mime: string, bytes: number[], caption?: string, viewSeconds: number | null = null): Promise<AttachResult> => invoke("attach_bytes", { peerId, name, mime, bytes, caption: caption || null, viewSeconds }),
   downloadFile:       (peer_id: string, message_id: string): Promise<DownloadResult> => invoke("download_file", { peerId: peer_id, messageId: message_id }),
   /** A video sealed in pieces: a URL that plays while it downloads (saved when done). */
   streamFile:         (peerId: string, messageId: string): Promise<string> => invoke("stream_file", { peerId, messageId }),
@@ -363,14 +386,18 @@ export const api = {
   /** The on-device detector's look at a local picture (src/nsfw.rs); null: not a picture it reads. */
   nsfwCheck:          (path: string): Promise<{ explicit: boolean; level: number } | null> => invoke("nsfw_check", { path }),
   restoreStoryFile:   (media: ArticleMedia, local?: string): Promise<boolean>      => invoke("restore_story_file", { media, local: local ?? null }),
-  prepareBannerVideo: (path: string): Promise<string>                                  => invoke("prepare_banner_video", { path }),
+  prepareBannerVideo: (path: string, square = false, cropX?: number, cropY?: number): Promise<string> => invoke("prepare_banner_video", { path, square, cropX, cropY }),
   gpuStatus:          (): Promise<GpuStatus> => invoke("gpu_status"),
   setDmabuf:          (on: boolean): Promise<void> => invoke("set_dmabuf", { on }),
   confirmDmabuf:      (): Promise<void> => invoke("confirm_dmabuf"),
   restartApp:         (): Promise<void> => invoke("restart_app"),
   serverPing:         (url: string, via?: string): Promise<number> => invoke("server_ping", { url, via: via ?? null }),
   accountsList:       (): Promise<AccountSlot[]> => invoke("accounts_list"),
-  accountSwitch:      (slot: string, store: string): Promise<{ slot: string; store: string | null }> => invoke("account_switch", { slot, store }),
+  accountSwitch: async (slot: string, store: string): Promise<{ slot: string; store: string | null }> => {
+    chatListSnapshots.suspend();
+    try { return await invoke("account_switch", { slot, store }); }
+    catch (e) { chatListSnapshots.resume(); throw e; }
+  },
   accountBoot:        (owner: string | null, store: string): Promise<{ slot: string; store: string | null }> => invoke("account_boot", { owner, store }),
   accountForget:      (slot: string): Promise<void> => invoke("account_forget", { slot }),
   appRelaunch:        (): Promise<void> => invoke("app_relaunch"),
@@ -388,6 +415,7 @@ export const api = {
   listSounds:         (): Promise<{ id: string; name: string; path: string }[]>    => invoke("list_sounds"),
   saveSound:          (name: string, bytes: number[]): Promise<{ id: string; name: string; path: string }> => invoke("save_sound", { name, bytes }),
   deleteSound:        (id: string): Promise<void>                                  => invoke("delete_sound", { id }),
+  writeAceFile:       (path: string, bytes: number[]): Promise<void>                => invoke("write_theme_file", { path, bytes }),
   writeThemeFile:     (path: string, text: string): Promise<void>                   => invoke("write_theme_file", { path, text }),
   readThemeFile:      (path: string): Promise<ArrayBuffer>                               => invoke("read_theme_file", { path }),
   prepareBluetooth: (): Promise<void> => invoke("mesh_prepare_bluetooth"),
@@ -402,6 +430,12 @@ export const api = {
   // Voice & video messages (recorded in-browser → bytes sent to Rust → encrypted via attach pipeline)
   sendVoiceMessage:   (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_voice_message", { peerId: peer_id, name, mime, bytes }),
   sendCircleVideo:    (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_circle_video",  { peerId: peer_id, name, mime, bytes }),
+  beginCircleVideoUpload: (): Promise<string> => invoke("begin_circle_video_upload"),
+  appendCircleVideoUploadChunk: (id: string, name: string, offset: number, bytes: number[]): Promise<number> =>
+    invoke("append_circle_video_upload_chunk", { id, name, offset, bytes }),
+  cancelCircleVideoUpload: (id: string): Promise<void> => invoke("cancel_circle_video_upload", { id }),
+  finishCircleVideoUpload: (peer_id: string, id: string, name: string, mime: string, size: number, transcript?: string | null, account?: string, dataDir?: string): Promise<AttachResult> =>
+    invoke("finish_circle_video_upload", { peerId: peer_id, id, name, mime, size, transcript: transcript ?? null, account: account ?? null, dataDir: dataDir ?? null }),
   sendEditedImage:    (peer_id: string, name: string, mime: string, bytes: number[]): Promise<AttachResult> => invoke("send_edited_image",  { peerId: peer_id, name, mime, bytes }),
 
   // Sticker editor: save a user-created sticker PNG into the local
@@ -490,3 +524,6 @@ export function bytesToDataUrl(bytes: number[], mime: string): string {
   const b64 = btoa(parts.join(""));
   return `data:${mime};base64,${b64}`;
 }
+
+export interface BotAccount { username: string; data_dir: string; server_url: string }
+export interface BotSummary { username: string; display_name: string; hint: string; token_available: boolean }

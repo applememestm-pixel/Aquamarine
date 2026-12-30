@@ -27,6 +27,7 @@
 #![deny(rust_2018_idioms)]
 #![warn(missing_debug_implementations)]
 
+pub mod avatar;
 pub mod crypto;
 pub mod keys;
 pub mod x3dh;
@@ -44,3 +45,5 @@ pub use ratchet::{DoubleRatchet, Header, RatchetError};
 pub use session::{Session, SessionError};
 pub use wire::{BundleUpload, Envelope, InitialMessage, PayloadKind, RelayMessage};
 pub use x3dh::{x3dh_initiator, x3dh_responder, X3DHError};
+
+pub mod sticker_publication;

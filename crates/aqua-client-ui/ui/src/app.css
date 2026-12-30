@@ -21,6 +21,10 @@
   --border:         rgba(255,255,255,0.055);
   --border-strong:  rgba(255,255,255,0.11);
 
+  /* Common semantic aliases for system and call dialogs. */
+  --surface: var(--bg-surface-solid,var(--bg-surface));
+  --text: var(--fg);
+  --accent-fg: var(--on-accent,#10141a);
   --fg:             #E6EBF5;
   --fg-muted:       #8892A6;
   --fg-dim:         #5C6478;
@@ -109,8 +113,7 @@ html.wk-lowfx .messages .bubble,
 html.wk-lowfx .messages .bubble.code {
   box-shadow: 0 1px 0 rgba(0,0,0,0.35) !important;
 }
-/* Without the blur, see-through panels would show the text behind them. */
-html.phone.wk-lowfx { --glass-a: 95% !important; }
+/* Low-effects mode removes blur (below), never overrides the user’s opacity. */
 html.wk-lowfx *,
 html.wk-lowfx *::before,
 html.wk-lowfx *::after {
@@ -149,6 +152,8 @@ html.wk-lowfx .eq i:nth-child(3) { transform: scaleY(0.75); }
   overflow: hidden;
   border-top: 1px solid var(--border-strong);
 }
+.chat-tab { display: contents; }
+.chat-tab[hidden] { display: none; }
 @media (max-width: 960px) {
   .app { grid-template-columns: 68px var(--list-w, 300px) 1fr; }
 }
@@ -162,15 +167,14 @@ html.wk-lowfx .eq i:nth-child(3) { transform: scaleY(0.75); }
   .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .app > .main-pane { grid-column: 1 !important; grid-row: 1 !important; }
   /* Single column: show either the chat list or the open conversation. */
-  body.chat-open .list { display: none; }
+  body.chat-open:not(.chat-moving) .chat-tab > .list { visibility: hidden; pointer-events: none; grid-column: 1; grid-row: 1; }
+  body.chat-open .app > .main-pane { position: relative; z-index: 2; }
+  body.chat-moving .chat-tab > .list { grid-column: 1; grid-row: 1; pointer-events: none; }
+  body.chat-exiting .app > .main-pane { pointer-events: none; }
   body:not(.chat-open) .main-pane { display: none; }
-  /* The side rail becomes a bottom tab bar (styled in NavRail.svelte);
-     it's hidden while a chat is open to maximise the conversation. */
-  body.chat-open .app:not(.music-active) > .rail { display: none; }
-  body.settings-open .app > .rail { display: none; }
-  /* The tab bar floats over the lists (they scroll under it); each list
-     keeps room at its end so the last row clears the bar. */
-  .app > .panel .list { padding-bottom: calc(72px + var(--sab, env(safe-area-inset-bottom, 0px))); }
+  .app:has(> .drawer-page-trigger) > .panel > .head { padding-inline-start: 52px; }
+  .app:has(> .drawer-page-trigger) .desktop-list .m-title { padding-inline-start: 52px; }
+  .app > .panel .list { padding-bottom: var(--sab, env(safe-area-inset-bottom, 0px)); }
   /* Phones draw edge-to-edge: keep content out from under the status bar,
      the notch and the gesture bar. */
   body {
@@ -193,35 +197,21 @@ html.phone.call-strip body, html.phone.gcall-strip body {
 }
 /* Both at once (a call came in during a voice chat): two bars. */
 html.phone.call-strip.gcall-strip body { padding-top: calc(var(--sat, env(safe-area-inset-top, 0px)) + 104px); }
-/* Phones: the conversation slides in over the list, and back. */
-@media (max-width: 720px) and (prefers-reduced-motion: no-preference) {
-  body.chat-open .main-pane { animation: aq-slide-in .28s var(--ease-out); }
-  body:not(.chat-open) .list { animation: aq-slide-back .26s var(--ease-out); }
+/* Aqua owns its UI chrome at every page zoom. Hide the browser's native
+   scrollbars (including the document viewport), not the scroll containers:
+   wheel, keyboard, touch, selection, and programmatic scrolling stay native.
+   The gutter reset also removes space reserved by component-local styles.
+   Real app-drawn controls (sliders, timelines, buttons) are unaffected. */
+html, html * {
+  scrollbar-width: none !important;
+  scrollbar-gutter: auto !important;
+  scrollbar-color: transparent transparent !important;
 }
-
-/* Scrollbars — thin, themed, rounded, and invisible until the pointer is
-   over the area they scroll (they used to be always on, a grey stripe). */
-*::-webkit-scrollbar { width: 8px; height: 8px; }
-*::-webkit-scrollbar-thumb {
-  background: transparent;
-  border-radius: calc(8px * var(--rk, 1));
-  border: 2px solid transparent;
-  background-clip: padding-box;
-  transition: background 0.15s ease;
+html::-webkit-scrollbar, html *::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
 }
-*:hover::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--fg-dim) 40%, transparent);
-  background-clip: padding-box;
-}
-*::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--accent) 70%, transparent);
-  background-clip: padding-box;
-}
-*::-webkit-scrollbar-track { background: transparent; }
-*::-webkit-scrollbar-corner { background: transparent; }
-/* Firefox */
-* { scrollbar-width: thin; scrollbar-color: transparent transparent; }
-*:hover { scrollbar-color: color-mix(in srgb, var(--fg-dim) 40%, transparent) transparent; }
 
 /* ---- Suppress Chromium/webview chrome ----
    No text caret/selection on UI chrome, no native image drag ghost,
@@ -248,6 +238,8 @@ input, textarea, .bubble, .art-md, .msg-col, [contenteditable],
 :root {
   --ease-out: cubic-bezier(.2, .8, .2, 1);
   --ease-spring: cubic-bezier(.2, .9, .25, 1.12);
+  --motion-quick: 120ms;
+  --motion-screen: 170ms;
 }
 button, a, input, select, textarea {
   transition-property: background-color, color, border-color, box-shadow, opacity, scale;
@@ -263,6 +255,8 @@ html.wk-lowfx :is(button, a, input, select, textarea) {
    then grows" right after the button's own press. */
 @keyframes aq-pop-spring { from { opacity: 0; transform: translateY(12px); } }
 @keyframes aq-fade { from { opacity: 0; } }
+@keyframes aq-reveal { from { opacity: .72; } }
+@keyframes aq-rise { from { opacity: .55; translate: 0 6px; } }
 @keyframes aq-slide-in { from { opacity: .4; transform: translateX(36px); } }
 @keyframes aq-slide-back { from { opacity: .4; transform: translateX(-28px); } }
 @media (prefers-reduced-motion: no-preference) {
@@ -275,6 +269,9 @@ html.wk-lowfx :is(button, a, input, select, textarea) {
   /* Opacity only: a transform here overrode menus centred with one, and they
      jumped into place when the animation ended. */
   html:not(.wk-lowfx) :is([role="menu"], [role="listbox"]) { animation: aq-fade .14s var(--ease-out); }
+  html.phone.wk-lowfx :where([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]):where(:not([data-motion])) {
+    animation: aq-reveal var(--motion-quick) var(--ease-out);
+  }
 }
 
 /* Focus */
@@ -395,9 +392,7 @@ input[type="checkbox"]:disabled, input[type="radio"]:disabled { opacity: .5; cur
 @media (max-width: 720px) { :root { --tb-h: 0px; } }
 html.phone { --tb-h: 0px; }
 
-/* Middle-button autoscroll anchor (lib/autoscroll.ts). */
-/* Middle-button autoscroll: the pointer itself turns into the scroll badge
-   (bright arrow = the way it's scrolling); a faint dot marks where it began. */
+/* Middle-button autoscroll: the brighter cursor arrow shows the direction. */
 html.autoscrolling, html.autoscrolling * { cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%230A0C14' fill-opacity='.72' stroke='%23fff' stroke-width='2'/><circle cx='16' cy='16' r='2' fill='%2300E5C7'/><path d='M16 6l5 6H11z' fill='%23fff' fill-opacity='.45'/><path d='M16 26l-5-6h10z' fill='%23fff' fill-opacity='.45'/></svg>") 16 16, all-scroll !important; user-select: none !important; }
 html.autoscrolling.as-up, html.autoscrolling.as-up * { cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%230A0C14' fill-opacity='.72' stroke='%23fff' stroke-width='2'/><circle cx='16' cy='16' r='2' fill='%2300E5C7'/><path d='M16 6l5 6H11z' fill='%23fff' fill-opacity='1'/><path d='M16 26l-5-6h10z' fill='%23fff' fill-opacity='.45'/></svg>") 16 16, all-scroll !important; }
 html.autoscrolling.as-down, html.autoscrolling.as-down * { cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%230A0C14' fill-opacity='.72' stroke='%23fff' stroke-width='2'/><circle cx='16' cy='16' r='2' fill='%2300E5C7'/><path d='M16 6l5 6H11z' fill='%23fff' fill-opacity='.45'/><path d='M16 26l-5-6h10z' fill='%23fff' fill-opacity='1'/></svg>") 16 16, all-scroll !important; }
@@ -406,12 +401,10 @@ html.autoscrolling.as-down, html.autoscrolling.as-down * { cursor: url("data:ima
 .soft-render * { box-shadow: none !important; text-shadow: none !important; }
 .soft-render *, .soft-render *::before, .soft-render *::after { transition-duration: 0s !important; }
 
-/* Phones: thin overlay-like scrollbars (a 10 px gutter eats the edge), and
-   nothing scrolls sideways — a page that "wobbles" left and right under the
-   thumb feels broken. Rows that don't fit wrap or become drop-downs. */
+/* Phones: nothing scrolls sideways at the page level — a page that
+   "wobbles" left and right under the thumb feels broken. Explicit horizontal
+   scrollers keep their existing overflow rules. */
 @media (max-width: 720px) {
-  *::-webkit-scrollbar { width: 3px; height: 3px; }
-  *::-webkit-scrollbar-thumb { border: none; }
   [role="dialog"], .content, .panel, .list { overscroll-behavior-x: none; }
 }
 
@@ -437,6 +430,23 @@ html.autoscrolling.as-down, html.autoscrolling.as-down * { cursor: url("data:ima
   :is(.backdrop, .modal-bg, .pm-veil):has(> [data-phone-full]) { padding: 0 !important; }
 }
 
+/* Theme editor: fade the control fill, never the label or icon. Scope to
+   app action controls; swatches, avatars, media, destructive/recording controls
+   and hover state indicators retain their independent meaning. */
+html :is(button.fab,button.mini-btn.primary,button.cf-btn.ok:not(.danger),button.rec-send,.lock button.primary,.sheet.login button.primary,dialog button.policy) { color:var(--on-accent,#111) !important; }
+html.phone button.send-btn:not(.media-btn):not(.recording) { color:var(--on-accent,#111) !important; }
+html.button-transparency :is(button.fab,button.mini-btn.primary,button.cf-btn.ok:not(.danger),button.rec-send,dialog button.policy) {
+  background:var(--button-accent-fill) !important; color:var(--button-accent-fg,var(--fg)) !important;
+  border:1px solid color-mix(in srgb,var(--accent) 65%,var(--border-strong)) !important;
+}
+html.button-transparency :is(button.fab-cam,button.mini-btn:not(.primary),button.rec-pause,button.send-btn:not(.recording)) {
+  background:var(--button-neutral-fill) !important; border:1px solid var(--border-strong) !important;
+}
+html.button-transparency.phone button.send-btn:not(.media-btn):not(.recording) {
+  background:var(--button-accent-fill) !important; color:var(--button-accent-fg,var(--fg)) !important;
+  border:1px solid color-mix(in srgb,var(--accent) 65%,var(--border-strong)) !important;
+}
+
 /* Settings → Appearance → See-through menus: frosted glass for menus,
    pop-ups and dialogs. --menu-alpha is how solid they stay. */
 html.glass-menus :is(.ctx-menu, .chat-ctx, .room-menu, .attach-pop, .plus-pop, [role="menu"],
@@ -448,7 +458,7 @@ html.glass-menus :is(.ctx-menu, .chat-ctx, .room-menu, .attach-pop, .plus-pop, [
 }
 /* Inner cards stay a touch more solid so text keeps its contrast. */
 html.glass-menus :is([role="dialog"][aria-modal="true"], .pm) :is(.card, .group, .pm-sel) {
-  background: color-mix(in srgb, var(--bg-surface) calc(var(--menu-alpha, 70%) + 10%), transparent) !important;
+  background: color-mix(in srgb, var(--bg-surface-solid,var(--bg-surface)) calc(var(--menu-alpha, 70%) + 10%), transparent) !important;
 }
 /* WebKitGTK paints blur on the CPU: keep the see-through, skip the blur. */
 html.wk-lowfx.glass-menus :is(.ctx-menu, .chat-ctx, .room-menu, .attach-pop, .plus-pop, [role="menu"],
@@ -478,19 +488,11 @@ html.ps-calls .stage *, html.ps-calls .stage *::before, html.ps-calls .stage *::
    Telegram — no × on them (lib/back.ts closes them, data-x marks the
    buttons it presses). iOS has no Back, so it keeps them. */
 html.android [data-x]:not([data-keep-x]) { display: none !important; }
-/* Phones: no scrollbars taking room (a styled one isn't an overlay — it
-   took a strip at the right and the bottom of the whole window, and
-   full-screen panels stopped short of the edges), and the window itself
-   never scrolls. */
+/* Phones: the window itself never scrolls; inner scrollers still do. */
 html.phone { overflow: hidden; }
-html.phone, html.phone * { scrollbar-width: none !important; }
-html.phone ::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
 
 /* Power saving → Particles: the ambient glows behind the app stay still. */
 html.ps-particles body::before, html.ps-particles body::after { animation: none !important; }
-
-/* Our middle-button auto-scroll (main.ts): only the cursor shows it. */
-html.aq-autoscroll, html.aq-autoscroll * { cursor: all-scroll !important; user-select: none !important; }
 
 /* Press feedback everywhere (the send button already had it): buttons give
    a little under the finger and spring back. The `scale` property adds to
@@ -508,3 +510,10 @@ html.lb-open aside.rail { visibility: hidden; pointer-events: none; }
 /* Calmer look (Telegram): no neon glow around buttons, rings and text —
    it made half the interface look over-decorated. Colours stay. */
 :root { --accent-glow: transparent !important; }
+
+/* Shared control geometry. Keep the semantic native focus and keyboard model. */
+:root { --aq-control-radius:calc(12px * var(--rk,1)); --aq-field-height:44px; --aq-gap:12px; }
+button, [role=button] { touch-action:manipulation; -webkit-tap-highlight-color:transparent; }
+button:focus-visible, [role=button]:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+button:disabled { cursor:default; }
+@media (prefers-reduced-motion:reduce) { button:active { transition:none !important; } }

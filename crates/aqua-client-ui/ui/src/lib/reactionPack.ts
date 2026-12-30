@@ -1,5 +1,5 @@
 /**
- * Reactions use the "eltaller47" Telegram custom-emoji pack by default.
+ * Plain Unicode is preserved. Pack reactions explicitly identify their artwork.
  *
  * A reaction is a string. Pack reactions are `ce:eltaller47/<file>|<emoji>`
  * — the part after `|` is the plain emoji, so someone without the pack
@@ -14,6 +14,8 @@
 import { writable, get } from "svelte/store";
 import { api, assetUrl } from "./tauri";
 import type { StickerItem } from "./types";
+import { emojiFonts, emojiFontStatus, isEmojiFontPack, validEmojiStyle, loadFullEmojiFont } from "./emojiFonts";
+export { emojiFonts };
 
 export const REACTION_PACK = "eltaller47";
 export const REACTION_PACK_LINK = "https://t.me/addemoji/eltaller47";
@@ -78,6 +80,42 @@ export function parseReaction(r: string): { file: string | null; emoji: string; 
  */
 export interface EmojiPack { name: string; title: string; items: ReactionItem[] }
 export const emojiPacks = writable<EmojiPack[]>([]);
+const savedEmojiStyle = (() => {
+  try { const style = localStorage.getItem("aqua.emojiStyle") || "system"; return validEmojiStyle(style) ? style : "system"; }
+  catch { return "system"; }
+})();
+export const emojiStyle = writable(isEmojiFontPack(savedEmojiStyle) ? "system" : savedEmojiStyle);
+let committingStyle = 0;
+export async function chooseEmojiStyle(style: string): Promise<boolean> {
+  if (!validEmojiStyle(style)) return false;
+  const run = ++committingStyle;
+  emojiFontStatus.set({ pending: isEmojiFontPack(style) ? style : "", error: "" });
+  try {
+    if (isEmojiFontPack(style)) await loadFullEmojiFont(style);
+    if (run !== committingStyle) return false;
+    emojiStyle.set(style);
+    try { localStorage.setItem("aqua.emojiStyle", style); } catch { /* private mode */ }
+    emojiFontStatus.set({ pending: "", error: "" });
+    return true;
+  } catch {
+    if (run === committingStyle) emojiFontStatus.set({ pending: "", error: style });
+    return false; // old working choice stays active
+  }
+}
+if (isEmojiFontPack(savedEmojiStyle)) void chooseEmojiStyle(savedEmojiStyle);
+let graphemes: Intl.Segmenter | undefined;
+export function emojiRuns(text: string) {
+  if (!/[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(text) || !Intl.Segmenter) return [{ text, emoji: false }];
+  graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  const runs: {text:string; emoji:boolean}[] = [];
+  for (const {segment} of graphemes.segment(text)) {
+    const emoji = /[\p{Extended_Pictographic}\p{Regional_Indicator}\u20e3]/u.test(segment);
+    const prev = runs.at(-1);
+    if (!emoji && prev && !prev.emoji) prev.text += segment;
+    else runs.push({text:segment, emoji});
+  }
+  return runs;
+}
 
 export async function loadEmojiPacks(): Promise<void> {
   try {
@@ -138,13 +176,13 @@ export function reactionSource(r: string): { pack: string; title: string; local:
 }
 
 /** Image/animation URL for a reaction, or null if it's a plain emoji / unknown file. */
-export function reactionUrl(r: string, items = get(reactionPack).items): { url: string; mime: string } | null {
+export function reactionUrl(r: string, items = get(reactionPack).items, style = get(emojiStyle)): { url: string; mime: string } | null {
   const { file, pack } = parseReaction(r);
   if (!file) {
-    // A plain emoji next to the pixel-art pack stood out: the pack's own
-    // picture for it if there is one.
-    if (!items.length || !r || r.length > 16) return null;
-    const same = items.find((i) => strip(i.emoji) === strip(r));
+    if (!r || r.length > 16 || !style.startsWith("pack:")) return null;
+    const name = style.slice(5);
+    const set = name === REACTION_PACK ? items : get(emojiPacks).find(p => p.name === name)?.items;
+    const same = set?.find(i => strip(i.emoji) === strip(r));
     if (same) return { url: same.url, mime: same.mime };
     return null;
   }
@@ -165,14 +203,8 @@ export function reactionUrl(r: string, items = get(reactionPack).items): { url: 
 }
 
 /** The quick reactions, in order, drawn from the pack when available. */
-export function quickReactions(items = get(reactionPack).items): string[] {
-  if (!items.length) return DEFAULT_REACTIONS;
-  const out: string[] = [];
-  for (const d of DEFAULT_REACTIONS) {
-    const hit = items.find((i) => strip(i.emoji) === strip(d) && !out.includes(i.token));
-    out.push(hit ? hit.token : d);
-  }
-  return out;
+export function quickReactions(_items?: ReactionItem[]): string[] {
+  return [...DEFAULT_REACTIONS];
 }
 
 function fromLibraryItems(items: StickerItem[]): ReactionItem[] {

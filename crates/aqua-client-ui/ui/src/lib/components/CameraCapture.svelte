@@ -1,6 +1,8 @@
 <script module lang="ts">
   import { writable } from "svelte/store";
-  interface Ask { resolve: (path: string | null) => void; gallery: boolean }
+  import { resolveCapturePaths } from "../captureSeries";
+  import type { CollageCount } from "../storyCollage";
+  interface Ask { storyLayout?: { count: CollageCount | null }; series?: string[]; limit?: number; resolve: (path: string | null) => void; gallery: boolean }
   const pending = writable<Ask | null>(null);
   /**
    * The camera in the app (Telegram / AyuGram): tap the shutter for a
@@ -8,6 +10,17 @@
    * then goes through the usual send sheet: caption, compress, edit), or
    * null when closed.
    */
+  export async function captureSession(limit = 10, gallery = false): Promise<string[]> {
+    const series: string[] = [];
+    const result = await new Promise<string | null>((resolve) => pending.set({resolve, gallery, series, limit}));
+    return resolveCapturePaths(result, series);
+  }
+  export async function captureStorySession(): Promise<{paths: string[]; collageCount: CollageCount | null}> {
+    const series: string[] = [];
+    const storyLayout: {count: CollageCount | null} = {count:null};
+    const result = await new Promise<string | null>((resolve) => pending.set({resolve, gallery:true, series, limit:10, storyLayout}));
+    return {paths:resolveCapturePaths(result, series), collageCount:storyLayout.count};
+  }
   export function openCamera(opts: { gallery?: boolean } = {}): Promise<string | null> {
     return new Promise((resolve) => pending.set({ resolve, gallery: !!opts.gallery }));
   }
@@ -20,6 +33,7 @@
   import { startRecorder, VIDEO_TYPES, extFor } from "../recorder";
   import { IS_MOBILE } from "../platform";
   import { showToast } from "./Toast.svelte";
+  import { appendCapturedPhoto } from "../captureSeries";
 
   let video = $state<HTMLVideoElement | null>(null);
   let stream: MediaStream | null = null;
@@ -28,6 +42,15 @@
   let recording = $state(false);
   let secs = $state(0);
   let busy = $state(false);
+  let sequence = $state(false);
+  let storyCount = $state<CollageCount | null>(null);
+  function setStoryLayout(count: CollageCount | null) {
+    const session = $pending;
+    if (!session?.storyLayout || taken || busy || recording) return;
+    storyCount = count; session.storyLayout.count = count;
+    session.limit = count ?? 10; sequence = count !== null;
+  }
+  let taken = $state(0);
   let flash = $state(false);
   let recorder: MediaRecorder | null = null;
   let chunks: Blob[] = [];
@@ -175,13 +198,15 @@
     stop();
     busy = false;
     secs = 0;
+    taken = 0; sequence = false; storyCount = null;
     pending.set(null);
     a?.resolve(path);
   }
   const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
 
   async function photo() {
-    if (!video || !video.videoWidth || busy) return;
+    const session = $pending;
+    if (!session || !video || !video.videoWidth || busy) return;
     busy = true;
     flash = true;
     setTimeout(() => (flash = false), 180);
@@ -199,9 +224,17 @@
       g.drawImage(video, 0, 0);
     }
     const blob = await new Promise<Blob | null>((r) => c.toBlob(r, "image/jpeg", 0.92));
+    if ($pending !== session) return;
     if (!blob) { busy = false; return; }
     try {
-      finish(await api.saveTempFile(`photo-${stamp()}.jpg`, Array.from(new Uint8Array(await blob.arrayBuffer()))));
+      const path = await api.saveTempFile(`photo-${stamp()}-${taken}.jpg`, Array.from(new Uint8Array(await blob.arrayBuffer())));
+      if (session !== $pending) return;
+      if (!sequence || !session.series) { finish(path); return; }
+      const added = appendCapturedPhoto(session.series, path, session.limit ?? 10);
+      session.series.splice(0, session.series.length, ...added.paths);
+      taken = added.paths.length;
+      busy = false;
+      if (added.complete) finish(path);
     } catch (e) { err = String(e); busy = false; }
   }
   function record() {
@@ -268,6 +301,7 @@
     if (e.button !== 0 || busy) return;
     if (recording) { stopRec(); return; } // a tap while recording (locked) stops it
     held = false;
+    if (sequence) return;
     holdT = setTimeout(() => { held = true; record(); }, 300);
   }
   function up() {
@@ -355,6 +389,19 @@
       </button>
       {#if recording}<span class="rec"><i></i>{fmt(secs)}</span>{/if}
       <span class="right">
+      {#if $pending.storyLayout && !taken && !recording}
+        <span class="story-layout" role="group" aria-label={$t("Story layout")}>
+          <button class:on={storyCount === null} aria-pressed={storyCount === null} disabled={busy} onclick={() => setStoryLayout(null)}>{$t("Separate")}</button>
+          {#each [2, 3, 4] as count}
+            <button class:on={storyCount === count} aria-pressed={storyCount === count} disabled={busy} aria-label={`${$t("Collage")} ${count}`} onclick={() => setStoryLayout(count as CollageCount)}>{count}</button>
+          {/each}
+        </span>
+      {/if}
+      {#if $pending.series && ($pending.limit ?? 0) > 1 && !recording && (!storyCount || taken > 0)}
+        <button class="series" disabled={busy} aria-pressed={sequence} onclick={() => {
+          if (taken) finish($pending?.series?.[0] ?? null); else sequence = !sequence;
+        }}>{taken ? $t("Done") + " · " + taken : navigator.language.startsWith("ru") ? "Серия" : "Multi-shot"}</button>
+      {/if}
       {#if IS_MOBILE}
         <button class="ic" class:on={dual} disabled={recording} onclick={toggleDual} aria-pressed={dual} aria-label={$t("Both cameras")} title={$t("Both cameras")}>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="13" height="14" rx="2.5"/><rect x="12" y="9" width="9.5" height="10" rx="2.2" fill="currentColor" fill-opacity=".25"/><circle cx="9" cy="10.5" r="2.2"/></svg>
@@ -364,11 +411,11 @@
     </div>
     {#if err}<div class="err">{err}</div>{/if}
     <div class="bottom">
-      <span class="hint">{$t(recording ? "Release or tap to stop" : "Tap for a photo, hold for a video")}</span>
+      <span class="hint">{sequence ? (navigator.language.startsWith("ru") ? "Снимайте по одному кадру" : "Tap for each photo") : $t(recording ? "Release or tap to stop" : "Tap for a photo, hold for a video")}</span>
       <!-- As in a phone's camera: the gallery on one side, the shutter, switching cameras on the other. -->
       <div class="row">
         <span class="side">
-          {#if $pending.gallery}
+          {#if $pending.gallery && !sequence}
             <button class="gal-btn" disabled={recording} onclick={galShow} aria-label={$t("Gallery")} title={$t("Gallery")}>
               {#if galThumb}<img src={galThumb} alt="" />{:else}<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/></svg>{/if}
             </button>
@@ -446,7 +493,10 @@
   .ic { width: 42px; height: 42px; border-radius: 50%; border: none; display: grid; place-items: center; color: #fff; background: rgba(0,0,0,.35); cursor: pointer; }
   .ic:disabled { opacity: .35; }
   .ic.on { background: #fff; color: #000; }
-  .right { display: flex; gap: 10px; }
+  .right { display: flex; gap: 6px; align-items:center; }
+  .story-layout { display:flex; gap:3px; padding:3px; border-radius:18px; background:rgba(0,0,0,.5); }
+  .story-layout button { border:0; border-radius:14px; color:#fff; background:transparent; font:inherit; font-size:12px; padding:7px 8px; }
+  .story-layout button.on { background:#fff; color:#222; }
   .pip { position: absolute; z-index: 2; width: 32%; aspect-ratio: 3 / 4; border-radius: calc(16px * var(--rk, 1)); overflow: hidden; border: 2px solid rgba(255,255,255,.9);
     box-shadow: 0 10px 30px -10px rgba(0,0,0,.7); touch-action: none; cursor: grab; animation: pip-in .25s cubic-bezier(.2,1.1,.3,1); }
   .pip video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -507,4 +557,6 @@
   .g-pick svg { width: 34px; height: 34px; }
   .g-allow { color: var(--accent); padding: 8px; text-align: center; }
   .g-dur { position: absolute; left: 6px; bottom: 6px; font-size: 11px; font-weight: 700; color: #fff; background: rgba(0,0,0,.5); padding: 1px 6px; border-radius: calc(8px * var(--rk, 1)); }
+  .series { border:0; border-radius:22px; background:var(--bg-surface); color:var(--fg); padding:10px 14px; font:inherit; }
+  .series[aria-pressed=true] { background:var(--accent); color:var(--bg-shell); }
 </style>

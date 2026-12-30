@@ -32,6 +32,7 @@
 
 
 <script lang="ts">
+  import { compositedMotionMs } from "../motion";
   import { onBack } from "../back";
   import { t, tr } from "../i18n";
   /**
@@ -88,7 +89,6 @@
   let scroller: HTMLDivElement | undefined = $state();
   let searchEl: HTMLInputElement | undefined = $state();
   let pos = $state({ left: 12, bottom: 80 });
-  let fromRight = $state(false);
   let dropHover = $state(false);
   let menuOpen = $state(false);
   let activeSection = $state("");
@@ -311,21 +311,31 @@
       (document.activeElement as HTMLElement | null)?.blur?.();
       return;
     }
-    const anchor = document.querySelector("[data-emoji-anchor]")?.getBoundingClientRect();
-    const W = 440;
-    if (anchor) {
-      // The button sits at the right of the field (like Telegram): the
-      // panel grows up and to the left from it.
-      const right = anchor.left > window.innerWidth / 2;
-      fromRight = right;
-      pos = {
-        left: Math.max(8, Math.min(right ? anchor.right + 6 - W : anchor.left - 6, window.innerWidth - W - 8)),
-        bottom: Math.max(8, window.innerHeight - anchor.top + 10),
-      };
-    }
     await tick();
     searchEl?.focus();
   }
+
+  $effect(() => {
+    const el = panel;
+    if (!el || phone()) return;
+    const align = () => {
+      const anchor = document.querySelector("[data-emoji-anchor]")?.getBoundingClientRect();
+      if (!anchor) return;
+      // The button sits at the right of the field (like Telegram): the
+      // panel grows up and to the left from it.
+      const width = el.offsetWidth;
+      const right = anchor.left > window.innerWidth / 2;
+      pos = {
+        left: Math.max(8, Math.min(right ? anchor.right + 6 - width : anchor.left - 6, window.innerWidth - width - 8)),
+        bottom: Math.max(8, window.innerHeight - anchor.top + 10),
+      };
+    };
+    align();
+    const observer = new ResizeObserver(align);
+    observer.observe(el);
+    window.addEventListener("resize", align);
+    return () => { observer.disconnect(); window.removeEventListener("resize", align); };
+  });
 
   // Unified item shapes.
   interface CItem { kind: "custom"; key: string; token: string; url: string; mime: string; emoji: string; path: string }
@@ -446,6 +456,7 @@
   // slide over others to switch, release to close (nothing is sent).
   let preview = $state<EItem | SItem | null>(null);
   let holdTimer: ReturnType<typeof setTimeout> | null = null;
+  let holdSince = 0;
   let holdOrigin: { x: number; y: number } | null = null;
   let suppressClick = false;
   const byKey = $derived.by(() => {
@@ -456,6 +467,7 @@
   function holdStart(e: PointerEvent, it: EItem | SItem) {
     if (e.button !== 0) return;
     if (holdTimer) clearTimeout(holdTimer);
+    holdSince = performance.now();
     holdOrigin = { x: e.clientX, y: e.clientY };
     holdTimer = setTimeout(() => {
       holdTimer = null;
@@ -468,16 +480,20 @@
       clearTimeout(holdTimer); holdTimer = null; holdOrigin = null;
     }
     if (!preview) return;
+    if (holdOrigin && Math.hypot(e.clientX - holdOrigin.x, e.clientY - holdOrigin.y) > 10) {
+      holdOrigin = { x: e.clientX, y: e.clientY };
+      holdSince = performance.now();
+    }
     const cell = (document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null)?.closest<HTMLElement>("[data-pk]");
     const it = cell ? byKey.get(cell.dataset.pk ?? "") : null;
-    if (it && it !== preview) preview = it;
+    if (it && it !== preview) { preview = it; holdSince = performance.now(); }
   }
   function holdEnd() {
     if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
     holdOrigin = null;
     if (preview) {
       // Telegram: let go — the sticker stays big with its menu.
-      if (preview.kind !== "unicode") held = preview;
+      if (preview.kind === "sticker" || (preview.kind === "custom" && performance.now() - holdSince >= 3000 && holdSince > 0)) held = preview;
       preview = null;
       // Released over another sticker: no click comes to clear this.
       setTimeout(() => (suppressClick = false), 350);
@@ -502,7 +518,7 @@
   function heldStatus() {
     const h = held; held = null;
     if (h?.kind !== "custom") return;
-    updateProfile({ estatus: h.token, edited: Date.now() });
+    updateProfile({ estatus: h.token.slice(1, -1) + (h.emoji ? "|" + h.emoji : ""), edited: Date.now() });
     void publishMyProfile().then(() => showToast(tr("Emoji status set"))).catch((e) => showToast(String(e)));
   }
   async function heldCopy() {
@@ -607,7 +623,7 @@
     // Far away: hop most of the way at once, glide the last screen (as in Telegram).
     const screen = scroller.clientHeight;
     if (Math.abs(target - from) > screen * 2) scroller.scrollTop = target + (target > from ? -screen : screen);
-    scroller.scrollTo({ top: target, behavior: "smooth" });
+    scroller.scrollTo({ top: target, behavior: compositedMotionMs(100) ? "smooth" : "instant" });
     if (jumping) clearTimeout(jumping);
     jumping = setTimeout(() => { jumping = null; }, 600);
   }
@@ -616,7 +632,7 @@
   $effect(() => {
     const id = activeSection;
     const b = bar?.querySelector<HTMLElement>(`[data-bar="${CSS.escape(id)}"]`);
-    b?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    b?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: compositedMotionMs(100) ? "smooth" : "instant" });
   });
   function onScroll() {
     if (!scroller || jumping) return;
@@ -836,7 +852,6 @@
     class:desktop={!IS_MOBILE}
     class:drop={dropHover}
     class:docked={phone()}
-    class:from-right={fromRight && !phone()}
     style:left="{pos.left}px"
     style:bottom="{pos.bottom}px"
     role="dialog"
@@ -1007,10 +1022,10 @@
     {#if !query}
       <div class="bar-row">
       {#if tab !== "gifs" && sections.length > 1 && !manageOpen}
-      <div class="bar" class:reorder bind:this={bar} onpointermove={barMove} onpointerup={barUp} onpointercancel={barUp}>
+      <div class="bar" role="group" class:reorder bind:this={bar} onpointermove={barMove} onpointerup={barUp} onpointercancel={barUp}>
         {#each sections as sec (sec.id)}
           <button class="bar-btn" data-bar={sec.id} class:active={!reorder && activeSection === sec.id} class:dragging={dragId === sec.id}
-            animate:flip={{ duration: dragId === sec.id ? 0 : 240, easing: cubicOut }}
+            animate:flip={{ duration: dragId === sec.id ? 0 : compositedMotionMs(240), easing: cubicOut }}
             style:translate={dragId === sec.id ? `${dragDx}px 0` : undefined}
             class:fixed={reorder && sec.id === "recent"}
             title={reorder ? $t("Drag to move · ← → keys") : sec.title}
@@ -1097,21 +1112,14 @@
 
   .panel {
     position: fixed; z-index: 95;
-    width: 440px; height: min(560px, 74vh);
+    width: min(440px, calc(100vw - 16px)); height: min(560px, 74vh); box-sizing: border-box;
     display: flex; flex-direction: column;
     background: var(--bg-surface);
     border: 1px solid var(--border-strong);
     border-radius: calc(14px * var(--rk, 1));
     box-shadow: 0 22px 60px -14px rgba(0, 0, 0, 0.65);
     overflow: hidden;
-    animation: pop 0.24s cubic-bezier(.2, .9, .25, 1);
-    transform-origin: bottom left;
-  }
-  .panel.from-right { transform-origin: bottom right; }
-  /* Unfolds from the emoji button, like Telegram's panel. */
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(10px) scale(0.86); clip-path: inset(35% 0 0 0 round 14px); }
-    to { opacity: 1; transform: none; clip-path: inset(0 0 0 0 round 14px); }
+    animation: aq-rise var(--motion-screen) var(--ease-out);
   }
   .panel.drop { border-color: var(--accent); }
   .top { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 0 10px; border-bottom: 1px solid var(--border); }
@@ -1170,15 +1178,16 @@
     padding: 8px 6px 4px; font-size: 12.5px; font-weight: 700; color: var(--fg-dim);
     background: linear-gradient(var(--bg-surface) 70%, transparent);
   }
-  .grid { display: grid; grid-template-columns: repeat(9, 1fr); gap: 0; }
-  .panel.desktop .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .grid.stickers { grid-template-columns: repeat(5, 1fr); gap: 6px; padding: 0 2px; }
+  .grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 0; }
+  .grid.stickers { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; padding: 0 2px; }
   .cell {
     aspect-ratio: 1; border: none; background: transparent; border-radius: calc(8px * var(--rk, 1)); cursor: pointer;
     display: grid; place-items: center; padding: 3px; min-width: 0;
     transition: background-color 140ms ease, transform 180ms var(--ease-out);
   }
-  .cell.e { font-size: 26px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
+  .cell.e { font-size: 22px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
+  .panel.desktop .cell.e { height: 36px; aspect-ratio: auto; }
+  .cell.e > :global(.am) { width: 24px; height: 24px; max-width: 100%; max-height: 100%; }
   .cell.s { padding: 4px; border-radius: calc(10px * var(--rk, 1)); }
   .cell:hover { background: var(--bg-hover); }
   .cell.s:hover { transform: scale(1.06); background: transparent; }
@@ -1227,7 +1236,8 @@
   }
   .bar-btn:hover { opacity: 0.9; filter: none; background: var(--bg-hover); }
   .bar-btn.active { opacity: 1; filter: none; background: var(--accent-soft); }
-  .bar-emoji { font-size: 19px; line-height: 1; }
+  .bar-btn[data-bar] > :global(*) { max-width: 22px; max-height: 22px; }
+  .bar-emoji { font-size: 16px; line-height: 1; }
 
   .empty { padding: 34px 20px; text-align: center; color: var(--fg-muted); font-size: 13px; }
   .empty-big { font-size: 34px; font-weight: 800; color: var(--fg-dim); margin-bottom: 8px; }
@@ -1298,8 +1308,6 @@
     .panel.docked .top { order: 9; justify-content: center; position: relative; padding: 0 44px 2px; border-bottom: none; border-top: 1px solid var(--border); }
     .panel.docked .tabs { justify-content: space-around; }
     .panel.docked .tab { padding: 8px 10px 9px; font-size: 13.5px; }
-    .panel.docked:not(.desktop) .grid { grid-template-columns: repeat(8, 1fr); }
-    .panel.docked:not(.desktop) .grid.stickers { grid-template-columns: repeat(5, 1fr); }
     .panel.docked .more-wrap { position: absolute; right: 10px; }
     .panel.docked .menu { top: auto; bottom: calc(100% + 6px); }
   }

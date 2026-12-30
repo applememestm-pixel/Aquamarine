@@ -1,0 +1,30 @@
+<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; media-src blob:; style-src 'unsafe-inline'">
+<title>Aquamarine — audio call</title><audio id="remote" autoplay></audio>
+<script>
+"use strict";
+let pc, stream, localSent=false, pending=[],localIce=[],closed=false;
+async function init(iceServers){
+ if(closed||!Array.isArray(iceServers))throw Error("invalid ICE configuration");
+ pc=new RTCPeerConnection({iceServers,bundlePolicy:"max-bundle",rtcpMuxPolicy:"require"});
+ pc.onicecandidate=e=>{if(e.candidate&&!closed){const c={type:"ice",candidate:e.candidate.toJSON()};if(localSent)void aquaSignal(c).catch(()=>{});else localIce.push(c)}};
+ pc.ontrack=e=>{if(e.track.kind==="audio"){remote.srcObject=new MediaStream([e.track]);void remote.play().catch(()=>{})}};
+ pc.onconnectionstatechange=()=>{void aquaStatus(pc.connectionState).catch(()=>{})};
+ // The native controller does NOT invoke init until local user explicitly
+ // starts a call or accepts the authenticated incoming offer.
+ const acquired=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true},video:false});
+ if(closed){acquired.getTracks().forEach(t=>t.stop());throw Error("call ended");}
+ stream=acquired;
+}
+async function attach(){const tx=pc.getTransceivers();if(tx.length!==1||tx[0].receiver.track.kind!=="audio")throw Error("not audio-only");
+ await tx[0].sender.replaceTrack(stream.getAudioTracks()[0]);tx[0].direction="sendrecv";}
+async function local(type,desc){await pc.setLocalDescription(desc);await aquaSignal({type,sdp:desc.sdp});localSent=true;for(const c of localIce.splice(0))await aquaSignal(c)}
+async function start(){pc.addTransceiver("audio",{direction:"sendrecv"});await attach();await local("offer",await pc.createOffer())}
+async function receive(sig){
+ if(closed)return;
+ if(sig.type==="offer"){await pc.setRemoteDescription({type:"offer",sdp:sig.sdp});await attach();for(const c of pending.splice(0))await pc.addIceCandidate(c);await local("answer",await pc.createAnswer())}
+ else if(sig.type==="answer"){await pc.setRemoteDescription({type:"answer",sdp:sig.sdp});for(const c of pending.splice(0))await pc.addIceCandidate(c)}
+ else if(sig.type==="ice"){if(pc.remoteDescription)await pc.addIceCandidate(sig.candidate);else if(pending.length<128)pending.push(sig.candidate)}
+}
+function mute(value){for(const t of stream?.getAudioTracks()??[])t.enabled=!value}
+function shutdown(){closed=true;stream?.getTracks().forEach(t=>t.stop());pc?.close();remote.srcObject=null}
+</script>

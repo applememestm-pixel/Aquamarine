@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { ownAvatar } from "../people";
   /**
    * Stories, the way Telegram shows them.
    *
@@ -408,7 +409,7 @@
   }
 
   const nameOf = (u: string) => (u === "" ? $profile.display_name || tr("You") : $chats.find((c) => c.id === u)?.name ?? $peerCards[u]?.display_name ?? u);
-  const avaOf = (u: string) => (u === "" ? $profile.avatar_url ?? "" : $avatars[u] ?? "");
+  const avaOf = (u: string) => (u === "" ? $ownAvatar ?? "" : $avatars[u] ?? "");
   const letterOf = (u: string) => nameOf(u).charAt(0).toUpperCase();
   function ago(at: number): string {
     const m = Math.max(0, Math.round((Date.now() - at) / 60000));

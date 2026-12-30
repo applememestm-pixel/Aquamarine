@@ -7,10 +7,12 @@
 <script lang="ts">
   import { sideResize } from "../sideResize";
   import { t, tr, lang } from "../i18n";
-  import { activeMessages, chats, selectChat } from "../stores";
-  import { knownEvents, parseSpecial, rsvps, ME, type EventMsg } from "../planner";
+  import { activeMessages, activeId, chats, selectChat } from "../stores";
+  import { knownEvents, knownDailies, parseSpecial, rsvps, ME, type EventMsg } from "../planner";
   import { openPlanner } from "./PlannerComposer.svelte";
   import MonthGrid from "./MonthGrid.svelte";
+  import DailyCard from "./DailyCard.svelte";
+  import {dateKey,monthMark,dailyScope,type DailyPlan} from "../daily";
 
   let all = $state(false);
   let day = $state(new Date());
@@ -31,7 +33,17 @@
     }
     return [...out.values()].sort((a, b) => a.at - b.at);
   });
-  let marks = $derived(new Set(list.map((e) => key(new Date(e.at)))));
+  let dailyList=$derived.by(()=>{
+    const chat=$calendarFor;if(!chat)return [];
+    const out=new Map<string,DailyPlan & {chat:string}>();
+    for(const plan of Object.values($knownDailies))if(all||plan.chat===chat)out.set(dailyScope(plan.chat,plan.id),plan);
+    for(const m of $activeId===chat?$activeMessages:[])if(m.kind.type==="text"){
+      const sp=parseSpecial(m.kind.content.text);if(sp?.kind==="daily")out.set(dailyScope(chat,sp.plan.id),{...sp.plan,chat});
+    }
+    return [...out.values()];
+  });
+  let dailyOnDay=$derived(dailyList.filter(p=>p.days.includes(dateKey(day))));
+  let marks = $derived(new Set([...list.map((e) => key(new Date(e.at))), ...dailyList.flatMap(p=>p.days.map(monthMark))]));
   let onDay = $derived(list.filter((e) => key(new Date(e.at)) === key(day)));
   let upcoming = $derived(list.filter((e) => e.at + (e.dur ?? 60) * 60_000 > Date.now()).slice(0, 8));
 
@@ -58,6 +70,13 @@
       <button class="cal-new" onclick={() => openPlanner("event", $calendarFor!, new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime())}>
         ＋ {tr("Event on {d}", { d: day.toLocaleDateString(loc(), { day: "numeric", month: "long" }) })}
       </button>
+      <button class="cal-new cal-daily-new" onclick={()=>openPlanner("tasks",$calendarFor!,day.getTime(),true)}>＋ {$t("Daily tasks")}</button>
+      {#if dailyOnDay.length}
+        <div class="cal-lbl">{$t("Daily tasks")}</div>
+        {#each dailyOnDay as p (dailyScope(p.chat,p.id))}
+          <DailyCard plan={p} chat={p.chat} day={dateKey(day)}/>
+        {/each}
+      {/if}
       {#if onDay.length}
         <div class="cal-lbl">{day.toLocaleDateString(loc(), { weekday: "long", day: "numeric", month: "long" })}</div>
         {#each onDay as e (e.id)}

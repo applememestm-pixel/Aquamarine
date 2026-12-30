@@ -31,10 +31,17 @@ export function startInsets() {
     try { const s = window.AquaInsets?.insets(); return s ? (JSON.parse(s) as Raw) : null; } catch { return null; }
   };
   const px = (n: number) => `${Math.max(0, Math.round(n * 2) / 2)}px`;
+  let widthDip = 0;
   const apply = () => {
     const n = last ?? read();
     if (!n || !(n.w > 0) || !(n.h > 0) || !(innerWidth > 0)) return;
     last = n;
+    // Layout width of the actual native window, independent of page zoom.
+    const dip = Math.round(n.w / (window.devicePixelRatio || 1));
+    if (dip > 0 && dip !== widthDip) {
+      widthDip = dip;
+      window.dispatchEvent(new CustomEvent("aqua-window-width", { detail: dip }));
+    }
     // Device pixels per CSS pixel of the page (the interface scale included).
     const k = n.w / innerWidth;
     const bottomEdge = innerHeight * k; // where the page ends, in device px
