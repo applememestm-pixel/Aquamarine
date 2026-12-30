@@ -108,12 +108,15 @@ async function applyAceTheme(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
   const customColors = {
     "--bg-shell": palette.bg, "--bg-list": palette.bar, "--bg-rail": palette.bar,
     "--bg-input": palette.surface, "--bg-bubble-in": palette.raised,
+    "--bg-surface": palette.surface, "--bg-surface-2": palette.raised,
+    "--border": palette.line, "--border-strong": palette.lineStrong, "--bg-active": palette.active,
     "--fg": palette.text, "--fg-muted": palette.muted, "--fg-dim": palette.muted,
     "--accent": palette.accent, "--accent-2": palette.secondary,
   };
   const changes: Partial<Settings> = {
     mode, themePreset: undefined, customColors,
     density: tokens.density === "compact" ? "compact" : "comfortable",
+    avatarRadius: tokens.avatarShape === "rounded" ? 23 : 50,
     fontScale: tokens.textSize === "large" ? 1.15 : 1,
     corners: tokens.corners === "square" ? 0.35 : tokens.corners === "rounded" ? 1.6 : 1,
     wallpaper: "none", wallpaperPath: undefined, wallpaperCustom: undefined,

@@ -149,6 +149,8 @@ html.wk-lowfx .eq i:nth-child(3) { transform: scaleY(0.75); }
   overflow: hidden;
   border-top: 1px solid var(--border-strong);
 }
+.chat-tab { display: contents; }
+.chat-tab[hidden] { display: none; }
 @media (max-width: 960px) {
   .app { grid-template-columns: 68px var(--list-w, 300px) 1fr; }
 }
@@ -162,7 +164,9 @@ html.wk-lowfx .eq i:nth-child(3) { transform: scaleY(0.75); }
   .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
   .app > .main-pane { grid-column: 1 !important; grid-row: 1 !important; }
   /* Single column: show either the chat list or the open conversation. */
-  body.chat-open .list { display: none; }
+  body.chat-open:not(.chat-exiting) .list { display: none; }
+  body.chat-exiting .main-pane { position: relative; z-index: 80; pointer-events: none; }
+  body.chat-exiting .chat-tab > .list { grid-column: 1; grid-row: 1; }
   body:not(.chat-open) .main-pane { display: none; }
   /* The side rail becomes a bottom tab bar (styled in NavRail.svelte);
      it's hidden while a chat is open to maximise the conversation. */
@@ -195,8 +199,8 @@ html.phone.call-strip body, html.phone.gcall-strip body {
 html.phone.call-strip.gcall-strip body { padding-top: calc(var(--sat, env(safe-area-inset-top, 0px)) + 104px); }
 /* Phones: the conversation slides in over the list, and back. */
 @media (max-width: 720px) and (prefers-reduced-motion: no-preference) {
-  body.chat-open .main-pane { animation: aq-slide-in .28s var(--ease-out); }
-  body:not(.chat-open) .list { animation: aq-slide-back .26s var(--ease-out); }
+  html:not(.wk-lowfx) body.chat-open .main-pane { animation: aq-slide-in .28s var(--ease-out); }
+  html.phone.wk-lowfx body.chat-open:not(.chat-exiting) .main-pane { animation: aq-reveal var(--motion-screen) var(--ease-out); }
 }
 
 /* Scrollbars — thin, themed, rounded, and invisible until the pointer is
@@ -248,6 +252,8 @@ input, textarea, .bubble, .art-md, .msg-col, [contenteditable],
 :root {
   --ease-out: cubic-bezier(.2, .8, .2, 1);
   --ease-spring: cubic-bezier(.2, .9, .25, 1.12);
+  --motion-quick: 120ms;
+  --motion-screen: 170ms;
 }
 button, a, input, select, textarea {
   transition-property: background-color, color, border-color, box-shadow, opacity, scale;
@@ -263,6 +269,8 @@ html.wk-lowfx :is(button, a, input, select, textarea) {
    then grows" right after the button's own press. */
 @keyframes aq-pop-spring { from { opacity: 0; transform: translateY(12px); } }
 @keyframes aq-fade { from { opacity: 0; } }
+@keyframes aq-reveal { from { opacity: .72; } }
+@keyframes aq-rise { from { opacity: .55; translate: 0 6px; } }
 @keyframes aq-slide-in { from { opacity: .4; transform: translateX(36px); } }
 @keyframes aq-slide-back { from { opacity: .4; transform: translateX(-28px); } }
 @media (prefers-reduced-motion: no-preference) {
@@ -275,6 +283,9 @@ html.wk-lowfx :is(button, a, input, select, textarea) {
   /* Opacity only: a transform here overrode menus centred with one, and they
      jumped into place when the animation ended. */
   html:not(.wk-lowfx) :is([role="menu"], [role="listbox"]) { animation: aq-fade .14s var(--ease-out); }
+  html.phone.wk-lowfx :where([role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]):where(:not([data-motion])) {
+    animation: aq-reveal var(--motion-quick) var(--ease-out);
+  }
 }
 
 /* Focus */
@@ -395,9 +406,7 @@ input[type="checkbox"]:disabled, input[type="radio"]:disabled { opacity: .5; cur
 @media (max-width: 720px) { :root { --tb-h: 0px; } }
 html.phone { --tb-h: 0px; }
 
-/* Middle-button autoscroll anchor (lib/autoscroll.ts). */
-/* Middle-button autoscroll: the pointer itself turns into the scroll badge
-   (bright arrow = the way it's scrolling); a faint dot marks where it began. */
+/* Middle-button autoscroll: the brighter cursor arrow shows the direction. */
 html.autoscrolling, html.autoscrolling * { cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%230A0C14' fill-opacity='.72' stroke='%23fff' stroke-width='2'/><circle cx='16' cy='16' r='2' fill='%2300E5C7'/><path d='M16 6l5 6H11z' fill='%23fff' fill-opacity='.45'/><path d='M16 26l-5-6h10z' fill='%23fff' fill-opacity='.45'/></svg>") 16 16, all-scroll !important; user-select: none !important; }
 html.autoscrolling.as-up, html.autoscrolling.as-up * { cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%230A0C14' fill-opacity='.72' stroke='%23fff' stroke-width='2'/><circle cx='16' cy='16' r='2' fill='%2300E5C7'/><path d='M16 6l5 6H11z' fill='%23fff' fill-opacity='1'/><path d='M16 26l-5-6h10z' fill='%23fff' fill-opacity='.45'/></svg>") 16 16, all-scroll !important; }
 html.autoscrolling.as-down, html.autoscrolling.as-down * { cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'><circle cx='16' cy='16' r='13' fill='%230A0C14' fill-opacity='.72' stroke='%23fff' stroke-width='2'/><circle cx='16' cy='16' r='2' fill='%2300E5C7'/><path d='M16 6l5 6H11z' fill='%23fff' fill-opacity='.45'/><path d='M16 26l-5-6h10z' fill='%23fff' fill-opacity='1'/></svg>") 16 16, all-scroll !important; }
@@ -488,9 +497,6 @@ html.phone ::-webkit-scrollbar { display: none !important; width: 0 !important; 
 
 /* Power saving → Particles: the ambient glows behind the app stay still. */
 html.ps-particles body::before, html.ps-particles body::after { animation: none !important; }
-
-/* Our middle-button auto-scroll (main.ts): only the cursor shows it. */
-html.aq-autoscroll, html.aq-autoscroll * { cursor: all-scroll !important; user-select: none !important; }
 
 /* Press feedback everywhere (the send button already had it): buttons give
    a little under the finger and spring back. The `scale` property adds to

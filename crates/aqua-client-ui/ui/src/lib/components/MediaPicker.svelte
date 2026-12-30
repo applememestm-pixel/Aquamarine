@@ -88,7 +88,6 @@
   let scroller: HTMLDivElement | undefined = $state();
   let searchEl: HTMLInputElement | undefined = $state();
   let pos = $state({ left: 12, bottom: 80 });
-  let fromRight = $state(false);
   let dropHover = $state(false);
   let menuOpen = $state(false);
   let activeSection = $state("");
@@ -311,21 +310,31 @@
       (document.activeElement as HTMLElement | null)?.blur?.();
       return;
     }
-    const anchor = document.querySelector("[data-emoji-anchor]")?.getBoundingClientRect();
-    const W = 440;
-    if (anchor) {
-      // The button sits at the right of the field (like Telegram): the
-      // panel grows up and to the left from it.
-      const right = anchor.left > window.innerWidth / 2;
-      fromRight = right;
-      pos = {
-        left: Math.max(8, Math.min(right ? anchor.right + 6 - W : anchor.left - 6, window.innerWidth - W - 8)),
-        bottom: Math.max(8, window.innerHeight - anchor.top + 10),
-      };
-    }
     await tick();
     searchEl?.focus();
   }
+
+  $effect(() => {
+    const el = panel;
+    if (!el || phone()) return;
+    const align = () => {
+      const anchor = document.querySelector("[data-emoji-anchor]")?.getBoundingClientRect();
+      if (!anchor) return;
+      // The button sits at the right of the field (like Telegram): the
+      // panel grows up and to the left from it.
+      const width = el.offsetWidth;
+      const right = anchor.left > window.innerWidth / 2;
+      pos = {
+        left: Math.max(8, Math.min(right ? anchor.right + 6 - width : anchor.left - 6, window.innerWidth - width - 8)),
+        bottom: Math.max(8, window.innerHeight - anchor.top + 10),
+      };
+    };
+    align();
+    const observer = new ResizeObserver(align);
+    observer.observe(el);
+    window.addEventListener("resize", align);
+    return () => { observer.disconnect(); window.removeEventListener("resize", align); };
+  });
 
   // Unified item shapes.
   interface CItem { kind: "custom"; key: string; token: string; url: string; mime: string; emoji: string; path: string }
@@ -836,7 +845,6 @@
     class:desktop={!IS_MOBILE}
     class:drop={dropHover}
     class:docked={phone()}
-    class:from-right={fromRight && !phone()}
     style:left="{pos.left}px"
     style:bottom="{pos.bottom}px"
     role="dialog"
@@ -1097,21 +1105,14 @@
 
   .panel {
     position: fixed; z-index: 95;
-    width: 440px; height: min(560px, 74vh);
+    width: min(440px, calc(100vw - 16px)); height: min(560px, 74vh); box-sizing: border-box;
     display: flex; flex-direction: column;
     background: var(--bg-surface);
     border: 1px solid var(--border-strong);
     border-radius: calc(14px * var(--rk, 1));
     box-shadow: 0 22px 60px -14px rgba(0, 0, 0, 0.65);
     overflow: hidden;
-    animation: pop 0.24s cubic-bezier(.2, .9, .25, 1);
-    transform-origin: bottom left;
-  }
-  .panel.from-right { transform-origin: bottom right; }
-  /* Unfolds from the emoji button, like Telegram's panel. */
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(10px) scale(0.86); clip-path: inset(35% 0 0 0 round 14px); }
-    to { opacity: 1; transform: none; clip-path: inset(0 0 0 0 round 14px); }
+    animation: aq-rise var(--motion-screen) var(--ease-out);
   }
   .panel.drop { border-color: var(--accent); }
   .top { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px 0 10px; border-bottom: 1px solid var(--border); }
@@ -1170,15 +1171,16 @@
     padding: 8px 6px 4px; font-size: 12.5px; font-weight: 700; color: var(--fg-dim);
     background: linear-gradient(var(--bg-surface) 70%, transparent);
   }
-  .grid { display: grid; grid-template-columns: repeat(9, 1fr); gap: 0; }
-  .panel.desktop .grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-  .grid.stickers { grid-template-columns: repeat(5, 1fr); gap: 6px; padding: 0 2px; }
+  .grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 0; }
+  .grid.stickers { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; padding: 0 2px; }
   .cell {
     aspect-ratio: 1; border: none; background: transparent; border-radius: calc(8px * var(--rk, 1)); cursor: pointer;
     display: grid; place-items: center; padding: 3px; min-width: 0;
     transition: background-color 140ms ease, transform 180ms var(--ease-out);
   }
-  .cell.e { font-size: 26px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
+  .cell.e { font-size: 22px; line-height: 1; font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif; }
+  .panel.desktop .cell.e { height: 36px; aspect-ratio: auto; }
+  .cell.e > :global(.am) { width: 24px; height: 24px; max-width: 100%; max-height: 100%; }
   .cell.s { padding: 4px; border-radius: calc(10px * var(--rk, 1)); }
   .cell:hover { background: var(--bg-hover); }
   .cell.s:hover { transform: scale(1.06); background: transparent; }
@@ -1298,8 +1300,6 @@
     .panel.docked .top { order: 9; justify-content: center; position: relative; padding: 0 44px 2px; border-bottom: none; border-top: 1px solid var(--border); }
     .panel.docked .tabs { justify-content: space-around; }
     .panel.docked .tab { padding: 8px 10px 9px; font-size: 13.5px; }
-    .panel.docked:not(.desktop) .grid { grid-template-columns: repeat(8, 1fr); }
-    .panel.docked:not(.desktop) .grid.stickers { grid-template-columns: repeat(5, 1fr); }
     .panel.docked .more-wrap { position: absolute; right: 10px; }
     .panel.docked .menu { top: auto; bottom: calc(100% + 6px); }
   }

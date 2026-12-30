@@ -2,7 +2,6 @@
   import Lazy from "./lib/components/Lazy.svelte";
   import { onMount } from "svelte";
   import { startAppIcon } from "./lib/appIcon";
-  import { startAutoscroll } from "./lib/autoscroll";
   import { startKeyboardInset } from "./lib/keyboard";
   import { startBack, onBack } from "./lib/back";
   import { startRenames } from "./lib/rename";
@@ -98,7 +97,7 @@
   import { initPresence, myActivity } from "./lib/presence";
   import { trackPlayed } from "./lib/played";
   import { startAutoBackup } from "./lib/backup";
-  import { refreshPeer, syncMyProfileOnConnect } from "./lib/people";
+  import { queueChatProfiles, syncMyProfileOnConnect } from "./lib/people";
   import { chats } from "./lib/stores";
   import { initShortcuts } from "./lib/shortcuts";
   import { loadReactionPack } from "./lib/reactionPack";
@@ -130,8 +129,7 @@
     wasConnected = on;
   });
   $effect(() => {
-    if (!$info?.connected) return;
-    for (const c of $chats) if (c.live) void refreshPeer(c.id);
+    queueChatProfiles($info?.connected ? $chats.filter((c) => c.live).map((c) => c.id) : []);
   });
   $effect(() => {
     const i = $info;
@@ -277,8 +275,6 @@
       const editable = t.closest("input, textarea, [contenteditable]");
       if (!editable) e.preventDefault();
     };
-    // Block middle-click autoscroll + drag-navigation artefacts.
-    const stopAutoscroll = startAutoscroll();
     const stopKeyboard = startKeyboardInset();
     // Single-media coordinator: whenever any audio/video starts playing,
     // pause every other one (inline previews, the lightbox, the top
@@ -319,7 +315,6 @@
       stopNetwork();
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("contextmenu", onCtx);
-      stopAutoscroll();
       stopKeyboard();
       document.removeEventListener("wheel", onWheel);
       document.removeEventListener("play", onMediaPlay, true);
@@ -355,9 +350,10 @@
   <TopPlayer />
   <div class="app" class:music-active={$activeTab === "music"}>
     <NavRail />
-    {#if $activeTab === "chats"}
+    <div class="chat-tab" hidden={$activeTab !== "chats"}>
       <ChatList />
-    {:else if $activeTab === "calls"}
+    </div>
+    {#if $activeTab === "calls"}
       <CallsPanel />
     {:else if $activeTab === "files"}
       <FilesPanel />

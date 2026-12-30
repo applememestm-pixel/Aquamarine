@@ -5,6 +5,8 @@
  */
 import { writable } from "svelte/store";
 
+export const attachColorKey = (id: AttachId) => `--attach-${id}`;
+
 export type AttachId = "camera" | "media" | "file" | "poll" | "event" | "sealed" | "article" | "document" | "board" | "checklist" | "bluetooth" | "music";
 
 /** No "Camera": on phones the sheet has a live camera tile, on computers
@@ -24,7 +26,7 @@ export const ATTACH_ITEMS: { id: AttachId; label: string }[] = [
 ];
 
 /** Shown right away; the rest go under "More". */
-const DEFAULT: AttachId[] = ["media", "file", "poll"];
+const DEFAULT: AttachId[] = ["media", "file", "poll", "music"];
 /** Hidden unless turned on in Settings (rarely needed). */
 const HIDDEN: AttachId[] = ["bluetooth"];
 const KEY = "aqua.attachMenu.v1";
@@ -54,6 +56,8 @@ try {
 /** Phones: the actions as a floating bar under the gallery (off: inside the sheet). */
 export const attachDock = stored<boolean>("aqua.attachDock.v1", true, (v) => (typeof v === "boolean" ? v : null));
 
+export const attachFullscreen = stored<boolean>("aqua.attachFullscreen.v1", true, (v) => (typeof v === "boolean" ? v : null));
+
 /** A bot's mini app in the 📎 menu (Telegram's attachment-menu bots). */
 export interface AttachBot { bot: string; title: string; url: string }
 export const attachBots = stored<AttachBot[]>("aqua.attachBots.v1", [], (v) =>
@@ -80,4 +84,4 @@ export function moveAttach(id: AttachId, dir: -1 | 1) {
 export function toggleAttachBot(b: AttachBot) {
   attachBots.update((l) => (l.some((x) => x.bot === b.bot) ? l.filter((x) => x.bot !== b.bot) : [...l, b]));
 }
-export function resetAttachMenu() { attachFront.set([...DEFAULT]); attachHidden.set([...HIDDEN]); attachDock.set(true); }
+export function resetAttachMenu() { attachFront.set([...DEFAULT]); attachHidden.set([...HIDDEN]); attachDock.set(true); attachFullscreen.set(true); }

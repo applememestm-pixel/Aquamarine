@@ -100,9 +100,37 @@ export function str(v: unknown): string { return typeof v === "string" ? v : "";
 
 const inflight = new Map<string, Promise<void>>();
 const STALE_MS = 10 * 60_000;
+const CHAT_PROFILE_CONCURRENCY = 4;
+const pendingChatProfiles = new Set<string>();
+let refreshingChatProfiles = 0;
 
 function skip(u: string): boolean {
   return !u || u.startsWith("grp_") || u.startsWith("__") || u === get(info)?.username;
+}
+
+/** Refresh chat avatars and names in the background without starting an
+ * entire sidebar's worth of directory and media requests on reconnect. */
+export function queueChatProfiles(usernames: string[]) {
+  if (!get(info)?.connected) { pendingChatProfiles.clear(); return; }
+  const cards = get(peerCards), now = Date.now();
+  for (const username of usernames) {
+    const card = cards[username];
+    if (!skip(username) && !inflight.has(username) && (!card || now - card.fetched >= STALE_MS)) pendingChatProfiles.add(username);
+  }
+  drainChatProfiles();
+}
+
+function drainChatProfiles() {
+  if (!get(info)?.connected) { pendingChatProfiles.clear(); return; }
+  for (const username of pendingChatProfiles) {
+    if (refreshingChatProfiles >= CHAT_PROFILE_CONCURRENCY) break;
+    pendingChatProfiles.delete(username);
+    refreshingChatProfiles++;
+    void refreshPeer(username).finally(() => {
+      refreshingChatProfiles--;
+      drainChatProfiles();
+    });
+  }
 }
 
 /** Fetch (or refresh) one person's public card + images. */
