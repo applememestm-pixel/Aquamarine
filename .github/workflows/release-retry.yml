@@ -20,14 +20,20 @@ jobs:
       (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
       && github.event.workflow_run.run_attempt < 3
       && startsWith(github.event.workflow_run.head_branch, 'v')
+      && github.event.workflow_run.head_branch != 'v2.1.0'
     runs-on: ubuntu-latest
     steps:
       - name: Re-run failed jobs
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: ${{ github.event.workflow_run.id }}
+          TAG: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?per_page=100" \
             --jq '.jobs[]|select(.conclusion!="success" and .conclusion!="skipped")|"\(.name): \(.conclusion)"'
           sleep 60
+          # Do not revive a run whose release tag was deliberately replaced.
+          current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha) || exit 1
+          [ "$current" = "$HEAD_SHA" ] || { echo 'Release tag moved; refusing to retry stale build.'; exit 0; }
           gh run rerun "$RUN" --failed -R "$GITHUB_REPOSITORY"
