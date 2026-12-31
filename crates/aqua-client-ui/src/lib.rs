@@ -526,6 +526,7 @@ pub fn run() -> Result<()> {
             commands::import_owned_pack_link,
             commands::pack_file_path,
             commands::list_local_media,
+            commands::list_sticker_pack_summaries,
             commands::read_media_bytes,
             commands::read_user_image,
             commands::read_user_font,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { untrack, onMount } from "svelte";
   import { api, type BotAccount, type BotSummary } from "../tauri";
   import { info } from "../stores";
   import { locked } from "../lock";
@@ -8,14 +8,16 @@
   import { copyText } from "../clipboard";
   import { showToast } from "./Toast.svelte";
   import { botMakerFor } from "./BotMaker.svelte";
-  import { onBack } from "../back";
+  import { onBack, onScreenBack } from "../back";
+  import { closeManager } from "../systemManagers";
+  import { managerSwipe } from "../managerSwipe";
 
   // Not a chat with a relay username. This is a local protected system tool.
   // Tokens are not written to chat history, localStorage, or list row data.
   const account = $derived<BotAccount|null>($info?.registered && !$locked && $info.username && $info.data_dir && $info.server_url
     ? {username:$info.username,data_dir:$info.data_dir,server_url:$info.server_url}:null);
   const owner = $derived(account ? JSON.stringify([account.username,account.data_dir,account.server_url,$info?.uid]) : "");
-  let dialog = $state<HTMLDialogElement>();
+  let page = $state<HTMLElement>();
   let opened=$state(false), loading=$state(false), busy=$state(false), ready=$state(false);
   let bots=$state<BotSummary[]>([]), selected=$state(""), createOpen=$state(false);
   let username=$state(""), display=$state(""), token=$state(""), error=$state(""), note=$state("");
@@ -29,10 +31,15 @@
     bots=[]; selected=""; token=""; username=""; display=""; decision=null; note=""; error=""; createOpen=false; ready=false; loading=false; busy=false;
   }
   function close(){
-    generation++; opened=false; clearState(); dialog?.close();
+    generation++; opened=false; clearState(); closeManager("bots");
   }
-  $effect(()=>{const key=owner,connected=!!$info?.connected;untrack(()=>{if(!key||!connected){if(opened)close();else clearState();}else if(opened)close();});});
-  $effect(()=>{if(opened)return onBack(()=>{if(decision){decision=null;return;}if(selected){selected="";token="";return;}close();});});
+  let previousOwner = "";
+  $effect(()=>{const key=owner,connected=!!$info?.connected;untrack(()=>{if(!key||!connected || previousOwner && previousOwner!==key){close();}previousOwner=key;});});
+  $effect(()=>{if(opened)return onScreenBack(()=>page ?? null,close);});
+  $effect(()=>{if(opened&&selected)return onBack(()=>all());});
+  $effect(()=>{if(opened&&createOpen)return onBack(()=>{createOpen=false;username="";display="";});});
+  $effect(()=>{if(opened&&decision)return onBack(()=>decision=null);});
+  onMount(()=>{open();return()=>{generation++;opened=false;clearState();};});
   $effect(()=>{if(!opened||!token)return;const clear=()=>{if(document.visibilityState==="hidden")token="";};const timer=setTimeout(()=>token="",30_000);document.addEventListener("visibilitychange",clear);return()=>{clearTimeout(timer);document.removeEventListener("visibilitychange",clear);};});
 
   function safeError(e:unknown):string{
@@ -66,10 +73,10 @@
   }
   function open(){
     if(!account||!$info?.connected)return;
-    generation++;clearState();opened=true;dialog?.showModal();void refresh();
+    generation++;clearState();opened=true;void refresh();
   }
   function select(bot:BotSummary){if(!busy&&ready){selected=bot.username;token="";note="";error="";decision=null;}}
-  function all(){if(busy)return;selected="";token="";error="";decision=null;}
+  function all(){selected="";token="";error="";decision=null;}
   async function create(){
     const scope=account,key=owner,run=generation;
     if(!scope||!canCreate)return;busy=true;error="";note="";
@@ -120,15 +127,9 @@
   }
 </script>
 
-{#if account}
-  <button class="bot-system-row" data-system="bot-manager" disabled={!$info?.connected} onclick={open}>
-    <span class="system-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="13" rx="4"/><path d="M12 3v4M1.5 12v4m21-4v4M9 16h6"/><circle cx="9" cy="11.5" r="1" fill="currentColor"/><circle cx="15" cy="11.5" r="1" fill="currentColor"/></svg></span>
-    <span class="system-title"><strong>{tr("Bot Manager")} <small>{tr("System")}</small></strong><span>{tr("Create and manage your bots")}</span></span>
-  </button>
-{/if}
-<dialog class="manager" bind:this={dialog} oncancel={(e)=>{e.preventDefault();if(decision)decision=null;else if(selected)all();else close();}} onclose={()=>{if(opened)close();}} aria-label={tr("Bot Manager")} data-own-back>
+<section class="manager" bind:this={page} aria-label={tr("Bot Manager")} data-own-back data-phone-full use:managerSwipe>
   {#if opened && account}
-    <header inert={!!decision}><button class="back" onclick={()=>selected?all():close()} aria-label={tr("Back")}>{@html icons.back}</button><span class="header-title"><b>{tr("Bot Manager")}</b><small>{tr("System")}</small></span><button class="back" onclick={close} aria-label={tr("Close")}>×</button></header>
+    <header inert={!!decision}><button class="back" onclick={()=>decision?decision=null:selected?all():createOpen?createOpen=false:close()} aria-label={tr("Back")}>{@html icons.back}</button><span class="header-title"><b>{tr("Bot Manager")}</b><small>{tr("System")}</small></span></header>
     <main inert={!!decision}>
       <div class="intro"><b>{tr("Bot Manager")}</b><p>{tr("Private system tool for this account. It is not a bot conversation, and tokens are never posted to chats.")}</p></div>
       {#if note}<p class="notice" role="status">{note}</p>{/if}
@@ -176,14 +177,9 @@
       </div></div>
     {/if}
   {/if}
-</dialog>
+</section>
 <style>
-  .bot-system-row{width:100%;display:flex;align-items:center;gap:12px;padding:9px 14px;background:transparent;color:inherit;border:none;text-align:left;cursor:pointer}
-  .bot-system-row:hover{background:color-mix(in srgb,currentColor 6%,transparent)}.bot-system-row:disabled{opacity:.45;cursor:default}
-  .system-avatar{flex:0 0 42px;width:42px;height:42px;border-radius:var(--ava-r,50%);display:grid;place-items:center;color:var(--accent);background:var(--accent-soft)}
-  .system-avatar svg{width:27px;height:27px}.system-title{display:grid;gap:3px;min-width:0}.system-title strong{font-size:14px}.system-title span,small{font-size:12px;color:var(--fg-muted)}.system-title small{margin-left:4px}
-  .manager{box-sizing:border-box;width:min(640px,96vw);height:min(780px,92vh);max-width:100%;max-height:100%;padding:0;border:1px solid var(--border);border-radius:calc(16px * var(--rk,1));background:var(--bg-shell);color:var(--fg);overflow:hidden;position:fixed;margin:auto;font:inherit}
-  .manager::backdrop{background:#0008;backdrop-filter:blur(3px)}.manager[open]{display:flex;flex-direction:column}
+  .manager{box-sizing:border-box;display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;height:100%;background:var(--bg-shell);color:var(--fg);overflow:hidden;position:relative;font:inherit}
   header{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border);background:var(--bg-surface);flex-shrink:0}
   .header-title{display:grid;gap:2px;flex:1}.back{display:grid;place-items:center;min-width:38px;min-height:38px;border:0;background:transparent;color:var(--fg);cursor:pointer;font:inherit;font-size:22px;border-radius:9px}.back :global(svg){width:22px;height:22px}
   main{padding:16px;display:flex;flex-direction:column;gap:12px;overflow:auto;min-height:0;flex:1;overscroll-behavior:contain}
@@ -194,5 +190,5 @@
   .owned-row{display:flex;align-items:center;gap:10px;padding:8px 0;width:100%;text-align:start;border:0;border-top:1px solid var(--border);background:transparent;color:var(--fg);font:inherit;cursor:pointer}.owned-name{display:grid;gap:4px;min-width:0;flex:1;overflow-wrap:anywhere}.bot-avatar{flex:0 0 40px;height:40px;display:grid;place-items:center;border-radius:var(--ava-r,50%);background:var(--accent-soft);color:var(--accent);font-weight:700}.bot-avatar.big{flex-basis:56px;height:56px;font-size:21px}.hero{display:flex;gap:12px;align-items:center}
   .masked,.secret{padding:11px;background:var(--bg-input);border:1px solid var(--border);border-radius:10px;overflow-wrap:anywhere;font-family:monospace;color:var(--fg);min-width:0}
   .notice{color:var(--accent)}.error{color:#e96b75}.confirm-veil{position:absolute;inset:0;background:#0008;display:grid;place-items:center;padding:16px}.confirm{width:min(100%,410px);box-sizing:border-box;display:grid;gap:12px;padding:16px;background:var(--bg-surface);border:1px solid var(--border);border-radius:14px}
-  @media(max-width:720px){.manager{margin:0;inset:0;width:100%;height:100%;border:0;border-radius:0;padding-top:var(--sat,env(safe-area-inset-top,0px));padding-bottom:var(--sab,env(safe-area-inset-bottom,0px))}main{padding:12px}.system-avatar{flex-basis:42px}}
+  @media(max-width:720px){main{padding:12px}}
 </style>

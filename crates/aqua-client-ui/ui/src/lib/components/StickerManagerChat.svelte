@@ -1,17 +1,21 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { untrack, onMount } from "svelte";
+  import { onBack, onScreenBack } from "../back";
+  import { closeManager } from "../systemManagers";
+  import { managerSwipe } from "../managerSwipe";
+  import { icons } from "../icons";
   import { api } from "../tauri";
   import { info } from "../stores";
   import { locked } from "../lock";
   import { t, tr } from "../i18n";
-  import type { StickerPack } from "../types";
+  type StickerPack = {id:string;title:string;kind:string;editable:boolean;source:string|null;item_count:number};
   import { openPackManager } from "./PackManager.svelte";
   import { stickerLibraryTick } from "../panels/stickerEditor";
   import { openSettings } from "../panels/settings";
   import { copyText } from "../clipboard";
 
   // The system entry is a local manager, never a remote bot or an admin token.
-  let dialog = $state<HTMLDialogElement>();
+  let page = $state<HTMLElement>();
   let opened = $state(false);
   let packs = $state<StickerPack[]>([]);
   let loading = $state(false);
@@ -44,21 +48,27 @@
   function close() {
     opened = false;
     clear();
-    if (dialog?.open) dialog.close();
+    closeManager("stickers");
   }
-  function cancel(e: Event) { e.preventDefault(); close(); }
+  let previousOwner = "";
   $effect(() => {
     const current = account;
-    untrack(() => { generation++; if (opened || !current) close(); else clear(); });
+    untrack(() => { if (!current || previousOwner && previousOwner !== current) {generation++;close();} previousOwner = current; });
   });
+  $effect(()=>{if(opened)return onScreenBack(()=>page ?? null,close);});
+  $effect(()=>{if(opened&&kind)return onBack(()=>{kind=null;name="";error="";});});
+  $effect(()=>{if(opened&&localChoice)return onBack(()=>localChoice=null);});
+  $effect(()=>{if(opened&&pending)return onBack(()=>pending=null);});
+  onMount(()=>{open();return()=>{generation++;opened=false;clear();};});
+  function goBack(){if(pending)pending=null;else if(localChoice)localChoice=null;else if(kind){kind=null;name="";error="";}else close();}
   async function refresh() {
-    const owner = account, gen = generation, seq = ++request;
-    if (!owner || !opened) return;
+    const owner = account, gen = generation, seq = ++request, scope=publicationScope;
+    if (!owner || !opened || !scope) return;
     loading = true; error = "";
     try {
-      const lib = await api.listLocalMedia();
+      const lib = await api.listStickerPackSummaries(scope);
       if (owner !== account || gen !== generation || seq !== request || !opened) return;
-      packs = Array.isArray(lib?.packs) ? lib.packs : [];
+      packs = Array.isArray(lib) ? lib : [];
       loaded = true;
     } catch (e) {
       if (owner === account && gen === generation && seq === request && opened) error = String(e);
@@ -70,7 +80,6 @@
   function open() {
     if (!account || opened) return;
     clear(); opened = true;
-    dialog?.showModal();
     void loadPublicPacks();
   }
   function start(k: "sticker" | "emoji") { kind = k; name = ""; error = ""; }
@@ -154,14 +163,8 @@
   function settings() { if (!account || busy) return; close(); openSettings("stickers"); }
 </script>
 
-{#if account}
-<button class="sticker-manager-row" data-testid="sticker-manager-entry" onclick={open}>
-  <span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13h-5a2 2 0 0 0-2 2v5H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3v6Zm-7 7 7-7"/><path d="M8 9h.01M14 9h.01M8 13c1 1 2 1.5 3 1.5"/></svg></span>
-  <span class="row-text"><strong>{$t("Aquamarine Stickers")} <small>{$t("System")}</small></strong><span>{$t("Create and manage sticker and emoji packs")}</span></span>
-</button>
-{/if}
-<dialog bind:this={dialog} oncancel={cancel} onclose={() => { if (opened) close(); }} aria-label={$t("Aquamarine Stickers")}>
-  <header><button class="icon" onclick={close} aria-label={$t("Back")}>←</button><span><strong>{$t("Aquamarine Stickers")}</strong><small>{$t("System · Sticker studio")}</small></span></header>
+<section class="manager" bind:this={page} aria-label={$t("Aquamarine Stickers")} data-own-back data-phone-full use:managerSwipe>
+  <header><button class="icon" onclick={goBack} aria-label={$t("Back")}>{@html icons.back}</button><span><strong>{$t("Aquamarine Stickers")}</strong><small>{$t("System · Sticker studio")}</small></span></header>
   <main>
     <section class="intro" aria-label={$t("Sticker studio")}>
       <strong>{$t("Your creative packs")}</strong>
@@ -183,8 +186,8 @@
       {#each owned as pack (pack.id)}
         <div class="pack-line"><button class="pack" disabled={busy} onclick={() => manage(pack)}>
           <span class="pack-symbol" aria-hidden="true">{pack.kind === "emoji" ? "☺" : "◇"}</span>
-          <span class="pack-text"><strong>{pack.title}</strong><small>{pack.kind === "emoji" ? $t("Emoji pack") : $t("Sticker pack")} · {pack.items.length}</small></span><span aria-hidden="true">›</span>
-        </button>{#if publicState === "ready"}<button disabled={busy || !pack.items.length} onclick={() => selectPublication(pack)}>{$t("Publish")}</button>{/if}</div>
+          <span class="pack-text"><strong>{pack.title}</strong><small>{pack.kind === "emoji" ? $t("Emoji pack") : $t("Sticker pack")} · {pack.item_count}</small></span><span aria-hidden="true">›</span>
+        </button>{#if publicState === "ready"}<button disabled={busy || !pack.item_count} onclick={() => selectPublication(pack)}>{$t("Publish")}</button>{/if}</div>
       {/each}
       {#if imported.length}<p class="muted">{$t("Imported packs are read-only here: {n}.", { n: imported.length })}</p>{/if}
     </section>
@@ -199,16 +202,15 @@
     </section>
     <section class="note"><strong>{$t("Formats and sharing")}</strong><p>{$t("The studio accepts supported images, GIF, WebM and TGS files. Animations are imported as-is; automatic conversion is not available.")}</p><p>{$t("Personal packs stay local until you explicitly publish them. Share a public link through this manager on the same relay.")}</p><button disabled={busy} onclick={settings}>{$t("Sticker and emoji settings")}</button></section>
   </main>
-</dialog>
+</section>
 <style>
-  .sticker-manager-row{width:100%;display:flex;align-items:center;gap:12px;padding:9px 14px;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer;font:inherit;border-radius:var(--radius,12px)}
-  .sticker-manager-row:hover,.sticker-manager-row:focus-visible{background:color-mix(in srgb,currentColor 7%,transparent)}
-  .symbol,.pack-symbol{flex:0 0 42px;width:42px;height:42px;display:grid;place-items:center;color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent);border-radius:50%}
-  .symbol svg{width:27px;height:27px}.row-text,.pack-text{min-width:0;display:grid;gap:4px}.row-text strong,.pack-text strong{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.row-text span,small,.muted{font-size:12px;opacity:.72}
-  dialog{width:min(520px,100%);height:min(680px,100%);max-width:100%;max-height:100%;padding:0;border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:var(--radius,16px);background:var(--surface,#20242b);color:var(--text,#eee);overflow:hidden}
-  dialog::backdrop{background:color-mix(in srgb,#000 55%,transparent)}header{display:flex;align-items:center;gap:12px;padding:12px 16px;border-bottom:1px solid color-mix(in srgb,currentColor 13%,transparent)}header span{display:grid;gap:3px}main{padding:14px;display:grid;align-content:start;gap:12px;overflow:auto;height:calc(100% - 64px);box-sizing:border-box}
-  section,form{display:grid;gap:9px}p{margin:0;font-size:13px;line-height:1.45}.intro,.create,.note,.library{padding:13px;background:color-mix(in srgb,currentColor 5%,transparent);border-radius:var(--radius,12px)}.actions,.section-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.section-title strong{flex:1}
+  .manager{box-sizing:border-box;display:flex;flex-direction:column;flex:1;min-width:0;min-height:0;height:100%;background:var(--bg-shell);color:var(--fg);overflow:hidden;position:relative;font:inherit}
+  .pack-symbol{flex:0 0 42px;width:42px;height:42px;display:grid;place-items:center;color:var(--accent);background:var(--accent-soft);border-radius:50%}
+  .pack-text{min-width:0;display:grid;gap:4px}.pack-text strong{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}small,.muted{font-size:12px;opacity:.72}
+  header{display:flex;align-items:center;gap:12px;padding:12px 14px;border-bottom:1px solid var(--border);background:var(--bg-surface);flex:none}header span{display:grid;gap:3px}header .icon :global(svg){width:22px;height:22px}
+  main{padding:14px;display:flex;flex-direction:column;gap:12px;overflow:auto;min-height:0;flex:1;overscroll-behavior:contain;box-sizing:border-box}
+  main section,form{display:grid;gap:9px}p{margin:0;font-size:13px;line-height:1.45}.intro,.create,.note,.library{padding:13px;background:color-mix(in srgb,currentColor 5%,transparent);border-radius:var(--radius,12px)}.actions,.section-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.section-title strong{flex:1}
   button{font:inherit;color:inherit;background:color-mix(in srgb,currentColor 8%,transparent);border:0;border-radius:var(--radius,9px);padding:9px 12px;cursor:pointer}button:hover:not(:disabled){background:color-mix(in srgb,currentColor 14%,transparent)}button:disabled{opacity:.55;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.primary,.primary:hover:not(:disabled){background:var(--accent);color:var(--accent-contrast,#111)}.icon{min-width:36px;padding:7px}.pack{display:flex;align-items:center;gap:10px;text-align:left;width:100%}.pack-text{flex:1}.pack-symbol{flex-basis:34px;width:34px;height:34px;font-size:22px}.alert{color:var(--danger,#fd8d8d);padding:8px 12px}.create input{min-width:0;font:inherit;color:inherit;background:var(--surface);border:1px solid color-mix(in srgb,currentColor 23%,transparent);border-radius:var(--radius,9px);padding:10px}.note button{justify-self:start}
   .pack-line{display:flex;align-items:center;gap:6px}.pack-line .pack{flex:1;min-width:0}.public-pack{display:grid;gap:6px;padding:9px;border:1px solid color-mix(in srgb,currentColor 15%,transparent);border-radius:var(--radius,9px)}.public-pack code{font-size:12px;overflow-wrap:anywhere;user-select:text}.public-pack small{opacity:.7}
-  @media(max-width:560px){dialog{width:100%;height:100%;border:0;border-radius:0;margin:0;inset:0}main{padding:12px}}
+  @media(max-width:720px){main{padding:12px}}
 </style>

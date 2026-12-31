@@ -1,3 +1,4 @@
+import { systemManager, closeManager } from "./systemManagers";
 import { listen } from "@tauri-apps/api/event";
 import { compositedMotionMs } from "./motion";
 import { writable, derived, get } from "svelte/store";
@@ -451,6 +452,7 @@ export async function startChat(
 /** The open chat is on screen: the app is in front, and on a phone the
  *  conversation (not the list) is showing. */
 function chatOnScreen(): boolean {
+  if(get(systemManager))return false;
   try {
     if (document.visibilityState !== "visible" || (!IS_MOBILE && !appInFront()) || get(activeTab) !== "chats") return false;
     return !matchMedia("(max-width: 720px)").matches || document.body.classList.contains("chat-open");
@@ -476,6 +478,7 @@ try {
 } catch { /* no document */ }
 
 export async function selectChat(id: string) {
+  closeManager();
   activeId.set(id);
   const body = typeof document === "undefined" ? null : document.body;
   if (body) {

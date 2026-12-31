@@ -360,6 +360,7 @@ export const api = {
   // Local media (stickers + GIFs)
   sendSticker:        (peer_id: string, path: string): Promise<AttachResult>       => invoke("send_sticker", { peerId: peer_id, filePath: path }),
   sendGif:            (peer_id: string, path: string, caption?: string): Promise<AttachResult> => invoke("send_gif", { peerId: peer_id, filePath: path, caption: caption || null }),
+  listStickerPackSummaries: (account: BotAccount): Promise<Array<{id:string;title:string;kind:string;editable:boolean;source:string|null;item_count:number}>> => invoke("list_sticker_pack_summaries", { account }),
   listLocalMedia:     (): Promise<LocalMediaList>                                  => invoke("list_local_media"),
   readMediaBytes:     (path: string): Promise<number[]>                            => invoke("read_media_bytes", { path }),
   /** A view-once photo / video was looked at: wipe it from this device. */

@@ -107,7 +107,7 @@
   import { ghost, blocked, setBlocked } from "../ghost";
   import { lockConf, setAutoLock, lockNow, removePasscode, passcodeSetupOpen, biometricAvailable, setBiometric } from "../lock";
   import { t, lang, LANGS, tr } from "../i18n";
-  import { chats, activeId, loadActiveMessages, forgetHistory } from "../stores";
+  import { chats, activeId, activeTab, loadActiveMessages, forgetHistory } from "../stores";
   import { BUILTIN_SOUNDS, customSounds, refreshSounds, playSound, soundLabel, addSoundBytes } from "../sounds";
   import { exportThemeToFile, sendThemeToChat, pickAndApplyTheme, pickAceProfile, exportAceProfile, applyAceProfile } from "../themeShare";
   import { askConfirm } from "./Confirm.svelte";
@@ -118,6 +118,10 @@
   import { botMakerFor } from "./BotMaker.svelte";
   import type { ServerQuota } from "../tauri";
 
+  import { managerAccount, managerPreferences, placement, setManagerPlacement, systemManager, type SystemManager } from "../systemManagers";
+  import { locked as managerLocked } from "../lock";
+  const managerScope = $derived(managerAccount($info,$managerLocked));
+  function enterManager(kind:SystemManager){closeAll();activeTab.set("chats");systemManager.set(kind);}
   // ---- Section navigation ----
   type Sec = "network" | "nearby" | "host" | "ghost" | "language" | "appearance" | "theme" | "behaviour" | "notifications" | "voice" | "wallpaper" | "accent" | "bots" | "account" | "updates" | "about" | "privacy" | "stickers" | "backups" | "devices" | "storage" | "advanced" | "power" | "window" | "music" | "plugins";
   let section = $state<Sec>("notifications");
@@ -1568,6 +1572,13 @@
       {/if}
 
       {#if section === "stickers"}
+      {#if managerScope}
+        <section class="group">
+          <div class="label">{$t("System")}</div>
+          <button class="bot-btn" onclick={()=>enterManager("stickers")} disabled={false}>{$t("Aquamarine Stickers")}</button>
+          <button class="bot-btn" onclick={()=>setManagerPlacement(managerScope,"stickers",placement($managerPreferences,managerScope,"stickers")==="hidden"?"normal":"hidden")}>{$t(placement($managerPreferences,managerScope,"stickers")==="hidden"?"Show in chat list":"Hide from chat list")}</button>
+        </section>
+      {/if}
       <section class="group">
         <div class="label">{$t("Emoji pack")}</div>
         <div class="pack-options" role="group" aria-label={$t("Emoji pack")}>
@@ -3133,6 +3144,13 @@
 
       {#if section === "bots"}
       {@const sel = bots.find((x) => x.username === botSel)}
+      {#if managerScope}
+        <section class="group">
+          <div class="label">{$t("System")}</div>
+          <button class="bot-btn" onclick={()=>enterManager("bots")} disabled={!$info?.connected}>{$t("Bot Manager")}</button>
+          <button class="bot-btn" onclick={()=>setManagerPlacement(managerScope,"bots",placement($managerPreferences,managerScope,"bots")==="hidden"?"normal":"hidden")}>{$t(placement($managerPreferences,managerScope,"bots")==="hidden"?"Show in chat list":"Hide from chat list")}</button>
+        </section>
+      {/if}
       {#if !$info?.connected}
         <section class="group"><div class="bots-note">{$t("Connect to a server to create bots.")}</div></section>
       {:else if !sel}

@@ -23,6 +23,14 @@
   import { startPinchZoom } from "./lib/pinchZoom";
   import NavRail from "./lib/components/NavRail.svelte";
   import ChatList from "./lib/components/ChatList.svelte";
+  import { systemManager, closeManager, managerAccount } from "./lib/systemManagers";
+  import { locked as managerLocked } from "./lib/lock";
+  import BotManagerChat from "./lib/components/BotManagerChat.svelte";
+  import StickerManagerChat from "./lib/components/StickerManagerChat.svelte";
+  let managerOwner = "";
+  $effect(()=>{const scope=managerAccount($info,$managerLocked);if(!scope || managerOwner && scope!==managerOwner)closeManager();managerOwner=scope;});
+  $effect(()=>{if($activeTab!=="chats")closeManager();});
+
   import ChatWindow from "./lib/components/ChatWindow.svelte";
   import CallsPanel from "./lib/components/CallsPanel.svelte";
   import FilesPanel from "./lib/components/FilesPanel.svelte";
@@ -359,7 +367,7 @@
 <div class="root">
   <TitleBar />
   <TopPlayer />
-  <div class="app" class:music-active={$activeTab === "music"}>
+  <div class="app" class:music-active={$activeTab === "music"} class:manager-open={!!$systemManager}>
     <NavRail />
     <div class="chat-tab" hidden={$activeTab !== "chats"}>
       <ChatList />
@@ -374,8 +382,9 @@
       <MusicPanel />
     {/if}
     <div class="main-pane">
-      <ChatWindow />
-      <SharedMediaPanel />
+      {#if $systemManager === "bots"}<BotManagerChat />
+      {:else if $systemManager === "stickers"}<StickerManagerChat />
+      {:else}<ChatWindow /><SharedMediaPanel />{/if}
     </div>
     {#if $groupCall && $groupCall.gid !== $activeId}<GroupCallPanel gid={$groupCall.gid} mode="pill" />{/if}
     <UserPanel />
@@ -478,6 +487,10 @@
   @media (min-width: 721px) {
     .app.music-active { background: var(--bg-list); }
     .app.music-active > :global(.music) { grid-column: 2 / -1; grid-row: 1; border-right: 0; }
+  }
+  @media(max-width:720px){
+    .app.manager-open > .main-pane{display:flex;position:relative;z-index:3;padding-bottom:var(--sab,env(safe-area-inset-bottom,0px));}
+    .app.manager-open > .chat-tab > :global(.list){grid-column:1;grid-row:1;pointer-events:none;}
   }
   .main-pane :global(.active-chat) {
     flex: 1 1 auto;
