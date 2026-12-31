@@ -2998,6 +2998,36 @@ pub fn list_local_media(
     Ok(media::scan(&dir))
 }
 
+/// The sticker manager needs only pack summaries. Run disk enumeration off
+/// the UI/main thread and reject a stale account or lock transition.
+#[tauri::command]
+pub async fn list_sticker_pack_summaries(
+    state: State<'_, StdMutex<AppState>>,
+    account: BotExpectedAccount,
+) -> Result<Vec<media::StickerPackSummary>, String> {
+    let (dir, epoch, lock_epoch) = {
+        let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !s.registered || s.media_download_suspended || crate::applock::is_locked()
+            || s.username.as_deref() != Some(account.username.as_str())
+            || s.data_dir != PathBuf::from(&account.data_dir)
+            || s.server_url.as_deref().map(|x| x.trim_end_matches('/')) != Some(account.server_url.trim_end_matches('/')) {
+            return Err("account unavailable or changed".into());
+        }
+        (s.data_dir.clone(), s.media_download_epoch, crate::applock::call_generation())
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || media::sticker_pack_summaries(&dir))
+        .await.map_err(|e| e.to_string())?;
+    let s = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !s.registered || s.media_download_suspended || crate::applock::is_locked()
+        || s.username.as_deref() != Some(account.username.as_str())
+        || s.data_dir != PathBuf::from(&account.data_dir)
+        || s.media_download_epoch != epoch || crate::applock::call_generation() != lock_epoch
+        || s.server_url.as_deref().map(|x| x.trim_end_matches('/')) != Some(account.server_url.trim_end_matches('/')) {
+        return Err("account unavailable or changed".into());
+    }
+    Ok(result)
+}
+
 /// Copy a stored attachment to a user-chosen destination (the "Save
 /// as…" action on a file card). Source must be a real file; we don't
 /// restrict the destination since the user picked it via the native

@@ -248,6 +248,25 @@ pub fn scan(data_dir: &Path) -> LocalMediaList {
     }
 }
 
+/// Lightweight metadata for the system manager. Skip the GIF catalogue and
+/// don't serialize every sticker's local path into the WebView.
+#[derive(Debug, Serialize)]
+pub struct StickerPackSummary {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub editable: bool,
+    pub source: Option<String>,
+    pub item_count: usize,
+}
+pub fn sticker_pack_summaries(data_dir: &Path) -> Vec<StickerPackSummary> {
+    scan_sticker_packs(&crate::accounts::shared_root(data_dir).join("stickers"))
+        .into_iter().map(|p| StickerPackSummary {
+            id: p.id, title: p.title, kind: p.kind, editable: p.editable,
+            source: p.source, item_count: p.items.len(),
+        }).collect()
+}
+
 /// Verify that `candidate` is a file inside `allowed_root`. Follows
 /// symlinks and refuses `..` traversal — defends the
 /// `read_media_bytes` command against a hostile frontend asking us to
@@ -501,6 +520,24 @@ mod tests {
         // Stable between scans.
         let again: Vec<_> = scan(td.path()).packs.into_iter().map(|p| p.id).collect();
         assert_eq!(again, list.packs.iter().map(|p| p.id.clone()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sticker_manager_summaries_match_catalogue_without_item_paths() {
+        let td = tempdir().unwrap();
+        ensure_dirs(td.path());
+        let pack = td.path().join("stickers/pepe");
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("a.png"), b"\x89PNG\r\n").unwrap();
+        fs::write(td.path().join("gifs/dance.gif"), b"GIF89a").unwrap();
+        let full = scan(td.path());
+        let summary = sticker_pack_summaries(td.path());
+        assert_eq!(summary.len(), 1);
+        assert_eq!(summary[0].id, full.packs[0].id);
+        assert_eq!(summary[0].item_count, full.packs[0].items.len());
+        let json = serde_json::to_value(&summary[0]).unwrap();
+        assert!(json.get("items").is_none());
+        assert!(json.get("path").is_none());
     }
 
     #[test]

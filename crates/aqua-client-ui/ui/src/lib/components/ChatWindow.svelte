@@ -111,7 +111,8 @@
   import { isPublic, requestIds, allowWriter } from "../privacy";
   import { fwdHeader, type ForwardAuthor } from "./ForwardPicker.svelte";
   import ClanTag from "./ClanTag.svelte";
-  import { keepOnScreen } from "../actions";
+  import { portal } from "../actions";
+  import { placeMessageMenu } from "../messageMenu";
   import { openPackSheet } from "./PackSheet.svelte";
   import { ghost, noReceiptChats, setReceipts, blocked, setBlocked } from "../ghost";
   import { TTL_PRESETS, ttlLabel, ttlShort, ttlNote } from "../ttl";
@@ -3553,42 +3554,10 @@
   function openTouchMenu(row: Row, x: number, y: number) {
     menu = { open: true, x, y, row, touch: true };
   }
-  /** The menu must not lie over the message it's for (Telegram): once it's
-   *  drawn and its size is known, it goes under the bubble, or above it when
-   *  there's no room below. Only a bubble taller than the screen keeps it at
-   *  the finger. */
-  let menuEl = $state<HTMLDivElement | null>(null);
-  $effect(() => {
-    const el = menuEl, row = menu.row;
-    if (!menu.open || !el || !row) return;
-    requestAnimationFrame(() => requestAnimationFrame(() => {
-      if (!menu.open || menu.row !== row || !el.isConnected) return;
-      const b = document.querySelector(`[data-msg-id="${CSS.escape(row.id)}"] .bubble`) ?? document.querySelector(`[data-msg-id="${CSS.escape(row.id)}"]`);
-      if (!b) return;
-      const r = b.getBoundingClientRect();
-      const h = el.offsetHeight, w = el.offsetWidth;
-      const vv = window.visualViewport;
-      const vh = Math.min(window.innerHeight, vv ? vv.height + vv.offsetTop : Infinity) - 16;
-      const m = el.getBoundingClientRect();
-      if (m.top >= r.bottom - 1 || m.bottom <= r.top + 1) return;   // already clear of it
-      let top: number;
-      if (r.bottom + 6 + h <= vh) top = r.bottom + 6;
-      else if (r.top - 6 - h >= 8) top = r.top - 6 - h;
-      else {
-        // No room for all of it on either side: the bigger side, scrolling
-        // inside — still not over the message (unless it fills the screen).
-        const below = vh - (r.bottom + 6), above = r.top - 6 - 8;
-        const room = Math.max(below, above);
-        if (room < Math.min(h, 320)) return;
-        el.style.maxHeight = `${room}px`; el.style.overflowY = "auto";
-        top = below >= above ? r.bottom + 6 : 8;
-      }
-      el.style.top = `${top}px`;
-      // Next to the bubble's side, inside the window.
-      const left = Math.min(Math.max(8, menu.touch ? r.left : m.left), window.innerWidth - 8 - w);
-      el.style.left = `${left}px`;
-    }));
-  });
+  function messageAnchor(id: string) {
+    const row = messagesEl?.querySelector<HTMLElement>(`[data-msg-id="${CSS.escape(id)}"]`);
+    return row?.querySelector<HTMLElement>(".bubble") ?? row ?? null;
+  }
 
   function onMsgClick(row: Row, e?: MouseEvent) {
     // Swallow the click that trails a real drag-select so it doesn't
@@ -6091,10 +6060,10 @@
       {#if menu.touch}
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div class="ctx-veil" onclick={closeMenu}></div>
+        <div class="ctx-veil" use:portal={true} onmousedown={(e) => e.stopPropagation()} onclick={(e) => { e.stopPropagation(); closeMenu(); }}></div>
       {/if}
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="ctx-menu" bind:this={menuEl} class:touch={menu.touch} class:compact use:keepOnScreen style={`left:${menu.x}px; top:${menu.y}px`} role="menu" tabindex="-1" onmousedown={(e) => e.stopPropagation()}>
+      <div class="ctx-menu" class:touch={menu.touch} class:compact use:portal={true} use:placeMessageMenu={{ x: menu.x, y: menu.y, touch: !!menu.touch, message: messageAnchor(row.id) }} role="menu" tabindex="-1" onmousedown={(e) => e.stopPropagation()}>
         <!-- The mouse wheel scrolls the reaction strip sideways (PC had no way to). -->
         <div class="ctx-reactions" class:expanded={reactAll}>
           {#if reactAll}
@@ -8268,7 +8237,13 @@
     width: min(254px, calc(100vw - 24px));
     display: flex; flex-direction: column; gap: 8px;
     animation: ctx-in 0.1s ease-out;
+    visibility: hidden; box-sizing: border-box;
+    overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; scrollbar-width: none;
+    touch-action: pan-y;
+
   }
+  .ctx-menu::-webkit-scrollbar { display: none; }
+  .ctx-menu > * { flex-shrink: 0; }
   .ctx-menu.touch { width: min(320px, calc(100vw - 24px)); }
   .quick-react {
     position: absolute; z-index: 25; display: flex; padding: 3px;
@@ -8308,7 +8283,7 @@
   /* Touch: Telegram-style pop with a soft spring, over a dimmed chat. */
   .ctx-menu.touch {
     transform-origin: top left;
-    animation: ctx-pop 0.22s cubic-bezier(0.2, 0.9, 0.25, 1.12);
+    animation: ctx-in 0.18s ease-out;
   }
   .ctx-menu.touch :global(.ctx-item) { min-height: 50px; font-size: 16px; }
   /* Compact: one small plate — the reaction strip on top as wide as it, a
@@ -8341,9 +8316,10 @@
     position: fixed; inset: 0; z-index: 119;
     background: rgba(0, 0, 0, 0.28);
     animation: veil-in 0.18s ease-out;
+    touch-action: none;
   }
   @keyframes veil-in { from { opacity: 0; } }
-  .msg.menu-target { position: relative; z-index: 120; }
+  .msg.menu-target { position: relative; z-index: 2; }
   .msg.menu-target :global(.bubble) { animation: bubble-lift 0.22s cubic-bezier(0.2, 0.9, 0.25, 1.12) both; }
   @keyframes bubble-lift { from { transform: scale(1); } 50% { transform: scale(0.97); } to { transform: scale(1); } }
   .ctx-item {

@@ -1729,6 +1729,8 @@ export const RU: Record<string, string> = {
   "This relay needs an update for safe bot creation and token reset.": "Для безопасного создания ботов и сброса токенов требуется обновить сервер.",
   "Private system tool for this account. It is not a bot conversation, and tokens are never posted to chats.": "Закрытый системный инструмент этого аккаунта. Это не переписка с ботом; токены никогда не отправляются в чаты.",
   "Create and manage your bots": "Создание и управление своими ботами",
+  "Show in chat list": "Показать в списке чатов",
+  "Hide from chat list": "Скрыть из списка чатов",
   "Bot Manager": "Управление ботами",
   "Weather": "Погода",
   "Username: 3–32 chars, a-z 0-9 _ .": "Имя: 3–32 символа, a-z 0-9 _ .",

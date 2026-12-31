@@ -57,8 +57,17 @@
   import { info, search, visibleChats, activeId, selectChat, startChat, chats, connect, backToList } from "../stores";
   import { askConfirm } from "./Confirm.svelte";
   import SupportChat from "./SupportChat.svelte";
-  import StickerManagerChat from "./StickerManagerChat.svelte";
-  import BotManagerChat from "./BotManagerChat.svelte";
+  import SystemManagerEntry from "./SystemManagerEntry.svelte";
+  import { managerAccount, managerPreferences, placement, systemManager, type SystemManager } from "../systemManagers";
+  import { locked as managerLocked } from "../lock";
+  const managerScope = $derived(managerAccount($info, $managerLocked));
+  const managers: SystemManager[] = ["stickers","bots"];
+  const systemSearch = $derived($search.trim().toLowerCase());
+  function matchesManager(kind: SystemManager) {
+    const title = tr(kind === "bots" ? "Bot Manager" : "Aquamarine Stickers");
+    return [title, kind === "bots" ? "боты bots" : "стикеры stickers emoji"].some(x=>x.toLowerCase().includes(systemSearch));
+  }
+
   import { showToast } from "./Toast.svelte";
   import { openNewChatDialog } from "../newChat";
   import { openNewChat } from "./NewChatSheet.svelte";
@@ -1461,8 +1470,7 @@
       </div>
     {/if}
     {#if !$search.trim() && !showRequests && !showArchive && $activeFolder === "all"}<SupportChat />{/if}
-    {#if !$search.trim() && !showRequests && !showArchive && $activeFolder === "all"}<StickerManagerChat />{/if}
-    {#if !$search.trim() && !showRequests && !showArchive && $activeFolder === "all"}<BotManagerChat />{/if}
+
     {#if !$search.trim() && showRequests}
       <button class="arch-back" onclick={() => (showRequests = false)}>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
@@ -1546,6 +1554,13 @@
         </div>
       </button>
     {/if}
+    {#if managerScope && !showArchive && !showRequests && (systemSearch || $activeFolder === "all")}
+      {#each managers as kind (kind)}
+        {#if systemSearch ? matchesManager(kind) : placement($managerPreferences,managerScope,kind)==="pinned"}
+          <SystemManagerEntry {kind} account={managerScope} {compact} connected={kind!=="bots" || !!$info?.connected}/>
+        {/if}
+      {/each}
+    {/if}
     {#each entries as en, ci (en.key)}
       {@const c = en.c}
       {@const g = en.g}
@@ -1558,7 +1573,7 @@
         class:grp={!!g}
         class:alt={ci % 2 === 1}
         title={compact ? (g ? g.name : c.name) : undefined}
-        class:active={!g && c.id === $activeId}
+        class:active={!$systemManager && !g && c.id === $activeId}
         class:kb={ci === kbIndex}
         class:pinned={!g && $pinnedChats.includes(c.id)}
         class:dragging={!g && dragPin?.active && dragPin.id === c.id}
@@ -1666,6 +1681,13 @@
         {/if}
       </button>
     {/each}
+    {#if managerScope && !searchMode && !showArchive && !showRequests && $activeFolder === "all"}
+      {#each managers as kind (kind)}
+        {#if placement($managerPreferences,managerScope,kind)==="normal"}
+          <SystemManagerEntry {kind} account={managerScope} {compact} connected={kind!=="bots" || !!$info?.connected}/>
+        {/if}
+      {/each}
+    {/if}
   </div>
 
   {#if IS_MOBILE}{@render composeMenu()}{/if}
